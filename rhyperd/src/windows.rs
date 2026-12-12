@@ -433,6 +433,13 @@ pub fn pick_edition(names: &[String], want: &str) -> Result<String, String> {
     if let Some(n) = names.iter().find(|n| n.to_lowercase() == lw) { return Ok(n.clone()); }
     let mut m: Vec<&String> = names.iter().filter(|n| n.to_lowercase().contains(&lw)).collect();
     // "Standard (Desktop Experience)" also matches nothing when names read "...Standard Evaluation (Desktop Experience)"
+    // eval ISOs name images "Windows Server 2022 SERVERSTANDARD" (Desktop Experience) and "...SERVERSTANDARDCORE"
+    if m.is_empty() {
+        if let Some(ed) = ["standard", "datacenter"].iter().find(|e| lw.contains(*e)) {
+            let tag = format!("server{ed}{}", if lw.contains("desktop") { "" } else { "core" });
+            m = names.iter().filter(|n| n.to_lowercase().ends_with(&tag)).collect();
+        }
+    }
     if m.is_empty() { m = names.iter().filter(|n| lw.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| n.to_lowercase().contains(w))).collect(); }
     match m.as_slice() {
         [one] => Ok((*one).clone()),
@@ -694,6 +701,10 @@ mod tests {
         assert_eq!(pick_edition(&s, "").unwrap(), "Windows Server 2022 Standard Evaluation (Desktop Experience)");
         assert_eq!(pick_edition(&s, "Datacenter (Desktop Experience)").unwrap(), "Windows Server 2022 Datacenter Evaluation (Desktop Experience)");
         assert!(pick_edition(&s, "Standard").is_err(), "ambiguous");
+        let e = v(&["Windows Server 2022 SERVERSTANDARDCORE", "Windows Server 2022 SERVERSTANDARD", "Windows Server 2022 SERVERDATACENTERCORE", "Windows Server 2022 SERVERDATACENTER"]);
+        assert_eq!(pick_edition(&e, "").unwrap(), "Windows Server 2022 SERVERSTANDARD");
+        assert_eq!(pick_edition(&e, "Datacenter (Desktop Experience)").unwrap(), "Windows Server 2022 SERVERDATACENTER");
+        assert_eq!(pick_edition(&e, "Datacenter Core").unwrap(), "Windows Server 2022 SERVERDATACENTERCORE");
     }
     #[test]
     fn wim_xml_names() {
