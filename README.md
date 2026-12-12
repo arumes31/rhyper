@@ -85,6 +85,29 @@ cd ui/src-tauri; cargo test     # parsers, UTF-8 terminal stream splitting
 
 UI suites (drive the real app): see `ui/tests/README.md`.
 
+## More features (from the backlog)
+
+See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP tool and
+`docs/TROUBLESHOOTING.md` for common problems.
+
+- **Disks:** differencing disks (`disk_create` with `parent`, qcow2 only; `disk_merge`). OpenVMM can't
+  read the chain, so a VM given a child disk boots from a flattened fixed-VHD copy. In the app:
+  **New disk** and **Convert disk**, with **Inspect source**.
+- **Switches:** `switch_rename` (the VMs on the switch must be stopped). In the app: a **Virtual
+  switches** section with New switch and Delete, and a switch select in VM **Settings**.
+- **VM identity:** `smbios_manufacturer`, `smbios_product`, `smbios_serial` and `smbios_uuid` (a GUID or
+  `random`); BIOS VMs take only serial and UUID. `vm_guest_info` returns the guest's OS, kernel,
+  hostname and uptime through the agent.
+- **Host:** `host_health` (version, uptime, VM counts, WHP, OpenVMM, warning when the Hyper-V role is
+  on) and `host_diagnostics` (a support zip with secrets left out or redacted). The daemon logs to
+  `daemon.log` in its runtime folder; logs rotate at 10 MB and keep 3 old files. VM events go to the
+  Windows Application log under source "rhyper". Tokens and keys at rest are protected with DPAPI.
+- **WSL over MCP:** `wsl_list`, `wsl_action` (start, stop, set_default, shutdown), `wsl_online`,
+  `wsl_install`. Distros are never deleted, and Docker Desktop's distros are never stopped.
+  Local only.
+- **Nodes:** calls retry an unreachable node (0.5, 1, 2 s); `node_list` shows `online` and `latency_ms`.
+- **App:** logo #547 as app, title-bar and tray icon; the tray menu has Show and Quit.
+
 ## Hyper-V Manager feature parity
 
 Target: every Hyper-V Manager function, in the console UI and the API/MCP.
