@@ -98,7 +98,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let vm = VmConfig {
         name: name.clone(), cpus: a.get("cpus").and_then(Value::as_u64).unwrap_or(2) as u32,
         memory_mb: a.get("memory_mb").and_then(Value::as_u64).unwrap_or(4096) as u32,
-        kernel: None, initrd: None, cmdline: String::new(), disk: None, pid: None, agent: true, settings,
+        kernel: None, initrd: None, cmdline: String::new(), disk: None, pid: None, run: None, agent: true, settings,
     };
     vm.settings.validate(false)?;
     // only the SHA-512 crypt hash goes on the seed; the password itself is used here and dropped

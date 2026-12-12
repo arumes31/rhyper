@@ -7,7 +7,6 @@ Run the app against a throwaway VM store and daemon so tests never touch real VM
 cd ui/src-tauri; cargo build; cd ../../rhyperd; cargo build; cd ../ui/src-tauri
 $t = "$env:TEMP\rhyper-uitest"
 $env:RHYPER_HOME = "$t\vms"; $env:RHYPER_RUNTIME = "$t\run"; $env:RHYPER_DEVTOOLS_PORT = '9333'
-$env:RHYPER_WSL_RESERVE_MB = "0"         # a running WSL distro does not block test VM starts
 $env:RHYPERD_EXE = "D:\path\to\rhyperd.exe"  # optional: another daemon build (default ../../rhyperd/target/debug)
 $env:RHYPER_WEBVIEW_DATA = "$t\webview"   # debug builds: own WebView2 profile, so several app instances can run
 Start-Process .\target\debug\rhyper-ui.exe
@@ -26,4 +25,4 @@ node ../tests/uitest-shell.mjs   # app shell: theme, QAT, search, rail, banner, 
   it starts/stops it and switches the default distro to it and back to `Ubuntu`.
 - Debug builds take `RHYPER_WEBVIEW_DATA` (a WebView2 profile folder), so a test instance runs beside
   another one without WebView2 error 0x8007139F.
-- Suites save and restore the clipboard. Stop the test daemon afterwards (pid in `$t\run\daemon.json`).
+- Suites save and restore the clipboard. Stop the test daemon afterwards (pid in `$t\run\daemon.json`), and the test store's `openvmm.exe` processes: VMs outlive their daemon.

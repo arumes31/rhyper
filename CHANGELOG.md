@@ -4,6 +4,7 @@ From `git log`; newest first. No releases are tagged yet.
 
 ## 2026-12-12
 
+- Windows installer (`scripts/install.ps1`): per-machine install, Start menu and Apps entries, the `rhyper` service from boot; VMs survive daemon restarts and upgrades
 - Backlog: 500 improvements compared with Hyper-V, Proxmox VE and ESXi/vCenter
 - VM settings (firmware, Secure Boot, TPM, drives, MAC, VNC, boot order, auto start), pause/resume, virtual switches over HNS
 - Guest shutdown, disk formats via qemu-img with auto-convert, checkpoints, start-failure reporting

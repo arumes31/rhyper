@@ -11,6 +11,20 @@ Windows hypervisor, so WSL2 and Docker Desktop (WSL2 backend) keep working.
   through `docker context use rhyper` (Docker Desktop backends cannot be swapped).
 - Desktop UI: Tauri, assets hosted locally.
 
+## Install
+
+From an elevated PowerShell in the repo: `scripts\install.ps1`. Run it again after building a new version.
+It builds the release installer (`target-int\release\bundle\nsis\rhyper_<version>_x64-setup.exe`) and installs
+it silently into `C:\Program Files\rhyper`: a Start menu entry, an Apps & features entry with an uninstaller, and
+the Windows service `rhyper` (LocalSystem, delayed automatic start), so rhyperd runs from boot without a login
+and starts the VMs marked `auto_start`. The installer contains the app, `rhyperd.exe`, `openvmm.exe`, the guest
+agent and the UEFI firmware from your local OpenVMM `.packages` (not in git). Upgrades keep VMs running and never
+touch the store (`RHYPER_HOME`) or settings; see `CONTRIBUTING.md`.
+
+Security: the daemon listens on 127.0.0.1 only; its endpoint file (port and token) lives in
+`%ProgramData%\rhyper\runtime`, readable only by SYSTEM, Administrators and the installing user, and the
+token, host key and TLS key there are sealed with machine-scope DPAPI.
+
 ## Host migration (done 2026-12-12)
 
 | Feature | State |
@@ -172,7 +186,7 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   default 2048), `vm_dir` (folder for new VMs; default `RHYPER_HOME`) and `disk_dir` (folder for
   relative `disk_create` paths), stored in `host_settings.json` in the runtime folder. `vm_start`
   refuses when the VM's memory plus the reserve exceeds the host's free RAM (`force: true` overrides);
-  while WSL runs, `.wslconfig`'s `[wsl2] memory=` counts toward the reserve (`RHYPER_WSL_RESERVE_MB` replaces that amount; the tests set 0). With `nested_virt`,
+  WSL's current use is already out of the free RAM, so `.wslconfig`'s maximum is not counted. With `nested_virt`,
   `vm_start` warns when WHP refuses nested virtualization on this host.
 - **Dashboard, Storage, Console wall, Network map:** **Dashboard** shows machines, running VMs,
   host CPU (sampled every 10 s while the app is open, charted for the last hour), memory committed

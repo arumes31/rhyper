@@ -1,0 +1,76 @@
+#Requires -RunAsAdministrator
+<#
+Builds the rhyper release installer and installs it silently over any existing install.
+Run it after building a new version:  scripts\install.ps1   (from an elevated PowerShell)
+
+Installs per machine into C:\Program Files\rhyper (the LocalSystem service must not run an exe from a
+user-writable folder), with a Start menu entry and an Apps & features entry. The "rhyper" service runs rhyperd
+from boot. An upgrade stops only the installed app and the service: VMs keep running and the new daemon adopts
+them. The store (RHYPER_HOME, e.g. D:\rhyper) and settings are never touched, also not by the uninstaller.
+
+  -OpenVmm       openvmm checkout (default D:\BUILD\openvmm): openvmm.exe and the UEFI firmware from its .packages
+  -DebugOpenVmm  ship openvmm's existing debug build instead of building it in release mode
+#>
+param([string]$OpenVmm = 'D:\BUILD\openvmm', [switch]$DebugOpenVmm)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot
+$target = Join-Path $repo 'target-int'   # separate target dir: a running dev build locks target\debug
+$installDir = Join-Path $env:ProgramFiles 'rhyper'
+Set-Location $repo   # rust-toolchain.toml applies by working directory
+
+function Invoke-Step([string]$what, [scriptblock]$cmd) { Write-Host "== $what"; & $cmd; if ($LASTEXITCODE) { throw "$what failed ($LASTEXITCODE)" } }
+
+# 1. build: daemon, openvmm, then the UI and its NSIS installer
+$env:CARGO_TARGET_DIR = $target
+Invoke-Step 'rhyperd (release)' { cargo build --release --manifest-path "$repo\rhyperd\Cargo.toml" }
+$vmmProfile = if ($DebugOpenVmm) { 'debug' } else { 'release' }
+if (-not $DebugOpenVmm) {
+  Remove-Item Env:CARGO_TARGET_DIR
+  if (-not $env:PROTOC) { $env:PROTOC = "$OpenVmm\.packages\Google.Protobuf.Tools\tools\protoc.exe" }
+  # OpenSSL (TPM) builds need Perl and NASM (CONTRIBUTING.md); add the usual install folders when not on PATH
+  foreach ($d in 'C:\Strawberry\perl\bin', "$env:ProgramFiles\NASM", "$env:ProgramFiles\LLVM\bin") { if ((Test-Path $d) -and $env:PATH -notlike "*$d*") { $env:PATH += ";$d" } }
+  # from the OpenVMM tree: its .cargo\config.toml and toolchain apply by working directory
+  Push-Location $OpenVmm
+  try { Invoke-Step 'openvmm (release)' { cargo build --release -p openvmm --features tpm } } finally { Pop-Location }
+  $env:CARGO_TARGET_DIR = $target
+}
+$agent = Join-Path $repo 'agent\target\release\rhyper-agent'   # built in Docker (CONTRIBUTING.md)
+if (-not (Test-Path $agent)) { $agent = 'D:\BUILD\rhyper\agent\target\release\rhyper-agent' }
+# Microsoft firmware is not in git: bundled from the local openvmm .packages at build time
+$fd = '.packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd'
+$res = [ordered]@{
+  "$target\release\rhyperd.exe" = 'rhyperd.exe'
+  "$OpenVmm\target\$vmmProfile\openvmm.exe" = 'openvmm.exe'
+  $agent = 'rhyper-agent'
+  "$OpenVmm\$fd" = $fd
+}
+$legacy = "$OpenVmm\.packages\mu_msvm-legacy\MSVM.fd"   # optional, preferred when present (CONTRIBUTING.md)
+if (Test-Path $legacy) { $res[$legacy] = '.packages/mu_msvm-legacy/MSVM.fd' }
+foreach ($f in $res.Keys) { if (-not (Test-Path $f)) { throw "missing $f" } }
+# a build suffix, so Apps & features shows which build is installed
+$base = (Get-Content "$repo\ui\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version
+$version = "$base-b$(Get-Date -Format 'yyyyMMddHHmm')"
+New-Item -ItemType Directory -Force $target | Out-Null
+$cfg = Join-Path $target 'install.conf.json'
+# mainBinaryName: the installer closes the running app by exe name; "rhyper.exe" leaves a dev rhyper-ui.exe alone
+@{ version = $version; mainBinaryName = 'rhyper'; bundle = @{ resources = $res } } | ConvertTo-Json -Depth 5 | Set-Content $cfg
+if (-not (Get-Command cargo-tauri -ErrorAction SilentlyContinue)) { Invoke-Step 'install tauri-cli' { cargo install tauri-cli --version '^2' --locked } }
+Invoke-Step "rhyper $version installer" { Push-Location "$repo\ui\src-tauri"; try { cargo tauri build --bundles nsis --config $cfg } finally { Pop-Location } }
+$setup = Get-ChildItem "$target\release\bundle\nsis\*-setup.exe" | Sort-Object LastWriteTime | Select-Object -Last 1
+Write-Host "installer: $($setup.FullName)"
+
+# 2. close the installed app (only processes running from the install folder); the installer's hook stops the service
+Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'openvmm', 'rhyperd' -and $_.Path -and $_.Path.StartsWith("$installDir\", 'OrdinalIgnoreCase') } | Stop-Process -Force
+
+# 3. install silently over the existing install
+Write-Host "== installing into $installDir"
+$p = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+if ($p.ExitCode) { throw "installer failed ($($p.ExitCode))" }
+foreach ($f in $res.GetEnumerator()) {
+  $dest = Join-Path $installDir $f.Value
+  if ((Get-FileHash $f.Key).Hash -ne (Get-FileHash $dest).Hash) { throw "$dest was not updated" }
+}
+$svc = Get-Service rhyper -ErrorAction SilentlyContinue
+if (-not $svc) { throw 'the installer did not register the rhyper service (see scripts/service.ps1)' }
+$svc | Format-Table Name, Status, StartType
+Write-Host "installed rhyper $version"

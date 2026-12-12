@@ -15,11 +15,17 @@ pub mod secret;
 pub mod switch;
 pub mod vm;
 pub mod windows;
+pub mod service;
 pub mod wsl;
 
 use std::path::PathBuf;
 
-/// shortcut: paths come from env with dev defaults; move to a config file when rhyperd runs as a service.
+/// `name` beside the running exe, where the installer puts rhyperd.exe, openvmm.exe and the guest agent.
+pub fn beside_exe(name: &str) -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(|d| d.join(name)).filter(|p| p.is_file())
+}
+
+/// shortcut: paths come from env, then the install folder, then dev defaults; move to a config file when rhyperd runs as a service.
 pub fn store_from_env() -> vm::Store {
     vm::Store {
         root: std::env::var_os("RHYPER_HOME").map(PathBuf::from).unwrap_or_else(|| {
@@ -27,6 +33,7 @@ pub fn store_from_env() -> vm::Store {
         }),
         openvmm: std::env::var_os("RHYPER_OPENVMM")
             .map(PathBuf::from)
+            .or_else(|| beside_exe("openvmm.exe"))
             .unwrap_or_else(|| PathBuf::from(r"D:\BUILD\openvmm\target\debug\openvmm.exe")),
     }
 }

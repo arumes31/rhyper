@@ -14,11 +14,24 @@ use std::time::{Duration, Instant};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-/// Per-user directory (LOCALAPPDATA is private to the user), overridable for tests.
+/// The service's runtime folder (ProgramData\rhyper\runtime, ACL'd to SYSTEM, Administrators and the installing user).
+pub fn machine_runtime() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramData").unwrap_or("C:\\ProgramData".into())).join("rhyper").join("runtime")
+}
+
+/// RHYPER_RUNTIME (tests, a separate dev daemon); else the service's folder once installed; else per user
+/// (LOCALAPPDATA is private to the user).
 pub(crate) fn runtime_dir() -> PathBuf {
     std::env::var_os("RHYPER_RUNTIME").map(PathBuf::from).unwrap_or_else(|| {
+        let m = machine_runtime();
+        if m.is_dir() { return m; }
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or(".".into())).join("rhyper")
     })
+}
+
+/// The daemon runs as the service: secrets are sealed machine-wide (LocalSystem has no user profile to tie them to).
+pub(crate) fn machine_scope() -> bool {
+    crate::service::active() || runtime_dir() == machine_runtime()
 }
 
 fn endpoint_file() -> PathBuf {
@@ -48,8 +61,10 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     crate::host::STARTED.get_or_init(Instant::now);
     crate::host::event(false, &format!("rhyperd {} started (pid {})", env!("CARGO_PKG_VERSION"), std::process::id()));
     crate::switch::ensure_all(); // HNS networks do not survive a reboot
+    // VMs keep running across a daemon restart or upgrade: take them over first
+    for n in store.adopt_running() { crate::host::event(false, &format!("VM {n}: adopted (still running)")); }
     // automatic start action, by start order, each after its delay; in the background so clients connect meanwhile
-    let mut auto: Vec<_> = store.list().into_iter().map(|(vm, _)| vm).filter(|vm| vm.settings.auto_start).collect();
+    let mut auto: Vec<_> = store.list().into_iter().filter(|(vm, running)| vm.settings.auto_start && !running).map(|(vm, _)| vm).collect();
     auto.sort_by_key(|vm| vm.settings.start_order); // stable: equal orders stay by name
     let st = store.clone();
     std::thread::spawn(move || for vm in auto {
@@ -155,6 +170,15 @@ impl Client {
     pub fn connect_or_start(rhyperd_exe: &std::path::Path) -> Result<Client, String> {
         if let Some(c) = Self::try_connect() {
             return Ok(c);
+        }
+        if machine_scope() {
+            // installed: the "rhyper" service owns the daemon; never start a second one
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(250));
+                if let Some(c) = Self::try_connect() { return Ok(c); }
+            }
+            return Err("the rhyper service is not running (as admin: Start-Service rhyper)".into());
         }
         // The daemon outlives us: it must not inherit our stdio, or clients reading our stdout
         // (an MCP host, a test) never see it close.
