@@ -1265,7 +1265,9 @@ fn docker_lab() {
 
     // Portainer: admin (Portainer shuts down if not initialized within minutes of its start), then environments
     let pj = |p: &str| json!({ "Username": "admin", "Password": p }).to_string();
-    let (code, b) = until("Portainer answers", 300, || { let r = curl(&["-X", "POST", "https://127.0.0.1:9443/api/users/admin/init"], Some(&pj(&password))); (r.0 != 0).then_some(r) });
+    // recent Portainer releases want the setup token from their log for the first admin
+    let st = format!("X-Setup-Token: {}", exec(&mut m, "lnx-docker1", "docker logs portainer 2>&1 | sed -n 's/^setup_token=//p' | tail -1").trim());
+    let (code, b) = until("Portainer answers", 300, || { let r = curl(&["-X", "POST", "-H", &st, "https://127.0.0.1:9443/api/users/admin/init"], Some(&pj(&password))); (r.0 != 0).then_some(r) });
     println!("portainer admin init: {code} {b}");
     let (code, b) = curl(&["-X", "POST", "https://127.0.0.1:9443/api/auth"], Some(&pj(&password)));
     assert_eq!(code, 200, "Portainer auth: {b}");
