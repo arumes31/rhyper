@@ -270,6 +270,11 @@ function renderSelection() {
 function render() {
   document.querySelectorAll(".section").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   $("pane-title").textContent = view === "host" ? "HOST" : "INVENTORY";
+  // views.js panels (dashboard, storage, console wall, network map) draw into #view-root instead of the grid
+  const panel = currentNode()?.panel ?? V().panel;
+  $("view-root").hidden = !panel;
+  document.querySelector(".grid").hidden = $("search").parentElement.hidden = !!panel;
+  if (panel) panel($("view-root"), rows);
   renderTree();
   renderHead();
   renderRows();
@@ -288,8 +293,9 @@ function openMenu(x, y) {
   m.style.top = Math.min(y, innerHeight - m.offsetHeight - 4) + "px";
 }
 
-// Bottom dock: container logs or an interactive shell, one at a time.
-let dock = null; // { mode, id, view, sid?, term?, fit?, ro? }
+// Bottom dock: container logs or an interactive shell, one at a time; or graphical consoles, one tab each.
+let dock = null; // the shown one: { mode, id, view, title, sid?, term?, fit?, ro?, rfb?, el? }
+const consoles = new Map(); // id -> dock state of each open console tab
 const early = new Map(); // terminal output that arrived before term_open returned its sid
 
 async function copyText(text) {
@@ -301,8 +307,8 @@ async function pasteInto(term) {
 }
 
 function openDock(mode, r, title) {
-  closeDock();
-  dock = { mode, id: r.id, view };
+  if (mode !== "vnc" || dock?.mode !== "vnc") closeDock();
+  dock = { mode, id: r.id, view, title };
   $("dock-title").textContent = title;
   $("logs-text").hidden = mode !== "logs";
   $("term").hidden = mode !== "term";
@@ -322,7 +328,11 @@ function closeDock() {
   if (d.sid) invoke("term_close", { sid: d.sid }).catch(() => {});
   d.ro?.disconnect();
   d.term?.dispose();
-  d.rfb?.disconnect();
+  for (const c of consoles.values()) c.rfb?.disconnect();
+  const closed = [...consoles.keys()];
+  consoles.clear();
+  renderConsoleTabs();
+  closed.forEach((id) => window.rhyperUI?.consoleClosed?.(id));
   if (document.body.classList.contains("console-full")) setFullscreen(false);
   $("vnc").replaceChildren();
   $("term").replaceChildren();
@@ -418,18 +428,57 @@ window.__TAURI__.event.listen("term-exit", ({ payload: sid }) => {
 
 // Graphical console: noVNC over the app's WebSocket-to-TCP bridge to the VM's VNC port.
 async function openConsole(r) {
+  if (consoles.has(r.id)) return showConsole(consoles.get(r.id));
+  window.rhyperUI?.consoleOpening?.(r.id); // the console wall lets go of its thumbnail: one VNC client per VM
   openDock("vnc", r, `Console: ${r.name}`);
   const d = dock;
+  d.el = el("div", { className: "vnc-pane" });
+  $("vnc").append(d.el);
+  consoles.set(r.id, d);
+  showConsole(d);
   try {
     const url = await invoke("vnc_open", { name: r.name });
-    if (dock !== d) return;
-    d.rfb = new RFB($("vnc"), url);
+    if (consoles.get(r.id) !== d) return;
+    d.rfb = new RFB(d.el, url);
     splash(d);
     d.rfb.scaleViewport = $("vnc-scale").getAttribute("aria-pressed") === "true";
-    d.rfb.addEventListener("disconnect", () => { if (dock === d) $("dock-title").textContent = `Console: ${r.name} (disconnected)`; });
+    d.rfb.addEventListener("disconnect", () => { d.title = `Console: ${r.name} (disconnected)`; if (dock === d) $("dock-title").textContent = d.title; });
   } catch (e) {
-    if (dock === d) $("vnc").textContent = String(e);
+    d.el.textContent = String(e);
   }
+}
+
+function showConsole(d) {
+  dock = d;
+  for (const c of consoles.values()) c.el.hidden = c !== d;
+  $("dock-title").textContent = d.title;
+  if (d.rfb) $("vnc-scale").setAttribute("aria-pressed", d.rfb.scaleViewport);
+  renderConsoleTabs();
+}
+
+function closeConsole(d) {
+  if (consoles.size === 1) return closeDock();
+  d.rfb?.disconnect();
+  d.el.remove();
+  consoles.delete(d.id);
+  window.rhyperUI?.consoleClosed?.(d.id);
+  if (dock === d) showConsole([...consoles.values()].pop()); else renderConsoleTabs();
+}
+
+function renderConsoleTabs() {
+  const tabs = [...consoles.values()].map((c) => {
+    const name = c.title.replace(/^Console: /, "").replace(/ \(disconnected\)$/, "");
+    const t = el("button", { className: "ctab", textContent: name, role: "tab", tabIndex: c === dock ? 0 : -1 });
+    t.setAttribute("aria-selected", c === dock);
+    t.onclick = () => showConsole(c);
+    const x = el("button", { className: "icon-btn ctab-x", title: `Close console ${name}`, innerHTML: svg("close") });
+    x.setAttribute("aria-label", `Close console ${name}`);
+    x.onclick = () => closeConsole(c);
+    return el("span", { className: "ctab-w" + (c === dock ? " on" : "") }, [t, x]);
+  });
+  $("dock-tabs").replaceChildren(...tabs);
+  $("dock-tabs").hidden = !tabs.length;
+  $("dock-title").hidden = tabs.length > 0;
 }
 
 // UEFI draws nothing until the guest shows something (and nothing at all without a boot device):
@@ -438,13 +487,13 @@ function splash(d) {
   const el = document.createElement("div");
   el.className = "vnc-splash";
   el.innerHTML = '<img src="logo.svg" alt=""><div class="spinner" aria-hidden="true"></div><p>Waiting for the VM display…</p>';
-  $("vnc").append(el);
+  d.el.append(el);
   const probe = document.createElement("canvas");
   probe.width = probe.height = 16;
   const started = Date.now();
   const timer = setInterval(() => {
-    if (dock !== d || !el.isConnected) return clearInterval(timer);
-    const c = $("vnc").querySelector("canvas");
+    if (!el.isConnected) return clearInterval(timer);
+    const c = d.el.querySelector("canvas");
     if (c && c.width > 1) {
       const g = probe.getContext("2d", { willReadFrequently: true });
       g.drawImage(c, 0, 0, 16, 16);
@@ -529,7 +578,7 @@ async function refresh() {
 
 function switchView(v) {
   if (v === view) return;
-  closeDock();
+  if (dock?.mode !== "vnc") closeDock(); // console tabs stay open across views
   view = v;
   rows = [];
   node = null;

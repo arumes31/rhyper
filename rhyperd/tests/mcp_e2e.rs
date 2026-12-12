@@ -83,7 +83,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -816,8 +816,15 @@ fn host_health_and_diagnostics() {
     let h: Value = serde_json::from_str(&t).unwrap();
     assert_eq!(h["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!((h["vms_running"].as_u64(), h["vms_stopped"].as_u64()), (Some(0), Some(0)));
+    assert!(h["cpu_percent"].as_f64().is_some_and(|c| (0.0..=100.0).contains(&c)) && h["memory_total_bytes"].as_u64() > Some(0), "{t}");
     for k in ["uptime_s", "whp_available", "hyperv_enabled", "openvmm", "openvmm_exists"] { assert!(!h[k].is_null(), "{k} missing: {t}"); }
     assert_eq!(h["warning"].is_string(), h["hyperv_enabled"] == true);
+
+    let (t, err) = m.tool("host_storage", json!({}));
+    assert!(!err, "{t}");
+    let st: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(st["locations"][0]["location"], "home");
+    assert!(st["locations"][0]["free_bytes"].as_u64() > Some(0), "{t}");
 
     // secrets on disk are DPAPI-protected, not plaintext
     let info: Value = serde_json::from_str(&m.tool("node_info", json!({})).0).unwrap();

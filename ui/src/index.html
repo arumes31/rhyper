@@ -6,11 +6,13 @@
   <link rel="stylesheet" href="vendor/xterm/xterm.css">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="dialogs.css">
+  <link rel="stylesheet" href="views.css">
   <script src="vendor/xterm/xterm.js" defer></script>
   <script src="vendor/xterm/addon-fit.js" defer></script>
   <script type="module" src="console.js"></script>
   <script src="app.js" defer></script>
   <script src="dialogs.js" defer></script>
+  <script src="views.js" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -139,9 +141,12 @@
       <div class="pane-title" id="pane-title">INVENTORY</div>
       <ul class="tree" id="tree" role="tree"></ul>
       <nav class="sections">
+        <button class="section" data-view="dashboard">Dashboard</button>
         <button class="section active" data-view="machines">Machines</button>
         <button class="section" data-view="networks">Networks</button>
         <button class="section" data-view="switches">Virtual switches</button>
+        <button class="section" data-view="storage">Storage</button>
+        <button class="section" data-view="wall">Console wall</button>
         <button class="section" data-view="docker">Docker</button>
         <button class="section" data-view="host">Host</button>
       </nav>
@@ -156,6 +161,7 @@
         <thead><tr id="head"></tr></thead>
         <tbody id="rows"></tbody>
       </table>
+      <div class="view-root" id="view-root" hidden></div>
       <section class="details" id="details" hidden aria-label="Details">
         <div class="det-tabs" role="tablist">
           <button role="tab" data-det="summary">Summary</button>
@@ -167,6 +173,7 @@
       </section>
       <section class="dock" id="dock" hidden aria-label="Output">
         <header>
+          <span class="dock-tabs" id="dock-tabs" role="tablist" aria-label="Open consoles" hidden></span>
           <span id="dock-title"></span>
           <span class="dock-actions">
             <button class="icon-btn vnc-only" id="vnc-cad" title="Send Ctrl+Alt+Del" aria-label="Send Ctrl+Alt+Del" hidden><svg><use href="#i-cad"/></svg></button>

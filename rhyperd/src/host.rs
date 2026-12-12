@@ -4,6 +4,7 @@ use crate::daemon::runtime_dir;
 use crate::vm::Store;
 use serde_json::{json, Value};
 use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -57,8 +58,15 @@ fn health(store: &Store) -> Value {
     let whp = system32("WinHvPlatform.dll").is_file();
     // the Hyper-V management service exists only while the Hyper-V role is installed
     let hyperv = std::process::Command::new("sc.exe").args(["query", "vmms"]).creation_flags(0x0800_0000).output().map(|o| o.status.success()).unwrap_or(false);
+    use windows_sys::Win32::System::SystemInformation::*;
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    unsafe { GlobalMemoryStatusEx(&mut m) };
     json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "cpu_percent": cpu_percent(),
+        "memory_total_bytes": m.ullTotalPhys,
+        "memory_avail_bytes": m.ullAvailPhys,
         "uptime_s": STARTED.get().map(|t| t.elapsed().as_secs()).unwrap_or(0),
         "vms_running": running,
         "vms_stopped": vms.len() - running,
@@ -68,6 +76,40 @@ fn health(store: &Store) -> Value {
         "openvmm": store.openvmm.display().to_string(),
         "openvmm_exists": store.openvmm.is_file(),
     })
+}
+
+/// Whole-host CPU busy % since the previous call (first call: since boot), from GetSystemTimes.
+fn cpu_percent() -> f64 {
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::FILETIME;
+    static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    let (mut idle, mut kernel, mut user): (FILETIME, FILETIME, FILETIME) = unsafe { std::mem::zeroed() };
+    if unsafe { windows_sys::Win32::System::Threading::GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 { return 0.0; }
+    let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    let (i, t) = (ft(idle), ft(kernel) + ft(user)); // kernel time includes idle time
+    let mut last = LAST.lock().unwrap();
+    let (di, dt) = (i - last.0, t - last.1);
+    *last = (i, t);
+    if dt == 0 { 0.0 } else { ((dt - di.min(dt)) as f64 * 100.0 / dt as f64 * 10.0).round() / 10.0 }
+}
+
+/// Total and free bytes of the volume holding `dir`.
+fn disk_space(dir: &Path) -> Option<(u64, u64)> {
+    let dir = dir.ancestors().find(|p| p.is_dir())?; // a folder not created yet: its drive
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+    (ok != 0).then_some((total, free))
+}
+
+/// host_storage: total and free space of the drives holding the VM store, vm_dir and disk_dir.
+fn storage(store: &Store) -> Value {
+    let s = settings();
+    let locations: Vec<Value> = [("home", store.root.display().to_string()), ("vm_dir", s.vm_dir), ("disk_dir", s.disk_dir)].into_iter()
+        .filter(|(_, p)| !p.is_empty())
+        .map(|(k, p)| { let sp = disk_space(Path::new(&p)); json!({ "location": k, "path": p, "total_bytes": sp.map(|x| x.0), "free_bytes": sp.map(|x| x.1) }) })
+        .collect();
+    json!({ "locations": locations })
 }
 
 /// Host settings (host_settings tool), in the runtime dir.
@@ -196,6 +238,7 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
         "host_settings" => set_settings(a),
         "host_health" => Ok(serde_json::to_string_pretty(&health(store)).unwrap()),
         "host_diagnostics" => diagnostics(store),
+        "host_storage" => Ok(serde_json::to_string_pretty(&storage(store)).unwrap()),
         _ => return None,
     })
 }

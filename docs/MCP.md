@@ -356,7 +356,7 @@ Forget a node.
 
 ## `host_health`
 
-Daemon version and uptime, VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.
+Daemon version and uptime, host CPU busy % since the previous host_health call, physical memory (total and available bytes), VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.
 
 No arguments.
 
@@ -373,6 +373,12 @@ Get the host settings, or change those given: reserve_mb (RAM kept for the host 
 ## `host_diagnostics`
 
 Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.
+
+No arguments.
+
+## `host_storage`
+
+Total and free bytes of the drives holding RHYPER_HOME and the vm_dir and disk_dir host settings.
 
 No arguments.
 

@@ -13,6 +13,7 @@ node ../tests/uitest-nodes.mjs   # nodes: starts its own TLS node daemon; Add no
 node ../tests/uitest-vms.mjs     # rhyper VMs: New VM dialog, serial console, power actions, delete
 node ../tests/uitest-views.mjs   # views, ribbon, stacks, CPU/memory, logs, container shell, clipboard
 node ../tests/uitest.mjs         # WSL actions on a throwaway distro "rhyper-test"
+node ../tests/uitest-dashviews.mjs # Dashboard, Network map (drag to reattach), Storage, Console wall, console tabs
 node ../tests/uitest-console.mjs # graphical console: UEFI VM with a VNC port, screenshot, scale, fullscreen, Ctrl+Alt+Del
 node ../tests/uitest-dialogs.mjs # New VM wizard (ISO, disk, kernel, template) and every Settings section; RHYPER_ISO, SHOT_DIR, RHYPER_RUNTIME
 ```
