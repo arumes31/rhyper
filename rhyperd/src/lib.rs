@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod daemon;
+pub mod disk;
 pub mod mcp;
 pub mod node;
 pub mod vm;

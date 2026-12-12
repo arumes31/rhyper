@@ -35,17 +35,18 @@ const VIEWS = {
           id: vmId(vm.name, node), name: vm.name, node, nodeLabel: node || "This computer",
           kind: "rhyper", running, state: running ? "Running" : "Stopped", kindLabel: "RHYPER",
           version: vm.kernel ? "Linux" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
-          cpus: vm.cpus, memory: `${vm.memory_mb} MB`,
+          cpus: vm.cpus, memory: `${vm.memory_mb} MB`, agent: vm.agent, disk: vm.disk,
         })),
       ];
     },
     enabled(v, act) {
-      if (v.kind === "rhyper") return { start: !v.running, stop: v.running, restart: v.running, delete: !v.running, logs: true }[act] ?? false;
+      if (v.kind === "rhyper") return { start: !v.running, stop: v.running, restart: v.running, shutdown: v.running && v.agent, checkpoint: !v.running && !!v.disk, delete: !v.running, logs: true }[act] ?? false;
       return { start: !v.running, stop: v.running, restart: v.running, terminal: true, default: !v.default, delete: !v.protected }[act] ?? false;
     },
     confirm: {
       stop: (v) => v.kind === "rhyper" ? `Turn off ${v.name}? Like pulling the power: unsaved data in the VM is lost.`
         : `Stop ${v.name}? Programs running in it will be closed.` + (v.name.startsWith("docker-desktop") ? " This also stops Docker Desktop's engine." : ""),
+      shutdown: (v) => `Shut down ${v.name}? The guest powers off cleanly.`,
       restart: (v) => v.kind === "rhyper" ? `Restart ${v.name}? It is turned off first: unsaved data in the VM is lost.`
         : `Restart ${v.name}? Programs running in it will be closed.` + (v.name.startsWith("docker-desktop") ? " This also restarts Docker Desktop's engine." : ""),
       delete: (v) => v.kind === "rhyper" ? `Delete VM ${v.name}? Its definition and logs are removed; disk files you gave it are kept.`
@@ -400,6 +401,7 @@ async function run(act) {
   if (!r || !enabled(act)) return;
   if (act === "logs") return openLogs(r);
   if (act === "terminal") return openTerminal(r);
+  if (act === "checkpoint") return openCheckpoints(r);
   const ask = V().confirm?.[act];
   if (ask && !confirm(ask(r))) return;
   busy = true;
@@ -569,4 +571,42 @@ $("addnode-form").addEventListener("submit", async (e) => {
   } finally {
     $("addnode-ok").disabled = false;
   }
+});
+
+// Checkpoints dialog (stopped rhyper VMs with a disk)
+let cpVm = null;
+async function openCheckpoints(v) {
+  cpVm = v;
+  $("cp-form").reset();
+  $("cp-error").hidden = true;
+  $("cp-title").textContent = `Checkpoints: ${v.name}`;
+  $("cp").showModal();
+  await loadCheckpoints();
+}
+async function cpRun(op, checkpoint) {
+  $("cp-error").hidden = true;
+  try {
+    await rhyper("vm_checkpoint", { ...vmArgs(cpVm), op, checkpoint });
+  } catch (err) {
+    $("cp-error").textContent = String(err);
+    $("cp-error").hidden = false;
+  }
+  await loadCheckpoints();
+}
+async function loadCheckpoints() {
+  let list = [];
+  try { list = JSON.parse(await rhyper("vm_checkpoint", { ...vmArgs(cpVm), op: "list" })); } catch (err) { $("cp-error").textContent = String(err); $("cp-error").hidden = false; }
+  $("cp-list").replaceChildren(...(list.length ? list.map((c) => {
+    const apply = el("button", { type: "button", textContent: "Apply" });
+    apply.onclick = () => confirm(`Apply checkpoint ${c} to ${cpVm.name}? The disk's current contents are replaced.`) && cpRun("restore", c);
+    const del = el("button", { type: "button", textContent: "Delete" });
+    del.onclick = () => confirm(`Delete checkpoint ${c}?`) && cpRun("delete", c);
+    return el("li", {}, [el("span", { textContent: c }), apply, del]);
+  }) : [el("li", { className: "none", textContent: "No checkpoints yet." })]));
+}
+$("cp-close").addEventListener("click", () => $("cp").close());
+$("cp-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  await cpRun("create", e.target.cp.value.trim());
+  if ($("cp-error").hidden) e.target.reset();
 });

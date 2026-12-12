@@ -62,6 +62,11 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   MCP `vm_exec` runs a shell command in the guest and returns exit code, stdout and stderr.
   Build: `docker run --rm -v "<repo>/agent:/src" -w /src rust:1-alpine sh -c "apk add musl-dev && cargo build --release"`.
   Windows guests: not yet.
+- **Disks**: `disk_create`, `disk_convert`, `disk_info` (needs `qemu-img`: `choco install qemu-img`,
+  or `RHYPER_QEMU_IMG`). OpenVMM reads raw and fixed VHD; `vm_create` converts any other disk into the
+  VM's folder. A Linux direct-boot VM can also get a disk (VMBus SCSI, with `--hv`).
+- **Shutdown and checkpoints**: `vm_shutdown` powers the guest off through the agent; rhyperd ends
+  OpenVMM when a guest halts. `vm_checkpoint` saves and applies the disk of a stopped VM.
 - **Nodes**: `rhyperd serve --listen 0.0.0.0:7443` also accepts other rhyper hosts over TLS (self-signed
   certificate, pinned by SHA-256 fingerprint, plus a remote token; both from MCP `node_info` on that
   host). `node_add`, `node_list`, `node_remove` manage nodes; every `vm_*` tool takes `node` to act on
@@ -91,15 +96,17 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
       set default, delete (refused for Docker Desktop's distros), shut down WSL
 - [ ] VM details pane (summary, memory, networking, checkpoints tree)
 - [ ] VM console window (video + keyboard/mouse, enhanced session: clipboard, resolution)
-- [ ] Connect to remote rhyper hosts
+- [x] Connect to remote rhyper hosts (nodes over pinned TLS)
 
 **VM lifecycle**
 - [x] New VM dialog: firmware (Linux direct / UEFI), CPUs, memory, existing disk
 - [ ] New VM: networking, new disk, ISO install
 - [x] Start, Turn off, Restart
-- [ ] Shut down (guest), Save, Pause/Resume
+- [x] Shut down (guest, through the agent)
+- [ ] Save, Pause/Resume
 - [ ] Rename, Delete, Export, Import (copy/register/restore), Move storage
-- [ ] Checkpoints: create, apply, revert, rename, delete (subtree), standard + production
+- [x] Checkpoints of stopped VMs: create, apply, delete, list
+- [ ] Live checkpoints with memory state, rename, subtree
 
 **VM settings**
 - [ ] Firmware: boot order, Secure Boot + template, TPM
@@ -110,7 +117,8 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 - [ ] Nested virtualization, GPU partitioning
 
 **Disks**
-- [ ] New/inspect/edit VHDX (fixed, dynamic, differencing), compact, convert, expand, merge
+- [x] New disk, inspect, convert: raw, VHD, VHDX, VMDK, QCOW2, VDI, Parallels (via qemu-img); foreign disks auto-converted at VM creation
+- [ ] Differencing disks, compact, expand, merge
 
 **Networking (Virtual Switch Manager)**
 - [ ] External, internal, private switches; NAT with port forwarding; VLAN

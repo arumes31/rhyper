@@ -81,6 +81,7 @@
         <button class="rb" data-act="start" disabled><svg><use href="#i-start"/></svg>Start</button>
         <button class="rb" data-act="stop" disabled><svg><use href="#i-stop"/></svg>Stop</button>
         <button class="rb" data-act="restart" disabled><svg><use href="#i-restart"/></svg>Restart</button>
+        <button class="rb" data-act="shutdown" disabled><svg><use href="#i-stop"/></svg>Shut<br>down</button>
       </div>
       <div class="glabel">Power</div>
     </div>
@@ -147,6 +148,7 @@
     <li role="menuitem" data-act="start">Start</li>
     <li role="menuitem" data-act="stop">Stop</li>
     <li role="menuitem" data-act="restart">Restart</li>
+    <li role="menuitem" data-act="shutdown">Shut down</li>
     <li class="sep"></li>
     <li role="menuitem" data-act="terminal">Open terminal</li>
     <li role="menuitem" data-act="logs">Show logs</li>
@@ -176,13 +178,29 @@
         <label class="inline"><input type="checkbox" name="agent"> Install the rhyper guest agent (needs an initrd; lets MCP run commands in the VM)</label>
       </div>
       <div data-boot="disk" hidden>
-        <label>Disk <input name="disk" placeholder="C:\path\disk.vhdx"></label>
+        <label>Disk <input name="disk" placeholder="C:\path\disk.vmdk"></label>
+        <p class="hint">VHD, VHDX, VMDK, QCOW2, VDI, Parallels or raw. Anything but raw or fixed VHD is converted into the VM's folder; the original stays as it is.</p>
       </div>
       <label class="inline"><input type="checkbox" name="start" checked> Start after creation</label>
       <p class="error" id="newvm-error" hidden></p>
       <div class="buttons-row">
         <button type="button" id="newvm-cancel">Cancel</button>
         <button type="submit" class="primary" id="newvm-create">Create</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="cp" aria-labelledby="cp-title">
+    <form id="cp-form" method="dialog">
+      <h2 id="cp-title">Checkpoints</h2>
+      <p class="hint">Checkpoints save the VM's disk while it is stopped. Applying one replaces the disk's current contents.</p>
+      <ul id="cp-list" class="cp-list"></ul>
+      <div class="row">
+        <label>New checkpoint <input name="cp" required pattern="[A-Za-z0-9_-]{1,64}" title="1-64 letters, digits, - or _"></label>
+      </div>
+      <p class="error" id="cp-error" hidden></p>
+      <div class="buttons-row">
+        <button type="button" id="cp-close">Close</button>
+        <button type="submit" class="primary" id="cp-create">Create checkpoint</button>
       </div>
     </form>
   </dialog>

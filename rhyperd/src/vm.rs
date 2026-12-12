@@ -15,6 +15,23 @@ static VMS: Mutex<Option<HashMap<String, Child>>> = Mutex::new(None);
 /// Agent serial port and open connection of each running VM that has the agent.
 static AGENTS: Mutex<Option<HashMap<String, (u16, Option<crate::agent::AgentConn>)>>> = Mutex::new(None);
 
+/// OpenVMM keeps running after its guest powers off; end it then, so the VM reads as stopped.
+fn watch_for_halt(name: String, log: PathBuf, pid: u32) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut g = VMS.lock().unwrap();
+        let Some(child) = g.get_or_insert_with(HashMap::new).get_mut(&name) else { return };
+        if child.id() != pid || !matches!(child.try_wait(), Ok(None)) { return } // stopped, or restarted
+        if fs::read_to_string(&log).map(|l| l.contains("guest halted")).unwrap_or(false) {
+            let _ = child.kill();
+            let _ = child.wait();
+            g.as_mut().unwrap().remove(&name);
+            AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(&name);
+            return;
+        }
+    });
+}
+
 /// True while the OpenVMM process this daemon started for `name` has not exited.
 pub fn running(name: &str) -> bool {
     let mut g = VMS.lock().unwrap();
@@ -90,9 +107,8 @@ impl Store {
         if self.cfg_path(&vm.name).exists() { return Err(format!("VM {} already exists", vm.name)); }
         if !(1..=64).contains(&vm.cpus) { return Err("cpus must be 1-64".into()); }
         if !(128..=1_048_576).contains(&vm.memory_mb) { return Err("memory_mb must be 128-1048576".into()); }
-        match (&vm.kernel, &vm.disk) {
-            (Some(_), None) | (None, Some(_)) => {}
-            _ => return Err("give either kernel (Linux direct boot) or disk (UEFI), not both or neither".into()),
+        if vm.kernel.is_none() && vm.disk.is_none() {
+            return Err("give kernel (Linux direct boot) or disk (UEFI boot); with both, the disk is attached to the Linux VM".into());
         }
         for f in [&vm.kernel, &vm.initrd, &vm.disk].into_iter().flatten() {
             if !Path::new(f).is_file() { return Err(format!("file not found: {f}")); }
@@ -102,6 +118,18 @@ impl Store {
         }
         let name = vm.name.clone();
         let original = vm.initrd.clone();
+        let mut vm = vm;
+        // VMDK, QCOW2, VDI, VHDX, dynamic VHD...: a fixed-VHD copy in the VM's folder; the original stays as it is
+        let convert_from = match &vm.disk { Some(d) if !crate::disk::openvmm_native(d)? => Some(d.clone()), _ => None };
+        if let Some(src) = &convert_from {
+            fs::create_dir_all(self.dir(&name)).map_err(|e| e.to_string())?;
+            let dest = self.dir(&name).join("disk.vhd").display().to_string();
+            if let Err(e) = crate::disk::convert(src, &dest, "vhd") {
+                let _ = fs::remove_dir_all(self.dir(&name));
+                return Err(format!("converting {src}: {e}"));
+            }
+            vm.disk = Some(dest);
+        }
         self.save(&VmConfig { pid: None, ..vm.clone() })?;
         if vm.agent {
             if let Err(e) = crate::agent::build_initrd(Path::new(original.as_deref().unwrap()), &self.agent_initrd(&name)) {
@@ -131,7 +159,10 @@ impl Store {
             }
             args.extend(["-c".into(), cmdline.trim().to_string()]);
         }
-        if let Some(d) = &vm.disk {
+        if let (Some(d), Some(_)) = (&vm.disk, &vm.kernel) {
+            // VMBus (for the SCSI controller) needs the Hyper-V enlightenments
+            args.extend(["--hv".into(), "--vmbus-scsi".into(), "id=scsi0".into(), "--disk".into(), format!("file:{d},on=scsi0")]);
+        } else if let Some(d) = &vm.disk {
             let fw = self.openvmm.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
                 .map(|r| r.join(".packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd"))
                 .ok_or("cannot locate UEFI firmware")?;
@@ -146,7 +177,18 @@ impl Store {
             .stderr(fs::File::create(self.dir(name).join("openvmm.log")).map_err(|e| e.to_string())?)
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.openvmm.display()))?;
+        let mut child = child;
+        // a bad configuration makes OpenVMM exit at once: report its reason instead of "started"
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                let log = fs::read_to_string(self.dir(name).join("openvmm.log")).unwrap_or_default();
+                let tail: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+                return Err(format!("OpenVMM exited at start: {}", tail[tail.len().saturating_sub(4)..].join(" | ")));
+            }
+        }
         let pid = child.id();
+        watch_for_halt(name.to_string(), self.dir(name).join("openvmm.log"), pid);
         VMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), child);
         if let Some(port) = agent_port {
             AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), (port, None));
@@ -166,6 +208,56 @@ impl Store {
         child.wait().map_err(|e| e.to_string())?;
         vm.pid = None;
         self.save(&vm)
+    }
+
+/// Clean guest shutdown through the agent (Hyper-V "Shut down"), waiting for the VM to power off.
+    pub fn shutdown(&self, name: &str, timeout: std::time::Duration) -> Result<(), String> {
+        // the reply may never come: the guest powers off underneath the agent
+        let _ = self.exec(name, "sync; poweroff -f >/dev/null 2>&1 || poweroff", std::time::Duration::from_secs(5));
+        let end = std::time::Instant::now() + timeout;
+        while running(name) {
+            if std::time::Instant::now() > end { return Err(format!("{name} did not power off; use vm_stop to turn it off")); }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
+        let mut vm = self.load(name)?;
+        vm.pid = None;
+        self.save(&vm)
+    }
+
+/// Checkpoints of a stopped VM's disk (Hyper-V's standard checkpoints, without memory state).
+    // shortcut: full copies, and only while stopped; use differencing disks and OpenVMM save-state for live checkpoints.
+    pub fn checkpoint(&self, name: &str, op: &str, cp: Option<&str>) -> Result<String, String> {
+        let vm = self.load(name)?;
+        let dir = self.dir(name).join("checkpoints");
+        if op == "list" {
+            let mut v: Vec<String> = fs::read_dir(&dir).map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".disk").map(str::to_string)).collect()).unwrap_or_default();
+            v.sort();
+            return Ok(serde_json::to_string(&v).unwrap());
+        }
+        let cp = cp.ok_or("missing argument: checkpoint")?;
+        valid_name(cp)?;
+        let disk = vm.disk.as_ref().ok_or(format!("{name} has no disk to checkpoint"))?;
+        if running(name) { return Err(format!("{name} is running; stop it first")); }
+        let file = dir.join(format!("{cp}.disk"));
+        match op {
+            "create" => {
+                if file.exists() { return Err(format!("checkpoint {cp} already exists")); }
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                fs::copy(disk, &file).map_err(|e| e.to_string())?;
+                Ok(format!("checkpoint {cp} created"))
+            }
+            "restore" => {
+                if !file.exists() { return Err(format!("no checkpoint {cp}")); }
+                // copy to a temp file first, so a failed copy never leaves a half-written disk
+                let tmp = PathBuf::from(format!("{disk}.restoring"));
+                fs::copy(&file, &tmp).map_err(|e| e.to_string())?;
+                fs::rename(&tmp, disk).map_err(|e| e.to_string())?;
+                Ok(format!("restored {cp}"))
+            }
+            "delete" => fs::remove_file(&file).map(|_| format!("checkpoint {cp} deleted")).map_err(|_| format!("no checkpoint {cp}")),
+            _ => Err(format!("unknown checkpoint operation {op}")),
+        }
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {

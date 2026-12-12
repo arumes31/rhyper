@@ -78,7 +78,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_delete", "vm_exec", "vm_serial", "node_info", "node_add", "node_list", "node_remove"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "vm_checkpoint", "vm_delete", "vm_exec", "vm_serial", "node_info", "node_add", "node_list", "node_remove"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -177,6 +177,16 @@ fn guest_agent_exec_over_mcp() {
     let (log, _) = m.tool("vm_serial", json!({ "name": "ag", "lines": 500 }));
     assert!(log.contains("Linux version"));
 
+    // clean shutdown from inside the guest
+    let (t, err) = m.tool("vm_shutdown", json!({ "name": "ag", "timeout_s": 30 }));
+    assert!(!err, "{t}\n{}\n{}", m.tool("vm_serial", json!({ "name": "ag", "lines": 15 })).0,
+        std::fs::read_to_string(home.join("vms").join("ag").join("openvmm.log")).unwrap_or_default().lines().filter(|l| !l.contains("msr") && !l.contains("device io")).collect::<Vec<_>>().join("\n"));
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == "ag").unwrap()["running"], false);
+    assert!(m.tool("vm_exec", json!({ "name": "ag", "command": "true" })).0.contains("not running"));
+    assert!(!m.tool("vm_start", json!({ "name": "ag" })).1, "starts again after shutdown");
+    assert!(m.tool("vm_exec", json!({ "name": "ag", "command": "echo again" })).0.contains("again"), "agent reachable after restart");
+
     assert!(!m.tool("vm_start", json!({ "name": "plain" })).1);
     assert!(m.tool("vm_exec", json!({ "name": "plain", "command": "true" })).0.contains("no guest agent"));
 
@@ -254,4 +264,67 @@ fn manage_vms_on_another_node_over_tls() {
     assert!(!remote.join("vms").join("rv").exists());
     assert!(!m.tool("node_remove", json!({ "name": "n1" })).1);
     assert_eq!(m.tool("node_list", json!({})).0.trim(), "[]");
+}
+
+/// Disks in other formats: a VMDK made from a raw image is converted at vm_create and its bytes reach the guest.
+#[test]
+fn foreign_disk_formats() {
+    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-disk-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let d = home.join("disks");
+    std::fs::create_dir_all(&d).unwrap();
+    let p = |n: &str| d.join(n).display().to_string();
+    let mut raw = vec![0u8; 1 << 20];
+    raw[..16].copy_from_slice(b"RHYPERDISK-12345");
+    std::fs::write(p("src.img"), &raw).unwrap();
+    let mut m = Mcp::start(&home);
+
+    // every format round-trips through convert and is recognised by info
+    for (fmt, q) in [("vmdk", "vmdk"), ("qcow2", "qcow2"), ("vdi", "vdi"), ("vhdx", "vhdx"), ("parallels", "parallels"), ("vhd", "vpc")] {
+        let out = p(&format!("disk.{fmt}"));
+        let (t, err) = m.tool("disk_convert", json!({ "source": p("src.img"), "dest": out, "format": fmt }));
+        assert!(!err, "{fmt}: {t}");
+        let i: Value = serde_json::from_str(&m.tool("disk_info", json!({ "path": out })).0).unwrap();
+        let size = i["virtual-size"].as_u64().unwrap();
+        // VHD rounds up to a CHS geometry
+        assert!(i["format"].as_str() == Some(q) && (size == 1 << 20 || (q == "vpc" && size > 1 << 20 && size < 2 << 20)), "{fmt}: {i}");
+    }
+    assert!(m.tool("disk_convert", json!({ "source": p("src.img"), "dest": p("disk.vmdk"), "format": "vmdk" })).0.contains("already exists"));
+    assert!(m.tool("disk_convert", json!({ "source": p("src.img"), "dest": p("x.foo"), "format": "foo" })).0.contains("unknown format"));
+    let (t, err) = m.tool("disk_create", json!({ "path": p("new.qcow2"), "size_gb": 4, "format": "qcow2" }));
+    assert!(!err, "{t}");
+    let i: Value = serde_json::from_str(&m.tool("disk_info", json!({ "path": p("new.qcow2") })).0).unwrap();
+    assert_eq!(i["virtual-size"].as_u64(), Some(4 << 30));
+
+    // a VM given the VMDK gets a fixed-VHD copy; the original is untouched; the guest reads the bytes
+    let before = std::fs::read(p("disk.vmdk")).unwrap();
+    let (t, err) = m.tool("vm_create", json!({ "name": "dv", "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true, "disk": p("disk.vmdk") }));
+    assert!(!err, "{t}");
+    let copy = home.join("vms").join("dv").join("disk.vhd");
+    assert!(rhyperd::disk::openvmm_native(&copy.display().to_string()).unwrap(), "converted to a fixed VHD");
+    assert_eq!(std::fs::read(p("disk.vmdk")).unwrap(), before, "original disk unchanged");
+    let (t, err) = m.tool("vm_start", json!({ "name": "dv" }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "dv", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; head -c 16 /dev/sda" }));
+    assert!(!err && t.contains("RHYPERDISK-12345"), "{t}\n{}", m.tool("vm_serial", json!({ "name": "dv", "lines": 30 })).0);
+    // checkpoint: refused while running; then save, change the disk in the guest, restore, see the old bytes
+    let cp = |m: &mut Mcp, op: &str, c: &str| m.tool("vm_checkpoint", json!({ "name": "dv", "op": op, "checkpoint": c }));
+    assert!(cp(&mut m, "create", "before").0.contains("running"));
+    assert!(!m.tool("vm_stop", json!({ "name": "dv" })).1);
+    assert!(!cp(&mut m, "create", "before").1);
+    assert!(cp(&mut m, "create", "before").0.contains("already exists"));
+    assert!(!m.tool("vm_start", json!({ "name": "dv" })).1);
+    let (t, _) = m.tool("vm_exec", json!({ "name": "dv", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; printf CHANGED-AFTER-CP > /dev/sda; sync; head -c 16 /dev/sda" }));
+    assert!(t.contains("CHANGED-AFTER-CP"), "{t}");
+    assert!(!m.tool("vm_stop", json!({ "name": "dv" })).1);
+    let (t, err) = cp(&mut m, "restore", "before");
+    assert!(!err, "{t}");
+    assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"RHYPERDISK-12345", "restored disk has the checkpoint's bytes");
+    assert_eq!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0, r#"["before"]"#);
+    assert!(cp(&mut m, "restore", "nope").0.contains("no checkpoint"));
+    assert!(!cp(&mut m, "delete", "before").1);
+    assert_eq!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0, "[]");
+    assert!(!m.tool("vm_delete", json!({ "name": "dv" })).1);
 }

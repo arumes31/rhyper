@@ -89,6 +89,43 @@ check("Delete asks for confirmation", /Delete VM uitest-vm/.test(await js(`windo
 check("Delete removes the VM", await until(async () => (await js(`${row(VM)} === undefined`)), 15000));
 check("selection cleared after delete", await js(`selected === null`));
 
+// A VM with a converted VMDK disk and the agent: Shut down, then the checkpoints dialog
+{
+  const { writeFileSync, mkdtempSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "rhyper-uidisk-"));
+  const img = join(dir, "src.img"), vmdk = join(dir, "d.vmdk");
+  writeFileSync(img, Buffer.alloc(1 << 20));
+  const D = "uitest-disk";
+  await js(`rhyper('disk_convert', { source: ${JSON.stringify(img)}, dest: ${JSON.stringify(vmdk)}, format: 'vmdk' })`);
+  await js(`rhyper('vm_create', { name: '${D}', memory_mb: 512, kernel: ${JSON.stringify(PKG + "\\vmlinux")}, initrd: ${JSON.stringify(PKG + "\\initrd")}, agent: true, disk: ${JSON.stringify(vmdk)} }).then(() => rhyper('vm_start', { name: '${D}' })).then(() => refresh())`);
+  await until(async () => (await cell(D, 1)) === "Running", 30000);
+  await js(`${row(D)}.click()`);
+  check("running VM with agent: Shut down on, Checkpoint off", !(await btn("shutdown")) && (await btn("checkpoint")));
+  await confirmYes();
+  await sleep(4000); // let the guest finish booting so the agent answers
+  await js(`document.querySelector('.rb[data-act=shutdown]').click()`);
+  check("Shut down: guest powers off", await until(async () => (await cell(D, 1)) === "Stopped", 60000), await js(`document.getElementById('error').textContent`));
+  check("stopped VM with a disk: Checkpoint on, Shut down off", !(await btn("checkpoint")) && (await btn("shutdown")));
+  await js(`document.querySelector('.rb[data-act=checkpoint]').click()`);
+  check("Checkpoint opens the dialog", await until(`document.getElementById('cp').open && document.querySelector('#cp-list li.none') !== null`, 10000));
+  const cpItems = () => js(`[...document.querySelectorAll('#cp-list li:not(.none) span')].map(s => s.textContent).join()`);
+  await js(`document.getElementById('cp-form').cp.value = 'cp1'; document.getElementById('cp-form').requestSubmit()`);
+  check("create lists the checkpoint", await until(async () => (await cpItems()) === "cp1", 20000));
+  await js(`document.getElementById('cp-form').cp.value = 'cp1'; document.getElementById('cp-form').requestSubmit()`);
+  check("duplicate name refused in the dialog", await until(`!document.getElementById('cp-error').hidden && /already exists/.test(document.getElementById('cp-error').textContent)`, 10000));
+  await js(`window.__asked = ''; window.confirm = (m) => { window.__asked = m; return true; }`);
+  await js(`[...document.querySelectorAll('#cp-list li')].find(l => l.textContent.startsWith('cp1')).querySelector('button').click()`);
+  check("Apply asks first and succeeds", await until(`/Apply checkpoint cp1/.test(window.__asked) && document.getElementById('cp-error').hidden`, 20000));
+  await js(`[...document.querySelectorAll('#cp-list li')].find(l => l.textContent.startsWith('cp1')).querySelectorAll('button')[1].click()`);
+  check("Delete removes the checkpoint", await until(async () => (await cpItems()) === "", 10000));
+  await js(`document.getElementById('cp-close').click()`);
+  check("Close closes the dialog", !(await js(`document.getElementById('cp').open`)));
+  await js(`document.querySelector('.rb[data-act=delete]').click()`);
+  check("disk VM deleted", await until(async () => (await js(`${row(D)} === undefined`)), 15000));
+}
+
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASSED");
 ws.close();
 process.exit(failed ? 1 : 0);
