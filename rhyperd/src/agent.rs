@@ -53,7 +53,7 @@ pub fn agent_binary() -> PathBuf {
 
 /// One cpio "newc" archive.
 /// Entries are (path, mode, data, (rdev major, minor)); the device number is for device nodes.
-fn cpio(entries: &[(&str, u32, &[u8], (u32, u32))]) -> Vec<u8> {
+pub(crate) fn cpio(entries: &[(&str, u32, &[u8], (u32, u32))]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut put = |name: &str, mode: u32, data: &[u8], ino: u32, (maj, min): (u32, u32)| {
         let hdr = format!(

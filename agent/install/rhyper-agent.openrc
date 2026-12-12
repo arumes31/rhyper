@@ -1,0 +1,7 @@
+#!/sbin/openrc-run
+description="rhyper Guest Agent"
+supervisor=supervise-daemon
+command=/usr/local/bin/rhyper-agent
+command_args="/dev/ttyS1 /etc/rhyper/agent.pub"
+respawn_delay=2
+respawn_max=0

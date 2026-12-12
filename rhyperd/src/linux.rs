@@ -10,7 +10,10 @@ use std::time::Duration;
 /// Progress of installs this daemon started: VM name -> (done, message).
 static JOBS: Mutex<Option<HashMap<String, (bool, String)>>> = Mutex::new(None);
 
-fn job(name: &str, done: bool, msg: impl Into<String>) {
+/// Whether a background install of `name` is running.
+pub(crate) fn busy(name: &str) -> bool { JOBS.lock().unwrap().as_ref().and_then(|j| j.get(name)).is_some_and(|(done, _)| !done) }
+
+pub(crate) fn job(name: &str, done: bool, msg: impl Into<String>) {
     JOBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), (done, msg.into()));
 }
 
@@ -84,6 +87,7 @@ fn random_mac() -> String {
 
 /// vm_install_linux: validates, then copies, resizes, seeds, creates and starts in the background (see vm_install_status).
 pub fn install(store: &Store, a: &Value) -> Result<String, String> {
+    if a.get("iso").is_some() { return crate::linux_iso::install(store, a); }
     let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     let name = s("name").ok_or("missing argument: name")?.to_string();
     crate::vm::valid_name(&name)?;
@@ -169,7 +173,8 @@ pub fn status(store: &Store, name: &str) -> Result<String, String> {
         Ok((_, out, _)) => {
             let l: Vec<&str> = out.lines().collect();
             let ci = l.first().copied().unwrap_or("");
-            let phase = match ci { "done" => "ready", "error" | "degraded" => "ready_with_errors", _ => "cloud-init" };
+            // ISO installs: no cloud-init (Debian, Alpine) or a disabled one
+            let phase = match ci { "done" | "" | "disabled" => "ready", "error" | "degraded" => "ready_with_errors", _ => "cloud-init" };
             Ok(json!({ "phase": phase, "cloud_init": ci, "hostname": l.get(1), "ips": l.get(2).map(|x| x.split_whitespace().collect::<Vec<_>>()) }).to_string())
         }
     }
@@ -177,8 +182,12 @@ pub fn status(store: &Store, name: &str) -> Result<String, String> {
 
 pub fn tools(name: &Value) -> Value {
     json!([
-        { "name": "vm_install_linux", "description": "Create and start a Linux VM from a cloud image (Ubuntu/Debian cloud .img, any disk format): copies it into the VM's folder as a raw disk, resizes it, and boots it with a cloud-init seed ISO that sets hostname, user, password (SHA-512 hash only; never stored in clear) or SSH key, network (static ip on the switch adapter, else DHCP) and installs the rhyper guest agent on first boot. Runs in the background: poll vm_install_status.",
-          "inputSchema": { "type": "object", "required": ["name", "image"], "properties": { "name": name, "image": { "type": "string", "description": "Cloud image path on this host" },
+        { "name": "vm_install_linux", "description": "Create and start a Linux VM from a cloud image (Ubuntu/Debian cloud .img, any disk format): copies it into the VM's folder as a raw disk, resizes it, and boots it with a cloud-init seed ISO that sets hostname, user, password (SHA-512 hash only; never stored in clear) or SSH key, network (static ip on the switch adapter, else DHCP) and installs the rhyper guest agent on first boot. Runs in the background: poll vm_install_status. With iso instead of image: an unattended install from the distro's own installer ISO (Ubuntu Server/Desktop autoinstall, Debian/Kali preseed, Alpine setup-alpine answer file, Fedora/Rocky kickstart), driven over the VM's VNC console where the boot needs a key; the installer puts the agent in place, powers off, and the VM is booted from its disk without the ISO. Per-VM NAT unless switch is given; UEFI unless firmware: bios (not Debian/Kali).",
+          "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "image": { "type": "string", "description": "Cloud image path on this host (or give iso)" },
+            "iso": { "type": "string", "description": "Installer ISO path (Ubuntu live-server/desktop, Debian netinst/DVD, Kali installer, Alpine, Fedora Server netinst/Everything, Rocky); needs password" },
+            "distro": { "type": "string", "enum": ["ubuntu", "debian", "kali", "alpine", "fedora", "rocky"], "description": "Default: from the ISO file name" },
+            "desktop": { "type": "boolean", "description": "ISO installs: a desktop (Fedora Workstation, Debian Xfce, Rocky Server with GUI); Kali defaults to its Xfce desktop" },
+            "firmware": { "type": "string", "enum": ["uefi", "bios"], "default": "uefi" }, "vnc_port": { "type": "integer", "description": "Default: a free port" },
             "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 4096 }, "disk_gb": { "type": "integer", "default": 20 },
             "hostname": { "type": "string", "description": "Default: name" }, "user": { "type": "string", "default": "rhyper", "description": "Sudo user (passwordless sudo)" },
             "password": { "type": "string", "description": "Secret; only its hash goes into the guest" }, "ssh_key": { "type": "string", "description": "OpenSSH public key line" },

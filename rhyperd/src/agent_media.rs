@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 pub const INSTALL_PS1: &str = include_str!("../../agent/install/install.ps1");
 pub const INSTALL_SH: &str = include_str!("../../agent/install/install.sh");
 pub const UNIT: &str = include_str!("../../agent/install/rhyper-agent.service");
+pub const OPENRC: &str = include_str!("../../agent/install/rhyper-agent.openrc");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The files that install the agent in a guest of the VM `name`: the agent binary, the VM's public key (`agent.pub`;
@@ -16,7 +17,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn files(store: &Store, name: &str, os: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     let (bin, list): (_, &[(&str, &str)]) = match os {
         "windows" => (crate::agent::agent_binary_windows(), &[("install.ps1", INSTALL_PS1)]),
-        "linux" => (crate::agent::agent_binary(), &[("install.sh", INSTALL_SH), ("rhyper-agent.service", UNIT)]),
+        "linux" => (crate::agent::agent_binary(), &[("install.sh", INSTALL_SH), ("rhyper-agent.service", UNIT), ("rhyper-agent.openrc", OPENRC)]),
         _ => return Err("os must be windows or linux".into()),
     };
     let agent = std::fs::read(&bin).map_err(|e| format!("guest agent not found at {}: {e}", bin.display()))?;

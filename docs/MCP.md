@@ -480,18 +480,22 @@ Wait until a VM's screen changes (until_changed, default) or stops changing for 
 
 ## `vm_install_linux`
 
-Create and start a Linux VM from a cloud image (Ubuntu/Debian cloud .img, any disk format): copies it into the VM's folder as a raw disk, resizes it, and boots it with a cloud-init seed ISO that sets hostname, user, password (SHA-512 hash only; never stored in clear) or SSH key, network (static ip on the switch adapter, else DHCP) and installs the rhyper guest agent on first boot. Runs in the background: poll vm_install_status.
+Create and start a Linux VM from a cloud image (Ubuntu/Debian cloud .img, any disk format): copies it into the VM's folder as a raw disk, resizes it, and boots it with a cloud-init seed ISO that sets hostname, user, password (SHA-512 hash only; never stored in clear) or SSH key, network (static ip on the switch adapter, else DHCP) and installs the rhyper guest agent on first boot. Runs in the background: poll vm_install_status. With iso instead of image: an unattended install from the distro's own installer ISO (Ubuntu Server/Desktop autoinstall, Debian/Kali preseed, Alpine setup-alpine answer file, Fedora/Rocky kickstart), driven over the VM's VNC console where the boot needs a key; the installer puts the agent in place, powers off, and the VM is booted from its disk without the ISO. Per-VM NAT unless switch is given; UEFI unless firmware: bios (not Debian/Kali).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `cpus` | integer |  |  |
+| `desktop` | boolean |  | ISO installs: a desktop (Fedora Workstation, Debian Xfce, Rocky Server with GUI); Kali defaults to its Xfce desktop |
 | `disk_gb` | integer |  |  |
+| `distro` | `"ubuntu"`, `"debian"`, `"kali"`, `"alpine"`, `"fedora"`, `"rocky"` |  | Default: from the ISO file name |
 | `dns` | array |  | Default: 1.1.1.1, 8.8.8.8 |
+| `firmware` | `"uefi"`, `"bios"` |  |  |
 | `force` | boolean |  | Start even if host memory looks short |
 | `gateway` | string |  | Default: .1 of ip's subnet |
 | `hostname` | string |  | Default: name |
-| `image` | string | yes | Cloud image path on this host |
+| `image` | string |  | Cloud image path on this host (or give iso) |
 | `ip` | string |  | Static address on the switch adapter, like 192.168.123.11/24; omit for DHCP |
+| `iso` | string |  | Installer ISO path (Ubuntu live-server/desktop, Debian netinst/DVD, Kali installer, Alpine, Fedora Server netinst/Everything, Rocky); needs password |
 | `memory_mb` | integer |  |  |
 | `mtu` | integer |  | MTU of the switch adapter (with ip), e.g. 1280 when the host routes through Tailscale |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
@@ -503,6 +507,7 @@ Create and start a Linux VM from a cloud image (Ubuntu/Debian cloud .img, any di
 | `start` | boolean |  |  |
 | `switch` | string |  | Virtual switch for the main adapter |
 | `user` | string |  | Sudo user (passwordless sudo) |
+| `vnc_port` | integer |  | Default: a free port |
 
 ## `vm_linux_apps`
 
