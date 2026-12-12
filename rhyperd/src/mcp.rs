@@ -22,7 +22,12 @@ fn tools() -> Value {
         { "name": "node_add", "description": "Add another rhyper node. Connects over TLS, checks the certificate fingerprint and the token, then saves it.",
           "inputSchema": { "type": "object", "required": ["name", "address", "fingerprint", "token"], "properties": { "name": name, "address": { "type": "string", "description": "host:port" }, "fingerprint": s, "token": s } } },
         { "name": "node_list", "description": "List added nodes and whether each is reachable.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "node_remove", "description": "Forget a node.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } }
+        { "name": "node_remove", "description": "Forget a node.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "wsl_list", "description": "WSL distros on this machine: name, state, version and whether it is the default.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "wsl_action", "description": "Start, stop or set_default a WSL distro, or shutdown all of WSL (no name). Distros are never deleted; Docker Desktop's distros are not stopped.",
+          "inputSchema": { "type": "object", "required": ["action"], "properties": { "name": s, "action": { "type": "string", "enum": ["start", "stop", "set_default", "shutdown"] } } } },
+        { "name": "wsl_online", "description": "WSL distros that can be installed (wsl --list --online).", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "wsl_install", "description": "Install a WSL distro from wsl_online without launching it.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": s } } }
     ]).as_array().unwrap().iter().cloned());
     list
 }
@@ -171,11 +176,14 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
         "tools/call" => {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            // node and WSL tools act on this machine only and are never forwarded or served remotely
+            let local_only = tool.starts_with("node_") || tool.starts_with("wsl_");
             let result = match (local, args.get("node").and_then(Value::as_str)) {
-                (true, Some(node)) if !tool.starts_with("node_") => crate::node::forward(node, tool, &args),
+                (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
+                (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
-                (true, _) => crate::node::call(tool, &args).unwrap_or_else(|| call(store, tool, &args)),
-                (false, None) if tool.starts_with("node_") => Err(format!("{tool} is only available locally")),
+                (true, _) => crate::node::call(tool, &args).or_else(|| crate::wsl::call(tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
+                (false, None) if local_only => Err(format!("{tool} is only available locally")),
                 (false, None) => call(store, tool, &args),
             };
             let (text, err) = match result { Ok(t) => (t, false), Err(e) => (e, true) };

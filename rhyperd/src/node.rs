@@ -149,8 +149,10 @@ pub fn call(tool: &str, a: &Value) -> Option<Result<String, String>> {
             save(&all).map(|_| format!("removed node {name}"))
         })(),
         "node_list" => Ok(serde_json::to_string_pretty(&list().into_iter().map(|n| {
+            let t = std::time::Instant::now();
             let err = connect(&n).err();
-            json!({ "name": n.name, "address": n.address, "fingerprint": n.fingerprint, "online": err.is_none(), "error": err })
+            let ms = err.is_none().then(|| t.elapsed().as_millis() as u64);
+            json!({ "name": n.name, "address": n.address, "fingerprint": n.fingerprint, "online": err.is_none(), "latency_ms": ms, "error": err })
         }).collect::<Vec<_>>()).unwrap()),
         "node_info" => {
             let (cert, _, token) = identity();
@@ -165,7 +167,18 @@ pub fn call(tool: &str, a: &Value) -> Option<Result<String, String>> {
 pub fn forward(node: &str, tool: &str, args: &Value) -> Result<String, String> {
     let mut args = args.clone();
     if let Some(o) = args.as_object_mut() { o.remove("node"); }
-    connect(&get(node)?)?.tool(tool, args)
+    connect_retry(&get(node)?)?.tool(tool, args)
+}
+
+/// Connects, retrying after 0.5, 1 and 2 s when the node cannot be reached.
+fn connect_retry(n: &Node) -> Result<Client, String> {
+    let mut r = connect(n);
+    for ms in [500, 1000, 2000] {
+        if r.is_ok() { break; }
+        std::thread::sleep(Duration::from_millis(ms));
+        r = connect(n);
+    }
+    r
 }
 
 #[cfg(test)]
