@@ -188,6 +188,20 @@ pub fn delete(name: &str, in_use_by: Vec<String>) -> Result<(), String> {
     save(&list().into_iter().filter(|x| x.name != name).collect::<Vec<_>>())
 }
 
+/// Renames a switch whose VMs are stopped; the caller updates the VMs' switch setting. The HNS network
+/// keeps its id (VMs attach by it) and old name.
+pub fn rename(name: &str, new: &str, running: Vec<String>) -> Result<(), String> {
+    crate::vm::valid_name(new)?;
+    let mut all = list();
+    if all.iter().any(|s| s.name == new) { return Err(format!("switch {new} already exists")); }
+    let s = all.iter_mut().find(|s| s.name == name).ok_or_else(|| format!("unknown switch: {name}"))?;
+    if !running.is_empty() { return Err(format!("switch {name} has running VMs: {}", running.join(", "))); }
+    if s.kind == "nat" { nat_down(s); }
+    s.name = new.into();
+    if s.kind == "nat" { nat_up(s)?; }
+    save(&all)
+}
+
 /// HNS networks do not survive a reboot: recreate the registered ones (same ids) if missing.
 pub fn ensure_all() {
     let Ok(ids) = hns_ids() else { return };

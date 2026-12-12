@@ -60,11 +60,12 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "vm_start", "description": "Start a VM.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_stop", "description": "Turn off a VM immediately (like pulling the power).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_shutdown", "description": "Shut down a VM cleanly from inside (needs the guest agent). Waits until it has powered off.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "timeout_s": { "type": "integer", "default": 60 } } } },
-        { "name": "disk_create", "description": "Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly.",
-          "inputSchema": { "type": "object", "required": ["path", "size_gb"], "properties": { "path": { "type": "string" }, "size_gb": { "type": "integer" }, "format": fmt } } },
+        { "name": "disk_create", "description": "Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly. With parent, creates a qcow2 differencing disk on it (size_gb is ignored); a VM given one gets a flattened copy, as OpenVMM cannot read the chain.",
+          "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "size_gb": { "type": "integer" }, "format": fmt, "parent": { "type": "string", "description": "parent disk path" } } } },
         { "name": "disk_convert", "description": "Convert a disk between formats (raw, vhd, vhdx, vmdk, qcow2, vdi, parallels), e.g. import a VMware VMDK or export to QCOW2. vm_create also converts a non-native disk automatically.",
           "inputSchema": { "type": "object", "required": ["source", "dest", "format"], "properties": { "source": { "type": "string" }, "dest": { "type": "string" }, "format": fmt } } },
-        { "name": "disk_info", "description": "Format, virtual size and allocation of a disk file.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
+        { "name": "disk_info", "description": "Format, virtual size and allocation of a disk file, and its parent (backing-filename) if it is a differencing disk.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
+        { "name": "disk_merge", "description": "Merge a differencing disk's changes into its parent (qemu-img commit). Stop VMs using either first.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
         { "name": "vm_checkpoint", "description": "Checkpoints of a stopped VM's disk: op create, restore, delete or list. Restore replaces the VM's current disk contents.",
           "inputSchema": { "type": "object", "required": ["name", "op"], "properties": { "name": name, "op": { "type": "string", "enum": ["create", "restore", "delete", "list"] }, "checkpoint": { "type": "string" } } } },
         { "name": "vm_pause", "description": "Pause a running VM (its processors stop; memory is kept).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
@@ -75,6 +76,7 @@ fn vm_tools(name: &Value) -> Value {
           "inputSchema": { "type": "object", "required": ["name", "type"], "properties": { "name": name, "type": { "type": "string", "enum": ["private", "internal", "nat", "external"] },
             "subnet": { "type": "string", "description": "internal/nat: a.b.c.0/24; the host is .1" }, "adapter": { "type": "string", "description": "external: physical adapter name (see switch_list)" } } } },
         { "name": "switch_list", "description": "Virtual switches and the physical adapters an external switch can use.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "switch_rename", "description": "Rename a virtual switch and update the VMs on it. Its VMs must be stopped.", "inputSchema": { "type": "object", "required": ["name", "new_name"], "properties": { "name": name, "new_name": name } } },
         { "name": "switch_delete", "description": "Delete a virtual switch no VM uses.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_exec", "description": "Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key). Returns exit code, stdout and stderr.",
@@ -114,13 +116,14 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         "vm_shutdown" => store.shutdown(&name()?, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))).map(|_| "shut down".into()),
         "disk_create" => {
             let p = s("path").ok_or("missing argument: path")?;
-            crate::disk::create(&p, a.get("size_gb").and_then(Value::as_u64).unwrap_or(0), &s("format").unwrap_or("vhd".into())).map(|_| format!("created {p}"))
+            crate::disk::create(&p, a.get("size_gb").and_then(Value::as_u64).unwrap_or(0), &s("format").unwrap_or(if s("parent").is_some() { "qcow2" } else { "vhd" }.into()), s("parent").as_deref()).map(|_| format!("created {p}"))
         }
         "disk_convert" => {
             let (src, dest) = (s("source").ok_or("missing argument: source")?, s("dest").ok_or("missing argument: dest")?);
             crate::disk::convert(&src, &dest, &s("format").ok_or("missing argument: format")?).map(|_| format!("converted to {dest}"))
         }
         "disk_info" => crate::disk::info(&s("path").ok_or("missing argument: path")?).map(|v| serde_json::to_string_pretty(&v).unwrap()),
+        "disk_merge" => { let p = s("path").ok_or("missing argument: path")?; crate::disk::merge(&p).map(|_| format!("merged {p} into its parent")) }
         "vm_checkpoint" => store.checkpoint(&name()?, &s("op").ok_or("missing argument: op")?, s("checkpoint").as_deref()),
         "vm_pause" => store.pause(&name()?, true).map(|_| "paused".into()),
         "vm_resume" => store.pause(&name()?, false).map(|_| "resumed".into()),
@@ -139,6 +142,13 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         "switch_create" => crate::switch::create(&name()?, &s("type").unwrap_or("private".into()), s("subnet"), s("adapter"))
             .map(|sw| serde_json::to_string_pretty(&sw).unwrap()),
         "switch_list" => Ok(serde_json::to_string_pretty(&json!({ "switches": crate::switch::status(), "adapters": crate::switch::adapters() })).unwrap()),
+        "switch_rename" => {
+            let (n, new) = (name()?, s("new_name").ok_or("missing argument: new_name")?);
+            let users: Vec<_> = store.list().into_iter().filter(|(vm, _)| vm.settings.switch == n).collect();
+            crate::switch::rename(&n, &new, users.iter().filter(|(_, r)| *r).map(|(vm, _)| vm.name.clone()).collect())?;
+            for (mut vm, _) in users { vm.settings.switch = new.clone(); store.save(&vm)?; }
+            Ok(format!("renamed switch {n} to {new}"))
+        }
         "switch_delete" => {
             let n = name()?;
             let users = store.list().into_iter().filter(|(vm, _)| vm.settings.switch == n).map(|(vm, _)| vm.name).collect();
