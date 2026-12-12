@@ -103,25 +103,35 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 - [ ] New VM: networking, new disk, ISO install
 - [x] Start, Turn off, Restart
 - [x] Shut down (guest, through the agent)
-- [ ] Save, Pause/Resume
+- [x] Pause/Resume
+- [ ] Save state
 - [ ] Rename, Delete, Export, Import (copy/register/restore), Move storage
 - [x] Checkpoints of stopped VMs: create, apply, delete, list
 - [ ] Live checkpoints with memory state, rename, subtree
 
 **VM settings**
-- [ ] Firmware: boot order, Secure Boot + template, TPM
-- [ ] Processor: count, compatibility, NUMA; memory: startup, dynamic min/max/buffer/weight
-- [ ] SCSI/IDE controllers, hard disks, DVD drives (ISO), physical disk passthrough
-- [ ] Network adapters: switch, VLAN, static/dynamic MAC, bandwidth, advanced
-- [ ] COM ports / named pipes, integration services, automatic start/stop actions
-- [ ] Nested virtualization, GPU partitioning
+- [x] Firmware (UEFI / BIOS Gen1), boot order, Secure Boot + template, TPM
+- [x] Processor count and startup memory (editable while stopped)
+- [ ] Processor compatibility, NUMA; dynamic memory (not in OpenVMM)
+- [x] Extra hard disks and DVD drives (ISO), read-only disks, on SCSI (UEFI/Linux) or IDE (BIOS)
+- [ ] Physical disk passthrough
+- [x] Network adapter on a virtual switch or per-VM NAT with port forwards; static/dynamic MAC
+- [ ] VLAN, bandwidth, multiple adapters
+- [x] Automatic start with the daemon, guest reset action, notes, VNC console port
+- [ ] COM ports / named pipes, integration services
+- [x] Nested virtualization
+- [ ] GPU partitioning
 
 **Disks**
 - [x] New disk, inspect, convert: raw, VHD, VHDX, VMDK, QCOW2, VDI, Parallels (via qemu-img); foreign disks auto-converted at VM creation
 - [ ] Differencing disks, compact, expand, merge
 
 **Networking (Virtual Switch Manager)**
-- [ ] External, internal, private switches; NAT with port forwarding; VLAN
+- [x] Private, internal, NAT and external switches (`switch_create`/`switch_list`/`switch_delete`)
+      as HNS networks on Windows' vmswitch; VMs attach with the `switch` setting. NAT = internal
+      switch + WinNAT; external = HNS Transparent on a physical adapter. Recreated after reboot.
+      Limit for now: one internal or nat switch per host (HNS layers them on one vmswitch).
+- [ ] Switch manager in the UI, DHCP on NAT switches, VLAN
 
 **Host settings**
 - [ ] Default VM/disk paths, NUMA spanning, live migration, storage migration,

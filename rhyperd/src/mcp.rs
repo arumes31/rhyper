@@ -1,12 +1,17 @@
 //! MCP server over stdio: newline-delimited JSON-RPC 2.0.
 
-use crate::vm::{Store, VmConfig};
+use crate::vm::{Settings, Store, VmConfig};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 fn tools() -> Value {
     let name = json!({ "type": "string", "description": "VM name: letters, digits, '-' or '_'" });
     let mut list = vm_tools(&name);
+    // vm_create takes every setting too
+    let extra = settings_schema(&name);
+    for t in list.as_array_mut().unwrap().iter_mut().filter(|t| t["name"] == "vm_create") {
+        for (k, v) in extra.as_object().unwrap() { t["inputSchema"]["properties"][k] = v.clone(); }
+    }
     // every VM tool can run on another rhyper node
     for t in list.as_array_mut().unwrap() {
         t["inputSchema"]["properties"]["node"] = json!({ "type": "string", "description": "Run on this rhyper node (see node_list); omit for this machine" });
@@ -20,6 +25,27 @@ fn tools() -> Value {
         { "name": "node_remove", "description": "Forget a node.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } }
     ]).as_array().unwrap().iter().cloned());
     list
+}
+
+fn settings_schema(name: &Value) -> Value {
+    let (b, s) = (json!({ "type": "boolean" }), json!({ "type": "string" }));
+    json!({
+        "name": name,
+        "cpus": { "type": "integer", "minimum": 1, "maximum": 64 }, "memory_mb": { "type": "integer", "minimum": 128 },
+        "firmware": { "type": "string", "enum": ["uefi", "bios"], "description": "uefi = Generation 2, bios = Generation 1 (disk-booted VMs)" },
+        "secure_boot": b, "secure_boot_template": { "type": "string", "enum": ["windows", "uefi-ca"] }, "tpm": b,
+        "nested_virt": { "type": "boolean", "description": "Expose virtualization extensions to the guest" },
+        "drives": { "type": "array", "description": "More drives: hard disks or DVD drives (ISO files)", "items": { "type": "object", "required": ["path"], "properties": { "path": s, "dvd": b, "read_only": b } } },
+        "network": { "type": "boolean", "description": "Network adapter on rhyper's per-VM NAT (with port_forwards)" },
+        "switch": { "type": "string", "description": "Network adapter on this virtual switch (switch_create); empty = none" },
+        "mac": { "type": "string", "description": "Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic" },
+        "port_forwards": { "type": "array", "items": s, "description": "Host-to-guest forwards like tcp::2222-:22" },
+        "vnc_port": { "type": ["integer", "null"], "description": "Graphical console over VNC on 127.0.0.1:port; null = none" },
+        "boot_order": { "type": "array", "items": { "type": "string", "enum": ["optical", "hdd", "net", "floppy"] }, "description": "BIOS boot order" },
+        "auto_start": { "type": "boolean", "description": "Start when the rhyper daemon starts" },
+        "on_guest_reset": { "type": "string", "enum": ["reset", "halt"] },
+        "notes": s
+    })
 }
 
 fn vm_tools(name: &Value) -> Value {
@@ -41,6 +67,15 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "disk_info", "description": "Format, virtual size and allocation of a disk file.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
         { "name": "vm_checkpoint", "description": "Checkpoints of a stopped VM's disk: op create, restore, delete or list. Restore replaces the VM's current disk contents.",
           "inputSchema": { "type": "object", "required": ["name", "op"], "properties": { "name": name, "op": { "type": "string", "enum": ["create", "restore", "delete", "list"] }, "checkpoint": { "type": "string" } } } },
+        { "name": "vm_pause", "description": "Pause a running VM (its processors stop; memory is kept).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_resume", "description": "Resume a paused VM.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_configure", "description": "Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.",
+          "inputSchema": { "type": "object", "required": ["name"], "properties": settings_schema(name) } },
+        { "name": "switch_create", "description": "Create a virtual switch like Hyper-V's: private (VMs only), internal (VMs and this host), nat (DHCP, DNS and NAT, like the Default Switch) or external (bridged to a physical adapter; the host's connection on it is shared). Attach VMs with the switch setting.",
+          "inputSchema": { "type": "object", "required": ["name", "type"], "properties": { "name": name, "type": { "type": "string", "enum": ["private", "internal", "nat", "external"] },
+            "subnet": { "type": "string", "description": "internal/nat: a.b.c.0/24; the host is .1" }, "adapter": { "type": "string", "description": "external: physical adapter name (see switch_list)" } } } },
+        { "name": "switch_list", "description": "Virtual switches and the physical adapters an external switch can use.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "switch_delete", "description": "Delete a virtual switch no VM uses.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_exec", "description": "Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key). Returns exit code, stdout and stderr.",
           "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 } } } },
@@ -48,11 +83,20 @@ fn vm_tools(name: &Value) -> Value {
     ])
 }
 
+/// Settings given in the arguments, over `base`: fields not given keep their value.
+fn settings_arg(a: &Value, base: Settings) -> Result<Settings, String> {
+    let mut v = serde_json::to_value(base).unwrap();
+    for (k, val) in v.as_object_mut().unwrap().iter_mut() {
+        if let Some(x) = a.get(k) { *val = x.clone(); }
+    }
+    serde_json::from_value(v).map_err(|e| format!("invalid settings: {e}"))
+}
+
 fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     let name = || s("name").ok_or_else(|| "missing argument: name".to_string());
     match tool {
-        "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| json!({ "vm": vm, "running": r })).collect::<Vec<_>>()).unwrap()),
+        "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| json!({ "paused": r && crate::vm::paused(&vm.name), "vm": vm, "running": r })).collect::<Vec<_>>()).unwrap()),
         "vm_create" => {
             let vm = VmConfig {
                 name: name()?,
@@ -60,6 +104,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 memory_mb: a.get("memory_mb").and_then(Value::as_u64).unwrap_or(1024) as u32,
                 kernel: s("kernel"), initrd: s("initrd"), cmdline: s("cmdline").unwrap_or_default(), disk: s("disk"), pid: None,
                 agent: a.get("agent").and_then(Value::as_bool).unwrap_or(false),
+                settings: settings_arg(a, Default::default())?,
             };
             let n = vm.name.clone();
             store.create(vm).map(|_| format!("created {n}"))
@@ -77,6 +122,28 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         }
         "disk_info" => crate::disk::info(&s("path").ok_or("missing argument: path")?).map(|v| serde_json::to_string_pretty(&v).unwrap()),
         "vm_checkpoint" => store.checkpoint(&name()?, &s("op").ok_or("missing argument: op")?, s("checkpoint").as_deref()),
+        "vm_pause" => store.pause(&name()?, true).map(|_| "paused".into()),
+        "vm_resume" => store.pause(&name()?, false).map(|_| "resumed".into()),
+        "vm_configure" => {
+            let n = name()?;
+            let current = store.load(&n)?.settings;
+            let num = |k: &str| a.get(k).and_then(Value::as_u64).map(|v| v as u32);
+            store.configure(&n, settings_arg(a, current)?, num("cpus"), num("memory_mb")).map(|_| {
+                let vm = store.load(&n).unwrap();
+                let mut v = serde_json::to_value(&vm.settings).unwrap();
+                v["cpus"] = json!(vm.cpus);
+                v["memory_mb"] = json!(vm.memory_mb);
+                serde_json::to_string_pretty(&v).unwrap()
+            })
+        }
+        "switch_create" => crate::switch::create(&name()?, &s("type").unwrap_or("private".into()), s("subnet"), s("adapter"))
+            .map(|sw| serde_json::to_string_pretty(&sw).unwrap()),
+        "switch_list" => Ok(serde_json::to_string_pretty(&json!({ "switches": crate::switch::status(), "adapters": crate::switch::adapters() })).unwrap()),
+        "switch_delete" => {
+            let n = name()?;
+            let users = store.list().into_iter().filter(|(vm, _)| vm.settings.switch == n).map(|(vm, _)| vm.name).collect();
+            crate::switch::delete(&n, users).map(|_| format!("deleted switch {n}"))
+        }
         "vm_delete" => store.delete(&name()?).map(|_| "deleted".into()),
         "vm_exec" => {
             let cmd = s("command").ok_or("missing argument: command")?;

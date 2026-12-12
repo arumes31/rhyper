@@ -103,6 +103,10 @@ check("selection cleared after delete", await js(`selected === null`));
   await until(async () => (await cell(D, 1)) === "Running", 30000);
   await js(`${row(D)}.click()`);
   check("running VM with agent: Shut down on, Checkpoint off", !(await btn("shutdown")) && (await btn("checkpoint")));
+  await js(`document.querySelector('.rb[data-act=pause]').click()`);
+  check("Pause: state Paused; Resume on, Pause and Shut down off", await until(async () => (await cell(D, 1)) === "Paused", 15000) && !(await btn("resume")) && (await btn("pause")) && (await btn("shutdown")));
+  await js(`document.querySelector('#ctxmenu [data-act=resume]').click()`);
+  check("Resume (context menu): Running again", await until(async () => (await cell(D, 1)) === "Running", 15000) && (await btn("resume")));
   await confirmYes();
   await sleep(4000); // let the guest finish booting so the agent answers
   await js(`document.querySelector('.rb[data-act=shutdown]').click()`);
@@ -122,6 +126,23 @@ check("selection cleared after delete", await js(`selected === null`));
   check("Delete removes the checkpoint", await until(async () => (await cpItems()) === "", 10000));
   await js(`document.getElementById('cp-close').click()`);
   check("Close closes the dialog", !(await js(`document.getElementById('cp').open`)));
+  // Settings dialog (VM stopped)
+  check("Settings enabled", !(await btn("settings")));
+  await js(`document.querySelector('.rb[data-act=settings]').click()`);
+  check("Settings opens with the VM's values", await js(`document.getElementById('vmset').open && document.getElementById('vmset-form').memory_mb.value === '512' && !document.getElementById('vmset-save').disabled`));
+  check("Linux direct boot: firmware section hidden", await js(`document.querySelector('#vmset [data-fw]').hidden`));
+  await js(`(() => { const f = document.getElementById('vmset-form'); f.cpus.value = 3; f.network.checked = true; f.mac.value = 'bad-mac'; f.requestSubmit(); })()`);
+  check("invalid MAC refused in the dialog", await until(`!document.getElementById('vmset-error').hidden && /mac/.test(document.getElementById('vmset-error').textContent)`, 10000));
+  await js(`(() => { const f = document.getElementById('vmset-form'); f.mac.value = '00-15-5D-AA-BB-CC'; f.port_forwards.value = 'tcp::2222-:22'; f.auto_start.checked = true; f.notes.value = 'from the UI';
+    document.getElementById('vmset-add-drive').click(); const li = [...document.querySelectorAll('#vmset-drives li')].pop();
+    li.querySelector('[data-k=path]').value = ${JSON.stringify(img)}; li.querySelector('[data-k=dvd]').checked = true; f.requestSubmit(); })()`);
+  check("Save closes the dialog", await until(`!document.getElementById('vmset').open`, 10000), await js(`document.getElementById('vmset-error').textContent`));
+  const saved = JSON.parse(await js(`rhyper('vm_list').then(l => JSON.stringify(JSON.parse(l).find(v => v.vm.name === '${D}').vm))`));
+  check("settings stored by rhyperd", saved.cpus === 3 && saved.network && saved.mac === "00-15-5D-AA-BB-CC" && saved.port_forwards[0] === "tcp::2222-:22" && saved.auto_start && saved.notes === "from the UI" && saved.drives[0].dvd && saved.drives[0].path === img, saved);
+  check("grid shows 3 CPUs", await until(async () => (await cell(D, 7)) === "3", 10000));
+  await js(`document.querySelector('.rb[data-act=settings]').click()`);
+  check("reopened dialog shows the saved drive and forward", await js(`document.querySelectorAll('#vmset-drives li').length === 1 && document.getElementById('vmset-form').port_forwards.value === 'tcp::2222-:22'`));
+  await js(`document.getElementById('vmset-cancel').click()`);
   await js(`document.querySelector('.rb[data-act=delete]').click()`);
   check("disk VM deleted", await until(async () => (await js(`${row(D)} === undefined`)), 15000));
 }

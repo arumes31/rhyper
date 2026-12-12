@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod disk;
 pub mod mcp;
 pub mod node;
+pub mod switch;
 pub mod vm;
 
 use std::path::PathBuf;

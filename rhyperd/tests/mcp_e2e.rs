@@ -78,7 +78,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "vm_checkpoint", "vm_delete", "vm_exec", "vm_serial", "node_info", "node_add", "node_list", "node_remove"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_delete", "vm_delete", "vm_exec", "vm_serial", "node_info", "node_add", "node_list", "node_remove"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -176,6 +176,17 @@ fn guest_agent_exec_over_mcp() {
     // the serial console still shows the normal boot: the agent hook hands over to the distro's init
     let (log, _) = m.tool("vm_serial", json!({ "name": "ag", "lines": 500 }));
     assert!(log.contains("Linux version"));
+
+    // pause: the guest stops answering; resume: it answers again
+    assert!(!m.tool("vm_pause", json!({ "name": "ag" })).1);
+    assert!(m.tool("vm_pause", json!({ "name": "ag" })).0.contains("already paused"));
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == "ag").unwrap()["paused"], true);
+    let (t, err) = m.tool("vm_exec", json!({ "name": "ag", "command": "echo frozen", "timeout_s": 3 }));
+    assert!(err && t.contains("timeout"), "a paused guest must not answer: {t}");
+    assert!(!m.tool("vm_resume", json!({ "name": "ag" })).1);
+    let (t, err) = m.tool("vm_exec", json!({ "name": "ag", "command": "echo thawed" }));
+    assert!(!err && t.contains("thawed"), "{t}");
 
     // clean shutdown from inside the guest
     let (t, err) = m.tool("vm_shutdown", json!({ "name": "ag", "timeout_s": 30 }));
@@ -327,4 +338,204 @@ fn foreign_disk_formats() {
     assert!(!cp(&mut m, "delete", "before").1);
     assert_eq!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0, "[]");
     assert!(!m.tool("vm_delete", json!({ "name": "dv" })).1);
+}
+
+fn sig_file(path: &Path, sig: &[u8; 16]) {
+    let mut raw = vec![0u8; 1 << 20];
+    raw[..16].copy_from_slice(sig);
+    std::fs::write(path, raw).unwrap();
+}
+
+/// Hyper-V-style settings: validation, OpenVMM mapping (checked in running guests), auto-start.
+#[test]
+fn vm_settings() {
+    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-settings-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let d = home.join("files");
+    std::fs::create_dir_all(&d).unwrap();
+    sig_file(&d.join("data.img"), b"DATADISK-0000001");
+    sig_file(&d.join("cd.iso"), b"OPTICAL-00000001");
+    let f = |n: &str| d.join(n).display().to_string();
+    let mut m = Mcp::start(&home);
+    let (k, i) = (format!(r"{PKG}\vmlinux"), format!(r"{PKG}\initrd"));
+
+    // validation
+    let bad = [
+        json!({ "firmware": "efi" }), json!({ "secure_boot": true }), json!({ "vnc_port": 5999 }),
+        json!({ "network": true, "mac": "zz" }), json!({ "port_forwards": ["tcp::1-:2"] }),
+        json!({ "network": true, "port_forwards": ["tcp::1-:2,hostfwd=tcp::3-:4"] }), json!({ "boot_order": ["hdd"] }),
+        json!({ "drives": [{ "path": "C:\\no\\such.iso", "dvd": true }] }), json!({ "on_guest_reset": "explode" }),
+    ];
+    for b in bad {
+        let mut a = json!({ "name": "lv", "kernel": k, "initrd": i, "memory_mb": 512 });
+        a.as_object_mut().unwrap().extend(b.as_object().unwrap().clone());
+        let (t, err) = m.tool("vm_create", a.clone());
+        assert!(err, "must be refused: {a} -> {t}");
+    }
+
+    // Linux VM: NAT network with a static MAC, a DVD and a data disk on SCSI
+    let (t, err) = m.tool("vm_create", json!({ "name": "lv", "kernel": k, "initrd": i, "memory_mb": 512, "agent": true, "network": true, "mac": "00-15-5D-12-34-56",
+        "drives": [{ "path": f("data.img") }, { "path": f("cd.iso"), "dvd": true }], "notes": "test VM" }));
+    assert!(!err, "{t}");
+    // vm_configure: partial update keeps the rest; refused while running
+    let (t, err) = m.tool("vm_configure", json!({ "name": "lv", "on_guest_reset": "halt", "cpus": 3 }));
+    assert!(!err, "{t}");
+    let st: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(st["cpus"], 3);
+    assert!(m.tool("vm_configure", json!({ "name": "lv", "cpus": 99 })).1, "cpus validated");
+    assert_eq!((st["on_guest_reset"].as_str(), st["network"].as_bool(), st["notes"].as_str(), st["drives"].as_array().unwrap().len()), (Some("halt"), Some(true), Some("test VM"), 2));
+    let (t, err) = m.tool("vm_start", json!({ "name": "lv" }));
+    assert!(!err, "{t}");
+    assert!(m.tool("vm_configure", json!({ "name": "lv", "notes": "x" })).0.contains("running"));
+    let cmd = "for i in $(seq 50); do [ -b /dev/sr0 ] && break; sleep 0.2; done; ls /sys/class/net; cat /sys/class/net/eth0/address; head -c 16 /dev/sda; echo; head -c 16 /dev/sr0; echo; ls /dev/sd* /dev/sr*";
+    let (t, err) = m.tool("vm_exec", json!({ "name": "lv", "command": cmd }));
+    let out = serde_json::from_str::<Value>(&t).map(|v| v["stdout"].as_str().unwrap_or("").to_string()).unwrap_or(t.clone());
+    assert!(!err && out.contains("eth0") && out.contains("00:15:5d:12:34:56"), "network adapter with the static MAC: {out}");
+    assert!(out.contains("DATADISK-0000001") && out.contains("OPTICAL-00000001"), "data disk and DVD visible: {out}");
+    assert!(!m.tool("vm_stop", json!({ "name": "lv" })).1);
+
+    // UEFI (Generation 2) with Secure Boot, TPM and a VNC console, booting an empty disk: firmware runs
+    let (t, err) = m.tool("disk_create", json!({ "path": f("uefi.vhd"), "size_gb": 1, "format": "vhd" }));
+    assert!(!err, "{t}");
+    let vnc = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (t, err) = m.tool("vm_create", json!({ "name": "g2", "disk": f("uefi.vhd"), "memory_mb": 512, "secure_boot": true, "secure_boot_template": "uefi-ca", "tpm": true,
+        "vnc_port": vnc, "drives": [{ "path": f("cd.iso"), "dvd": true }], "network": true, "port_forwards": ["tcp:127.0.0.1:0-:22"] }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_start", json!({ "name": "g2" }));
+    assert!(!err, "{t}");
+    let mut banner = [0u8; 3];
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", vnc)) {
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            if std::io::Read::read_exact(&mut c, &mut banner).is_ok() { break; }
+        }
+        assert!(Instant::now() < end, "VNC console never answered");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(&banner, b"RFB", "graphical console speaks VNC");
+    std::thread::sleep(Duration::from_secs(2));
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == "g2").unwrap()["running"], true, "UEFI VM keeps running");
+    assert!(!m.tool("vm_stop", json!({ "name": "g2" })).1);
+
+    // BIOS (Generation 1) with a boot order and a DVD on IDE
+    let (t, err) = m.tool("disk_create", json!({ "path": f("bios.vhd"), "size_gb": 1, "format": "vhd" }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_create", json!({ "name": "g1", "disk": f("bios.vhd"), "memory_mb": 512, "firmware": "bios", "boot_order": ["optical", "hdd"], "drives": [{ "path": f("cd.iso"), "dvd": true }] }));
+    assert!(!err, "{t}");
+    assert!(m.tool("vm_configure", json!({ "name": "g1", "tpm": true })).1, "no TPM on BIOS");
+    let (t, err) = m.tool("vm_start", json!({ "name": "g1" }));
+    assert!(!err, "{t}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(m.tool("vm_list", json!({})).0.contains("\"running\": true"), "BIOS VM keeps running");
+    assert!(!m.tool("vm_stop", json!({ "name": "g1" })).1);
+
+    // automatic start: a new daemon starts the VM; daemon shutdown stops its VMs (no orphans)
+    assert!(!m.tool("vm_configure", json!({ "name": "lv", "auto_start": true })).1);
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+    drop(m);
+    std::thread::sleep(Duration::from_millis(800));
+    let mut m = Mcp::start(&home);
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    let by = |n: &str| l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == n).unwrap()["running"].clone();
+    assert_eq!((by("lv"), by("g1"), by("g2")), (json!(true), json!(false), json!(false)), "only the auto-start VM runs");
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+    std::thread::sleep(Duration::from_millis(800));
+    let pidfile = home.join("vms").join("lv").join("vm.json");
+    let pid = serde_json::from_str::<Value>(&std::fs::read_to_string(pidfile).unwrap()).unwrap()["pid"].clone();
+    assert!(pid.is_null(), "VM stopped with the daemon");
+}
+
+/// Removes the test's HNS networks even when an assertion fails.
+struct SwitchGuard(std::sync::Mutex<Vec<String>>);
+impl Drop for SwitchGuard {
+    fn drop(&mut self) {
+        for id in self.0.lock().unwrap().iter() { let _ = rhyperd::switch::hns_delete(id); }
+        let _ = Command::new("powershell").args(["-NoProfile", "-Command", &format!("Remove-NetNat -Name 'rhyper-n{}' -Confirm:$false -ErrorAction SilentlyContinue", std::process::id() % 1000)]).output();
+    }
+}
+
+/// Hyper-V-style virtual switches on HNS: private, internal and NAT, with real traffic between guests and host.
+#[test]
+fn virtual_switches() {
+    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-switch-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let sw = SwitchGuard(Default::default());
+    let mut m = Mcp::start(&home);
+    let tag = std::process::id() % 1000;
+    let mk = |m: &mut Mcp, n: &str, kind: &str, subnet: Option<&str>| {
+        let mut a = json!({ "name": n, "type": kind });
+        if let Some(s) = subnet { a["subnet"] = json!(s); }
+        let (t, err) = m.tool("switch_create", a);
+        assert!(!err, "{t}");
+        let v: Value = serde_json::from_str(&t).unwrap();
+        sw.0.lock().unwrap().push(v["id"].as_str().unwrap().to_string());
+        v
+    };
+    let (p, i, n) = (format!("p{tag}"), format!("i{tag}"), format!("n{tag}"));
+    let pv = mk(&mut m, &p, "private", None);
+    assert!(rhyperd::switch::hns_ids().unwrap().contains(&pv["id"].as_str().unwrap().to_string()), "HNS network exists");
+    assert!(m.tool("switch_create", json!({ "name": p, "type": "private" })).0.contains("already exists"));
+    assert!(m.tool("switch_create", json!({ "name": "x1", "type": "hub" })).1);
+    assert!(m.tool("switch_create", json!({ "name": "x2", "type": "internal", "subnet": "10.0.0.5/24" })).1);
+    assert!(m.tool("switch_create", json!({ "name": "x3", "type": "external", "adapter": "no such adapter" })).0.contains("no physical network adapter"));
+    mk(&mut m, &i, "internal", Some("192.168.231.0/24"));
+    assert!(m.tool("switch_create", json!({ "name": n, "type": "nat" })).0.contains("only one internal or nat"));
+    let l: Value = serde_json::from_str(&m.tool("switch_list", json!({})).0).unwrap();
+    assert_eq!(l["switches"].as_array().unwrap().iter().filter(|s| s["active"] == true).count(), 2);
+
+    let (k, ird) = (format!(r"{PKG}\vmlinux"), format!(r"{PKG}\initrd"));
+    let vm = |m: &mut Mcp, name: &str, switch: &str, mac: &str| {
+        let (t, err) = m.tool("vm_create", json!({ "name": name, "kernel": k, "initrd": ird, "memory_mb": 512, "agent": true, "switch": switch, "mac": mac }));
+        assert!(!err, "{t}");
+        let (t, err) = m.tool("vm_start", json!({ "name": name }));
+        assert!(!err, "{name}: {t}");
+    };
+    assert!(m.tool("vm_create", json!({ "name": "bad", "kernel": k, "switch": "nope" })).0.contains("unknown switch"));
+    vm(&mut m, "va", &p, "00-15-5D-77-00-02");
+    vm(&mut m, "vb", &p, "00-15-5D-77-00-03");
+    vm(&mut m, "vi", &i, "00-15-5D-77-01-0A");
+    let exec = |m: &mut Mcp, name: &str, cmd: &str| {
+        let (t, err) = m.tool("vm_exec", json!({ "name": name, "command": cmd, "timeout_s": 60 }));
+        let v: Value = serde_json::from_str(&t).unwrap_or(json!({ "stdout": t }));
+        (err, format!("{}{}", v["stdout"].as_str().unwrap_or(""), v["stderr"].as_str().unwrap_or("")), v["exit_code"].as_i64().unwrap_or(-1))
+    };
+    let up = |ip: &str| format!("for i in $(seq 50); do [ -e /sys/class/net/eth0 ] && break; sleep 0.2; done; ip link set eth0 up; ip addr add {ip}/24 dev eth0; sleep 1; ");
+
+    // private: VM to VM
+    exec(&mut m, "vb", &up("10.77.0.3"));
+    let (err, out, code) = exec(&mut m, "va", &format!("{}ping -c 3 -W 2 10.77.0.3", up("10.77.0.2")));
+    assert!(!err && code == 0, "private switch: VMs reach each other: {out}");
+    // internal: the host reaches the VM, not the private one
+    exec(&mut m, "vi", &up("192.168.231.10"));
+    let ping = Command::new("ping").args(["-n", "3", "-w", "2000", "192.168.231.10"]).output().unwrap();
+    assert!(ping.status.success(), "internal switch: host reaches the VM: {}", String::from_utf8_lossy(&ping.stdout));
+    let ping = Command::new("ping").args(["-n", "1", "-w", "1000", "10.77.0.3"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&ping.stdout).contains("TTL="), "private switch is not reachable from the host");
+
+    assert!(m.tool("switch_delete", json!({ "name": p })).0.contains("used by"));
+    for v in ["va", "vb", "vi"] {
+        assert!(!m.tool("vm_stop", json!({ "name": v })).1);
+        assert!(!m.tool("vm_delete", json!({ "name": v })).1);
+    }
+    for s in [&p, &i] {
+        let (t, err) = m.tool("switch_delete", json!({ "name": s }));
+        assert!(!err, "{t}");
+    }
+    assert!(!rhyperd::switch::hns_ids().unwrap().contains(&pv["id"].as_str().unwrap().to_string()), "HNS network removed");
+
+    // nat: the VM reaches its gateway (the host) and through WinNAT the internet
+    mk(&mut m, &n, "nat", Some("192.168.232.0/24"));
+    vm(&mut m, "vn", &n, "00-15-5D-77-02-0B");
+    let (err, out, code) = exec(&mut m, "vn", &format!("{}ip route add default via 192.168.232.1; ping -c 2 -W 2 192.168.232.1 && ping -c 2 -W 3 1.1.1.1", up("192.168.232.10")));
+    assert!(!err && code == 0, "nat switch: gateway and internet: {out}");
+    assert!(!m.tool("vm_stop", json!({ "name": "vn" })).1);
+    assert!(!m.tool("vm_delete", json!({ "name": "vn" })).1);
+    let (t, err) = m.tool("switch_delete", json!({ "name": n }));
+    assert!(!err, "{t}");
 }

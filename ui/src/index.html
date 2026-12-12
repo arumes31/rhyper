@@ -13,6 +13,8 @@
   <svg class="sprite" aria-hidden="true">
     <symbol id="i-new" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 21h8M12 17v4M12 7.5v6M9 10.5h6"/></symbol>
     <symbol id="i-start" viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></symbol>
     <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5"/></symbol>
     <symbol id="i-checkpoint" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
@@ -82,6 +84,8 @@
         <button class="rb" data-act="stop" disabled><svg><use href="#i-stop"/></svg>Stop</button>
         <button class="rb" data-act="restart" disabled><svg><use href="#i-restart"/></svg>Restart</button>
         <button class="rb" data-act="shutdown" disabled><svg><use href="#i-stop"/></svg>Shut<br>down</button>
+        <button class="rb" data-act="pause" disabled><svg><use href="#i-pause"/></svg>Pause</button>
+        <button class="rb" data-act="resume" disabled><svg><use href="#i-start"/></svg>Resume</button>
       </div>
       <div class="glabel">Power</div>
     </div>
@@ -90,6 +94,7 @@
         <button class="rb" data-act="terminal" disabled><svg><use href="#i-terminal"/></svg>Terminal</button>
         <button class="rb" data-act="logs" disabled><svg><use href="#i-logs"/></svg>Logs</button>
         <button class="rb" data-act="default" disabled><svg><use href="#i-default"/></svg>Set<br>default</button>
+        <button class="rb" data-act="settings" disabled><svg><use href="#i-settings"/></svg>Settings</button>
         <button class="rb" data-act="checkpoint" disabled><svg><use href="#i-checkpoint"/></svg>Check-<br>point</button>
         <button class="rb" data-act="delete" disabled><svg><use href="#i-delete"/></svg>Delete</button>
       </div>
@@ -149,10 +154,13 @@
     <li role="menuitem" data-act="stop">Stop</li>
     <li role="menuitem" data-act="restart">Restart</li>
     <li role="menuitem" data-act="shutdown">Shut down</li>
+    <li role="menuitem" data-act="pause">Pause</li>
+    <li role="menuitem" data-act="resume">Resume</li>
     <li class="sep"></li>
     <li role="menuitem" data-act="terminal">Open terminal</li>
     <li role="menuitem" data-act="logs">Show logs</li>
     <li role="menuitem" data-act="default">Set as default</li>
+    <li role="menuitem" data-act="settings">Settings</li>
     <li role="menuitem" data-act="checkpoint">Checkpoint</li>
     <li role="menuitem" data-act="delete">Delete</li>
   </ul>
@@ -186,6 +194,44 @@
       <div class="buttons-row">
         <button type="button" id="newvm-cancel">Cancel</button>
         <button type="submit" class="primary" id="newvm-create">Create</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="vmset" class="wide" aria-labelledby="vmset-title">
+    <form id="vmset-form" method="dialog">
+      <h2 id="vmset-title">Settings</h2>
+      <p class="hint" id="vmset-running" hidden>The VM is running: settings can be changed only while it is stopped.</p>
+      <fieldset><legend>Processor and memory</legend>
+        <label>Processors <input name="cpus" type="number" min="1" max="64" required></label>
+        <label>Memory (MB) <input name="memory_mb" type="number" min="128" step="128" required></label>
+        <label class="inline"><input type="checkbox" name="nested_virt"> Nested virtualization</label>
+      </fieldset>
+      <fieldset data-fw><legend>Firmware and security</legend>
+        <label>Firmware <select name="firmware"><option value="">UEFI (Generation 2)</option><option value="bios">BIOS (Generation 1)</option></select></label>
+        <label class="inline"><input type="checkbox" name="secure_boot"> Secure Boot</label>
+        <label>Template <select name="secure_boot_template"><option value="">Default</option><option value="windows">Microsoft Windows</option><option value="uefi-ca">Microsoft UEFI CA</option></select></label>
+        <label class="inline"><input type="checkbox" name="tpm"> TPM</label>
+        <label>BIOS boot order <input name="boot_order" placeholder="optical,hdd,net,floppy"></label>
+      </fieldset>
+      <fieldset class="col"><legend>Drives</legend>
+        <ul id="vmset-drives" class="cp-list"></ul>
+        <button type="button" id="vmset-add-drive">Add drive</button>
+      </fieldset>
+      <fieldset class="col"><legend>Network adapter</legend>
+        <label class="inline"><input type="checkbox" name="network"> Connected to NAT</label>
+        <label>MAC address (empty = dynamic) <input name="mac" placeholder="00-15-5D-01-02-03"></label>
+        <label>Port forwards, one per line <textarea name="port_forwards" rows="2" placeholder="tcp::2222-:22"></textarea></label>
+      </fieldset>
+      <fieldset class="col"><legend>Console, start and reset</legend>
+        <label>Graphical console VNC port (empty = none) <input name="vnc_port" type="number" min="1024" max="65535"></label>
+        <label class="inline"><input type="checkbox" name="auto_start"> Start automatically with rhyper</label>
+        <label>When the guest reboots <select name="on_guest_reset"><option value="">Restart it</option><option value="halt">Halt for inspection</option></select></label>
+        <label>Notes <textarea name="notes" rows="2"></textarea></label>
+      </fieldset>
+      <p class="error" id="vmset-error" hidden></p>
+      <div class="buttons-row">
+        <button type="button" id="vmset-cancel">Cancel</button>
+        <button type="submit" class="primary" id="vmset-save">Save</button>
       </div>
     </form>
   </dialog>

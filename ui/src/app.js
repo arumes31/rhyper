@@ -31,16 +31,16 @@ const VIEWS = {
           ...v, id: v.name, state: v.running ? "Running" : "Stopped", kindLabel: v.kind.toUpperCase(), nodeLabel: "This computer",
           defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected), cpus: "", memory: "",
         })),
-        ...[...rh, ...remote.flat()].map(({ vm, running, node }) => ({
+        ...[...rh, ...remote.flat()].map(({ vm, running, paused, node }) => ({
           id: vmId(vm.name, node), name: vm.name, node, nodeLabel: node || "This computer",
-          kind: "rhyper", running, state: running ? "Running" : "Stopped", kindLabel: "RHYPER",
+          kind: "rhyper", running, paused, state: paused ? "Paused" : running ? "Running" : "Stopped", kindLabel: "RHYPER",
           version: vm.kernel ? "Linux" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
-          cpus: vm.cpus, memory: `${vm.memory_mb} MB`, agent: vm.agent, disk: vm.disk,
+          cpus: vm.cpus, memory: `${vm.memory_mb} MB`, agent: vm.agent, disk: vm.disk, cfg: vm,
         })),
       ];
     },
     enabled(v, act) {
-      if (v.kind === "rhyper") return { start: !v.running, stop: v.running, restart: v.running, shutdown: v.running && v.agent, checkpoint: !v.running && !!v.disk, delete: !v.running, logs: true }[act] ?? false;
+      if (v.kind === "rhyper") return { settings: true, start: !v.running, stop: v.running, restart: v.running, pause: v.running && !v.paused, resume: !!v.paused, shutdown: v.running && v.agent && !v.paused, checkpoint: !v.running && !!v.disk, delete: !v.running, logs: true }[act] ?? false;
       return { start: !v.running, stop: v.running, restart: v.running, terminal: true, default: !v.default, delete: !v.protected }[act] ?? false;
     },
     confirm: {
@@ -402,6 +402,7 @@ async function run(act) {
   if (act === "logs") return openLogs(r);
   if (act === "terminal") return openTerminal(r);
   if (act === "checkpoint") return openCheckpoints(r);
+  if (act === "settings") return openSettings(r);
   const ask = V().confirm?.[act];
   if (ask && !confirm(ask(r))) return;
   busy = true;
@@ -609,4 +610,66 @@ $("cp-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   await cpRun("create", e.target.cp.value.trim());
   if ($("cp-error").hidden) e.target.reset();
+});
+
+// VM settings dialog (Hyper-V's Settings): every field maps to vm_configure
+let setVm = null;
+function driveRow(d = { path: "", dvd: false, read_only: false }) {
+  const path = el("input", { type: "text", value: d.path, placeholder: "C:\\path\\disk.vhd or .iso", required: true });
+  path.dataset.k = "path";
+  const dvd = el("input", { type: "checkbox", checked: d.dvd }); dvd.dataset.k = "dvd";
+  const ro = el("input", { type: "checkbox", checked: d.read_only }); ro.dataset.k = "read_only";
+  const rm = el("button", { type: "button", textContent: "Remove" });
+  const li = el("li", {}, [path, el("label", { className: "inline" }, [dvd, " DVD"]), el("label", { className: "inline" }, [ro, " Read-only"]), rm]);
+  rm.onclick = () => li.remove();
+  return li;
+}
+function openSettings(v) {
+  setVm = v;
+  const c = v.cfg, f = $("vmset-form");
+  f.reset();
+  $("vmset-title").textContent = `Settings: ${v.name}`;
+  $("vmset-error").hidden = true;
+  $("vmset-running").hidden = !v.running;
+  $("vmset-save").disabled = v.running;
+  f.cpus.value = c.cpus; f.memory_mb.value = c.memory_mb;
+  for (const k of ["nested_virt", "secure_boot", "tpm", "network", "auto_start"]) f[k].checked = !!c[k];
+  for (const k of ["firmware", "secure_boot_template", "mac", "on_guest_reset", "notes"]) f[k].value = c[k] ?? "";
+  f.boot_order.value = (c.boot_order || []).join(",");
+  f.port_forwards.value = (c.port_forwards || []).join("\n");
+  f.vnc_port.value = c.vnc_port ?? "";
+  // firmware applies to disk-booted VMs; Linux direct boot has none
+  document.querySelector("#vmset [data-fw]").hidden = !!c.kernel;
+  $("vmset-drives").replaceChildren(...(c.drives || []).map(driveRow));
+  $("vmset").showModal();
+}
+$("vmset-add-drive").addEventListener("click", () => $("vmset-drives").append(driveRow()));
+$("vmset-cancel").addEventListener("click", () => $("vmset").close());
+$("vmset-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const list = (s, sep) => s.split(sep).map((x) => x.trim()).filter(Boolean);
+  const args = {
+    ...vmArgs(setVm), cpus: +f.cpus.value, memory_mb: +f.memory_mb.value,
+    nested_virt: f.nested_virt.checked, network: f.network.checked, auto_start: f.auto_start.checked,
+    mac: f.mac.value.trim(), port_forwards: list(f.port_forwards.value, "\n"), notes: f.notes.value, on_guest_reset: f.on_guest_reset.value,
+    vnc_port: f.vnc_port.value ? +f.vnc_port.value : null,
+    drives: [...document.querySelectorAll("#vmset-drives li")].map((li) => ({
+      path: li.querySelector("[data-k=path]").value.trim(), dvd: li.querySelector("[data-k=dvd]").checked, read_only: li.querySelector("[data-k=read_only]").checked,
+    })),
+  };
+  if (!setVm.cfg.kernel) Object.assign(args, {
+    firmware: f.firmware.value, secure_boot: f.secure_boot.checked, secure_boot_template: f.secure_boot_template.value, tpm: f.tpm.checked, boot_order: list(f.boot_order.value, ","),
+  });
+  $("vmset-save").disabled = true;
+  try {
+    await rhyper("vm_configure", args);
+    $("vmset").close();
+    await refresh();
+  } catch (err) {
+    $("vmset-error").textContent = String(err);
+    $("vmset-error").hidden = false;
+  } finally {
+    $("vmset-save").disabled = setVm.running;
+  }
 });

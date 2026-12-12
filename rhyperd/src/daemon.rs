@@ -43,6 +43,11 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     let ep = json!({ "port": listener.local_addr().unwrap().port(), "token": token, "pid": std::process::id() });
     std::fs::write(endpoint_file(), ep.to_string()).expect("write endpoint file");
     let store = Arc::new(store);
+    crate::switch::ensure_all(); // HNS networks do not survive a reboot
+    // automatic start action
+    for (vm, _) in store.list() {
+        if vm.settings.auto_start { let _ = store.start(&vm.name); }
+    }
     if let Some(addr) = listen {
         let remote = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
         let (cfg, (_, _, rtoken)) = (crate::node::server_config(), crate::node::identity());
@@ -92,6 +97,7 @@ fn session(store: &Store, token: &str, conn: Box<dyn Stream>, local: bool) -> st
             }
         };
         if req["method"] == "rhyper/shutdown" && local {
+            store.stop_all(); // VMs belong to this daemon: none may outlive it unmanaged
             let _ = std::fs::remove_file(endpoint_file());
             writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))?;
             std::process::exit(0);

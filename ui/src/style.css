@@ -94,6 +94,10 @@ dialog label.inline { flex-direction: row; align-items: center; gap: 6px; color:
 .cp-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); max-height: 180px; overflow: auto; }
 .cp-list li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid var(--line); }
 .cp-list li:first-child { border-top: 0; } .cp-list li span { flex: 1; } .cp-list li.none { color: var(--muted); }
+dialog.wide { width: 620px; } dialog.wide form { max-height: 80vh; overflow: auto; }
+dialog fieldset.col { flex-direction: column; gap: 8px; } dialog fieldset { flex-wrap: wrap; align-items: flex-end; }
+dialog textarea, dialog select { padding: 5px 7px; border: 1px solid var(--line); font: inherit; color: var(--text); user-select: text; }
+.cp-list li input[type=text] { flex: 1; }
 dialog .hint { margin: 0; font-size: 12px; color: var(--muted); } dialog code { user-select: text; }
 dialog select, dialog input:not([type=radio]):not([type=checkbox]) { padding: 5px 7px; border: 1px solid var(--line); font: inherit; color: var(--text); user-select: text; }
 dialog fieldset { border: 1px solid var(--line); display: flex; gap: 16px; padding: 6px 10px; }

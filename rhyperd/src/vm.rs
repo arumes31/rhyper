@@ -15,6 +15,22 @@ static VMS: Mutex<Option<HashMap<String, Child>>> = Mutex::new(None);
 /// Agent serial port and open connection of each running VM that has the agent.
 static AGENTS: Mutex<Option<HashMap<String, (u16, Option<crate::agent::AgentConn>)>>> = Mutex::new(None);
 
+/// Newest copy of a Windows component file in the component store (WinSxS), by folder version.
+// shortcut: relies on Windows keeping Hyper-V's payload after the role is removed; ship the ROMs with an installer if that changes.
+fn winsxs(prefix: &str, file: &str) -> Option<String> {
+    let dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("WinSxS");
+    let ver = |n: &str| n.split('_').nth(3).map(|v| v.split('.').map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>()).unwrap_or_default();
+    fs::read_dir(dir).ok()?.flatten()
+        .filter_map(|e| { let n = e.file_name().into_string().ok()?; (n.starts_with(prefix) && e.path().join(file).is_file()).then_some(n) })
+        .max_by_key(|n| ver(n))
+        .map(|n| PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("WinSxS").join(n).join(file).display().to_string())
+}
+
+/// VMs paused through OpenVMM's console (its REPL).
+static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn paused(name: &str) -> bool { PAUSED.lock().unwrap().iter().any(|n| n == name) }
+
 /// OpenVMM keeps running after its guest powers off; end it then, so the VM reads as stopped.
 fn watch_for_halt(name: String, log: PathBuf, pid: u32) {
     std::thread::spawn(move || loop {
@@ -46,6 +62,7 @@ pub fn running(name: &str) -> bool {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Default)]
 pub struct VmConfig {
     pub name: String,
     pub cpus: u32,
@@ -62,6 +79,88 @@ pub struct VmConfig {
     /// Inject the rhyper guest agent (Linux direct boot with an initrd).
     #[serde(default)]
     pub agent: bool,
+    #[serde(flatten)]
+    pub settings: Settings,
+}
+
+/// The Hyper-V-style settings OpenVMM can apply (see `vm_configure`).
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// "uefi" (Generation 2, default for disk boot) or "bios" (Generation 1, PC/AT).
+    pub firmware: String,
+    pub secure_boot: bool,
+    /// "windows" or "uefi-ca" (Secure Boot template).
+    pub secure_boot_template: String,
+    pub tpm: bool,
+    pub nested_virt: bool,
+    /// More hard disks and DVD drives (ISO files).
+    pub drives: Vec<Drive>,
+    /// A network adapter on rhyper's NAT (user-mode, outbound plus port forwards).
+    pub network: bool,
+    /// A network adapter on this rhyper virtual switch (switch_create); empty: none.
+    pub switch: String,
+    /// Static MAC address of the VM's adapter (the switch one if set, else the NAT one); empty: dynamic.
+    pub mac: String,
+    /// Port forwards from the host into the guest, e.g. "tcp::2222-:22".
+    pub port_forwards: Vec<String>,
+    /// Graphical console over VNC on this port (127.0.0.1); none: no video device.
+    pub vnc_port: Option<u16>,
+    /// BIOS boot order, from optical, hdd, net, floppy.
+    pub boot_order: Vec<String>,
+    /// Start this VM when the rhyper daemon starts (automatic start action).
+    pub auto_start: bool,
+    /// "reset" (default) or "halt" when the guest asks to reboot.
+    pub on_guest_reset: String,
+    pub notes: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct Drive {
+    pub path: String,
+    pub dvd: bool,
+    pub read_only: bool,
+}
+
+impl Settings {
+    pub fn validate(&self, linux: bool) -> Result<(), String> {
+        let one_of = |v: &str, ok: &[&str], what: &str| if v.is_empty() || ok.contains(&v) { Ok(()) } else { Err(format!("{what} must be one of {}", ok.join(", "))) };
+        one_of(&self.firmware, &["uefi", "bios"], "firmware")?;
+        one_of(&self.secure_boot_template, &["windows", "uefi-ca"], "secure_boot_template")?;
+        one_of(&self.on_guest_reset, &["reset", "halt"], "on_guest_reset")?;
+        if linux && !self.firmware.is_empty() { return Err("firmware applies to disk-booted VMs, not Linux direct boot".into()); }
+        if (self.secure_boot || !self.secure_boot_template.is_empty() || self.tpm) && (linux || self.firmware == "bios") {
+            return Err("Secure Boot and TPM need UEFI firmware".into());
+        }
+        if !self.boot_order.is_empty() && self.firmware != "bios" { return Err("boot_order applies to BIOS firmware".into()); }
+        let mut seen = Vec::new();
+        for b in &self.boot_order {
+            one_of(b, &["optical", "hdd", "net", "floppy"], "boot_order entries")?;
+            if seen.contains(&b) { return Err(format!("boot_order lists {b} twice")); }
+            seen.push(b);
+        }
+        for d in &self.drives {
+            if !Path::new(&d.path).is_file() { return Err(format!("file not found: {}", d.path)); }
+        }
+        if !self.mac.is_empty() {
+            let ok = self.mac.split('-').count() == 6 && self.mac.split('-').all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
+            if !ok { return Err("mac must look like 00-15-5D-01-02-03".into()); }
+        }
+        for f in &self.port_forwards {
+            // proto:[host_addr]:host_port-[guest_addr]:guest_port, as OpenVMM's hostfwd
+            let ok = (f.starts_with("tcp:") || f.starts_with("udp:")) && f.contains('-') && !f.contains(',') && f.chars().all(|c| c.is_ascii_alphanumeric() || ":.-[]".contains(c));
+            if !ok { return Err(format!("port forward {f:?} must look like tcp::2222-:22")); }
+        }
+        if !self.port_forwards.is_empty() && !self.network { return Err("port_forwards need network: true (rhyper NAT)".into()); }
+        if !self.mac.is_empty() && !self.network && self.switch.is_empty() { return Err("mac needs a network adapter (network or switch)".into()); }
+        if !self.switch.is_empty() { crate::switch::get(&self.switch)?; }
+        if let Some(p) = self.vnc_port {
+            if p < 1024 { return Err("vnc_port must be 1024-65535".into()); }
+            if linux { return Err("the graphical console needs UEFI or BIOS firmware".into()); }
+        }
+        Ok(())
+    }
 }
 
 pub struct Store {
@@ -113,6 +212,7 @@ impl Store {
         for f in [&vm.kernel, &vm.initrd, &vm.disk].into_iter().flatten() {
             if !Path::new(f).is_file() { return Err(format!("file not found: {f}")); }
         }
+        vm.settings.validate(vm.kernel.is_some())?;
         if vm.agent && vm.initrd.is_none() {
             return Err("agent needs Linux direct boot with an initrd".into());
         }
@@ -140,7 +240,95 @@ impl Store {
         Ok(())
     }
 
+    /// OpenVMM arguments for firmware, storage, network, console and the other settings.
+    fn settings_args(&self, vm: &VmConfig) -> Result<Vec<String>, String> {
+        let st = &vm.settings;
+        let linux = vm.kernel.is_some();
+        let bios = st.firmware == "bios";
+        let mut a: Vec<String> = Vec::new();
+        let mut push = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
+        // every drive: (path, dvd, read_only); the boot disk first
+        let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, false))
+            .chain(st.drives.iter().map(|d| (d.path.clone(), d.dvd, d.read_only))).collect();
+        let flags = |dvd: bool, ro: bool| format!("{}{}", if dvd { ",dvd" } else { "" }, if ro && !dvd { ",ro" } else { "" });
+        if bios {
+            // Hyper-V's BIOS and VGA ROMs: OpenVMM loads them from System32, which loses them with the Hyper-V role
+            let bios = winsxs("amd64_hyperv-vmfirmware-pcat_", "vmfirmwarepcat.dll").ok_or("Generation 1 BIOS (vmfirmwarepcat.dll) not found in Windows")?;
+            let vga = winsxs("amd64_hyperv-vmemulateddevices_", "vmemulateddevices.dll").ok_or("Generation 1 VGA BIOS (vmemulateddevices.dll) not found in Windows")?;
+            push(&["--pcat", "--pcat-firmware", &bios, "--vga-firmware", &vga]);
+            if !st.boot_order.is_empty() { push(&["--pcat-boot-order", &st.boot_order.join(",")]); }
+            if drives.len() > 4 { return Err("BIOS VMs have 2 IDE channels: at most 4 drives".into()); }
+            for (i, (p, dvd, ro)) in drives.iter().enumerate() {
+                // IDE channel (p/s) and device (0/1), in order
+                push(&["--ide", &format!("file:{p}{},{},{}", flags(*dvd, *ro), ["p", "p", "s", "s"][i], ["0", "1", "0", "1"][i])]);
+            }
+        } else {
+            if !linux {
+                let fw = self.openvmm.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
+                    .map(|r| r.join(".packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd"))
+                    .ok_or("cannot locate UEFI firmware")?;
+                push(&["--uefi", &format!("firmware={}", fw.display())]);
+                if st.secure_boot { push(&["--secure-boot"]); }
+                if !st.secure_boot_template.is_empty() { push(&["--secure-boot-template", &st.secure_boot_template]); }
+                if st.tpm { push(&["--tpm"]); }
+            }
+            if !drives.is_empty() {
+                push(&["--vmbus-scsi", "id=scsi0"]);
+                for (p, dvd, ro) in &drives { push(&["--disk", &format!("file:{p}{},on=scsi0", flags(*dvd, *ro))]); }
+            }
+        }
+        if !st.switch.is_empty() {
+            let sw = crate::switch::get(&st.switch)?;
+            let mac = if st.mac.is_empty() { String::new() } else { format!("mac={}:", st.mac) };
+            push(&["--net", &format!("{mac}dio:{}", sw.id)]);
+        }
+        if st.network {
+            let mut net = String::new();
+            if !st.mac.is_empty() && st.switch.is_empty() { net.push_str(&format!("mac={}:", st.mac)); }
+            net.push_str("consomme");
+            if !st.port_forwards.is_empty() {
+                net.push(':');
+                net.push_str(&st.port_forwards.iter().map(|f| format!("hostfwd={f}")).collect::<Vec<_>>().join(","));
+            }
+            push(&["--net", &net]);
+        }
+        // VMBus devices on a Linux direct-boot VM need the Hyper-V enlightenments
+        if linux && (!drives.is_empty() || st.network || !st.switch.is_empty()) { push(&["--hv"]); }
+        if let Some(port) = st.vnc_port { push(&["--gfx", "--vnc-port", &port.to_string()]); }
+        if st.nested_virt { push(&["--nested-virt"]); }
+        if st.on_guest_reset == "halt" { push(&["--guest-reset-action", "halt"]); }
+        Ok(a)
+    }
+
+    /// Changes a stopped VM's settings (Hyper-V's Settings dialog).
+    pub fn configure(&self, name: &str, settings: Settings, cpus: Option<u32>, memory_mb: Option<u32>) -> Result<(), String> {
+        let mut vm = self.load(name)?;
+        if running(name) { return Err(format!("{name} is running; stop it first")); }
+        settings.validate(vm.kernel.is_some())?;
+        if let Some(c) = cpus { if !(1..=64).contains(&c) { return Err("cpus must be 1-64".into()); } vm.cpus = c; }
+        if let Some(m) = memory_mb { if !(128..=1_048_576).contains(&m) { return Err("memory_mb must be 128-1048576".into()); } vm.memory_mb = m; }
+        vm.settings = settings;
+        self.save(&vm)
+    }
+
+    /// Stops every VM this daemon runs (daemon shutdown).
+    pub fn stop_all(&self) {
+        let names: Vec<String> = VMS.lock().unwrap().get_or_insert_with(HashMap::new).keys().cloned().collect();
+        for n in names { let _ = self.stop(&n); }
+    }
+
     pub fn start(&self, name: &str) -> Result<u32, String> {
+        // a switch created moments ago may not take ports yet
+        let mut tries = 0;
+        loop {
+            match self.start_once(name) {
+                Err(e) if e.contains("failed to create switch port") && tries < 30 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(1000)); }
+                r => return r,
+            }
+        }
+    }
+
+    fn start_once(&self, name: &str) -> Result<u32, String> {
         let mut vm = self.load(name)?;
         if running(name) { return Err(format!("{name} is already running")); }
         let mut args: Vec<String> = vec!["-p".into(), vm.cpus.to_string(), "-m".into(), format!("{}M", vm.memory_mb)];
@@ -159,15 +347,7 @@ impl Store {
             }
             args.extend(["-c".into(), cmdline.trim().to_string()]);
         }
-        if let (Some(d), Some(_)) = (&vm.disk, &vm.kernel) {
-            // VMBus (for the SCSI controller) needs the Hyper-V enlightenments
-            args.extend(["--hv".into(), "--vmbus-scsi".into(), "id=scsi0".into(), "--disk".into(), format!("file:{d},on=scsi0")]);
-        } else if let Some(d) = &vm.disk {
-            let fw = self.openvmm.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
-                .map(|r| r.join(".packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd"))
-                .ok_or("cannot locate UEFI firmware")?;
-            args.extend(["--uefi".into(), format!("firmware={}", fw.display()), "--vmbus-scsi".into(), "id=scsi0".into(), "--disk".into(), format!("file:{d},on=scsi0")]);
-        }
+        args.extend(self.settings_args(&vm)?);
         args.extend(["--com1".into(), format!("file={}", self.serial_log(name).display())]);
         let child = Command::new(&self.openvmm)
             .args(&args)
@@ -204,6 +384,7 @@ impl Store {
         let Some(mut child) = child else { return Err(format!("{name} is not running")) };
         if child.try_wait().map_err(|e| e.to_string())?.is_some() { return Err(format!("{name} is not running")); }
         AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
+        PAUSED.lock().unwrap().retain(|n| n != name);
         child.kill().map_err(|e| e.to_string())?;
         child.wait().map_err(|e| e.to_string())?;
         vm.pid = None;
@@ -258,6 +439,20 @@ impl Store {
             "delete" => fs::remove_file(&file).map(|_| format!("checkpoint {cp} deleted")).map_err(|_| format!("no checkpoint {cp}")),
             _ => Err(format!("unknown checkpoint operation {op}")),
         }
+    }
+
+/// Pause (`true`) or resume a running VM through OpenVMM's REPL on its stdin.
+    pub fn pause(&self, name: &str, pause: bool) -> Result<(), String> {
+        use std::io::Write;
+        self.load(name)?;
+        if !running(name) { return Err(format!("{name} is not running")); }
+        if paused(name) == pause { return Err(format!("{name} is {}", if pause { "already paused" } else { "not paused" })); }
+        let mut g = VMS.lock().unwrap();
+        let stdin = g.as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()).ok_or("VM console not available")?;
+        writeln!(stdin, "{}", if pause { "pause" } else { "resume" }).and_then(|_| stdin.flush()).map_err(|e| e.to_string())?;
+        let mut p = PAUSED.lock().unwrap();
+        if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
+        Ok(())
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {
