@@ -40,7 +40,7 @@ pub fn tools() -> Value {
             "user": { "type": "string", "description": "a local administrator" }, "password": s,
             "ssh_port": { "type": "integer", "description": "host port forwarded to the guest's 22; default: from the VM's port_forwards" } } } },
         { "name": "windows_catalog", "description": "App names and Windows feature names that vm_install_windows and vm_install_apps accept, with the winget ids or feature names they map to.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "vm_install_status", "description": "Progress of vm_install_windows from the VM's serial log: phase, progress lines, done or failed. Once done and the VM is off, deletes the answer media.",
+        { "name": "vm_install_status", "description": "Progress of vm_install_windows or vm_install_linux. Windows: phase, progress lines, done or failed from the VM's serial log; once done and the VM is off, deletes the answer media. Linux: phase installing (copy, resize, seed, start), failed, stopped, booting (agent not answering yet), cloud-init (first boot running), ready or ready_with_errors, with hostname and IPs once the agent answers.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 20 } } } }
     ])
 }
@@ -622,6 +622,7 @@ pub fn parse_status(log: &str, lines: usize) -> Value {
 
 fn status(store: &Store, a: &Value) -> Result<String, String> {
     let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
+    if crate::linux::is_install(store, name) { return crate::linux::status(store, name); }
     let mut vm = store.load(name)?;
     let mut log = std::fs::read(store.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     // vm_install_apps output (COM1 may be busy or absent)

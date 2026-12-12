@@ -16,9 +16,10 @@ fn agent_path() -> std::path::PathBuf {
 struct Mcp { child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout>, id: u64 }
 
 impl Mcp {
-    fn start(home: &Path) -> Self {
+    fn start(home: &Path) -> Self { Self::start_in(&home.join("vms"), &home.join("run")) }
+    fn start_in(vms: &Path, run: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rhyperd"))
-            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run")).env("RHYPER_WSL_RESERVE_MB", "0")
+            .arg("mcp").env("RHYPER_HOME", vms).env("RHYPER_RUNTIME", run).env("RHYPER_WSL_RESERVE_MB", "0")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -83,7 +84,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_install_linux", "vm_linux_apps", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -1190,4 +1191,181 @@ fn screen_keyboard_mouse_over_mcp() {
     let (t, _) = m.tool("vm_wait_screen", json!({ "name": "ub", "timeout_s": 10 }));
     assert!(t.ends_with("(timed out)"), "the UEFI front page reacted to the mouse: update the docs ({t})");
     assert!(!m.tool("vm_stop", json!({ "name": "ub" })).1);
+}
+
+/// curl.exe on this host (-k: Portainer's certificate is self-signed). A body goes through stdin, so secrets stay off
+/// the command line. Returns (HTTP status, body).
+fn curl(args: &[&str], body: Option<&str>) -> (u16, String) {
+    let mut c = Command::new("curl.exe");
+    c.args(["-sk", "--max-time", "30", "-w", "\n%{http_code}"]).args(args).stdout(Stdio::piped()).stdin(Stdio::piped());
+    if body.is_some() { c.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]); }
+    let mut ch = c.spawn().expect("curl.exe");
+    if let Some(b) = body { ch.stdin.take().unwrap().write_all(b.as_bytes()).unwrap(); }
+    let out = String::from_utf8_lossy(&ch.wait_with_output().unwrap().stdout).into_owned();
+    let (b, code) = out.rsplit_once('\n').unwrap_or(("", "0"));
+    (code.trim().parse().unwrap_or(0), b.to_string())
+}
+
+fn exec(m: &mut Mcp, vm: &str, cmd: &str) -> String {
+    let (t, err) = m.tool("vm_exec", json!({ "name": vm, "command": cmd, "timeout_s": 300 }));
+    let r: Value = serde_json::from_str(&t).unwrap_or_else(|_| panic!("{vm}: {t}"));
+    assert!(!err && r["exit_code"] == 0, "{vm}: {cmd}: {t}");
+    r["stdout"].as_str().unwrap().to_string()
+}
+
+fn until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() { return v; }
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+/// The Docker lab, from scratch, over MCP only: lnx-docker1 (Portainer server, Nginx Proxy Manager), lnx-docker2 and
+/// lnx-docker3 (Portainer agents), Docker and watchtower on all, on one nat switch with static IPs, then checked from
+/// this host. Uses host ports 80, 81 and 9443 and the host's one nat switch, so it runs only when asked:
+/// `cargo test --test mcp_e2e docker_lab -- --ignored --nocapture`.
+/// RHYPER_LAB_IMAGE: the cloud image (default %TEMP%\rhyper-linux-guest\noble.img; skipped without it).
+/// RHYPER_LAB_HOME, RHYPER_LAB_RUNTIME, RHYPER_LAB_VM_DIR: where the daemon keeps things (default: a temp folder).
+/// RHYPER_LAB_FORCE=1 starts the VMs without rhyperd's host memory check. RHYPER_LAB_KEEP=1 leaves the daemon and the VMs running. RHYPER_LAB_PASSWORD: Portainer and NPM admin password
+/// (default: random, printed once; give it when re-running against a kept lab).
+#[test]
+#[ignore]
+fn docker_lab() {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let img = env("RHYPER_LAB_IMAGE").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(r"rhyper-linux-guest\noble.img"));
+    if !img.exists() { eprintln!("skipped: no cloud image at {}", img.display()); return; }
+    if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
+    let tmp = std::env::temp_dir().join(format!("rhyperd-lab-{}", std::process::id()));
+    let keep = env("RHYPER_LAB_KEEP").is_some();
+    let _guard = (!keep).then(|| DaemonGuard(tmp.clone()));
+    let home = env("RHYPER_LAB_HOME").map(Into::into).unwrap_or(tmp.join("vms"));
+    let run = env("RHYPER_LAB_RUNTIME").map(Into::into).unwrap_or(tmp.join("run"));
+    let mut m = Mcp::start_in(&home, &run);
+    if let Some(d) = env("RHYPER_LAB_VM_DIR") { assert!(!m.tool("host_settings", json!({ "vm_dir": d })).1); }
+    let password = env("RHYPER_LAB_PASSWORD").unwrap_or_else(|| {
+        let mut b = [0u8; 12];
+        getrandom::fill(&mut b).unwrap();
+        let p = format!("Lab-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
+        println!("lab admin password (Portainer admin, NPM admin@example.com): {p}");
+        p
+    });
+    let net = "192.168.123";
+    // RHYPER_LAB_FORCE=1 skips rhyperd's memory check, which counts .wslconfig's memory limit as used while WSL runs
+    let force = env("RHYPER_LAB_FORCE").is_some();
+    let sw: Value = serde_json::from_str(&m.tool("switch_list", json!({})).0).unwrap();
+    if !sw.to_string().contains("\"lab\"") {
+        let (t, err) = m.tool("switch_create", json!({ "name": "lab", "type": "nat", "subnet": format!("{net}.0/24") }));
+        assert!(!err, "{t}");
+    }
+    let vms = [("lnx-docker1", 11), ("lnx-docker2", 12), ("lnx-docker3", 13)];
+    for (vm, host) in vms {
+        let l = m.tool("vm_list", json!({})).0;
+        if l.contains(&format!("\"name\": \"{vm}\"")) { // kept from an earlier run
+            let _ = m.tool("vm_start", json!({ "name": vm, "force": force }));
+            continue;
+        }
+        let mut a = json!({ "name": vm, "image": img, "memory_mb": 4096, "cpus": 2, "disk_gb": 30, "switch": "lab", "ip": format!("{net}.{host}/24"), "user": "lab", "force": force, "mtu": 1280 });
+        if vm == "lnx-docker1" {
+            a["network"] = json!(true);
+            a["port_forwards"] = json!(["tcp::9443-:9443", "tcp::81-:81", "tcp::80-:80"]);
+        }
+        let (t, err) = m.tool("vm_install_linux", a);
+        assert!(!err, "{t}");
+        // one at a time, so each start sees the host's free memory after the last
+        until(&format!("{vm} started"), 600, || {
+            let s: Value = serde_json::from_str(&m.tool("vm_install_status", json!({ "name": vm })).0).unwrap();
+            println!("{vm}: {s}");
+            assert_ne!(s["phase"], "failed", "{s}");
+            (s["phase"] != "installing").then_some(())
+        });
+    }
+    for (vm, _) in vms {
+        until(&format!("{vm} ready"), 900, || {
+            let s: Value = serde_json::from_str(&m.tool("vm_install_status", json!({ "name": vm })).0).unwrap();
+            println!("{vm}: {s}");
+            assert!(s["phase"] != "failed" && s["phase"] != "stopped", "{s}");
+            s["phase"].as_str().unwrap().starts_with("ready").then_some(())
+        });
+    }
+    // the VMs install in parallel, each over its own MCP connection
+    let apps = [("lnx-docker1", vec!["docker", "hello-world", "portainer-server", "nginx-proxy-manager", "watchtower", "git", "curl", "htop"]),
+                ("lnx-docker2", vec!["docker", "hello-world", "portainer-agent", "watchtower"]),
+                ("lnx-docker3", vec!["docker", "hello-world", "portainer-agent", "watchtower"])];
+    let threads: Vec<_> = apps.into_iter().map(|(vm, list)| {
+        let (home, run) = (home.clone(), run.clone());
+        std::thread::spawn(move || {
+            let mut m = Mcp::start_in(&home, &run);
+            let (t, err) = m.tool("vm_linux_apps", json!({ "name": vm, "apps": list }));
+            println!("{vm} apps: {t}");
+            assert!(!err, "{vm}: {t}");
+        })
+    }).collect();
+    for t in threads { t.join().unwrap(); }
+    // a test service on docker2 for the proxy
+    exec(&mut m, "lnx-docker2", "docker inspect whoami >/dev/null 2>&1 || docker run -d --name whoami --restart unless-stopped -p 8080:80 traefik/whoami");
+
+    // Portainer: admin (Portainer shuts down if not initialized within minutes of its start), then environments
+    let pj = |p: &str| json!({ "Username": "admin", "Password": p }).to_string();
+    // recent Portainer releases want the setup token from their log for the first admin
+    let st = format!("X-Setup-Token: {}", exec(&mut m, "lnx-docker1", "docker logs portainer 2>&1 | sed -n 's/^setup_token=//p' | tail -1").trim());
+    let (code, b) = until("Portainer answers", 300, || { let r = curl(&["-X", "POST", "-H", &st, "https://127.0.0.1:9443/api/users/admin/init"], Some(&pj(&password))); (r.0 != 0).then_some(r) });
+    println!("portainer admin init: {code} {b}");
+    let (code, b) = curl(&["-X", "POST", "https://127.0.0.1:9443/api/auth"], Some(&pj(&password)));
+    assert_eq!(code, 200, "Portainer auth: {b}");
+    let jwt = serde_json::from_str::<Value>(&b).unwrap()["jwt"].as_str().unwrap().to_string();
+    let bearer = format!("Authorization: Bearer {jwt}");
+    let have = curl(&["-H", &bearer, "https://127.0.0.1:9443/api/endpoints"], None).1;
+    for (vm, host) in vms {
+        if have.contains(&format!("\"Name\":\"{vm}\"")) { continue; }
+        let mut f = vec!["-H".to_string(), bearer.clone(), "-F".into(), format!("Name={vm}")];
+        if vm == "lnx-docker1" {
+            f.extend(["-F".into(), "EndpointCreationType=1".into()]);
+        } else {
+            for kv in ["EndpointCreationType=2".to_string(), format!("URL=tcp://{net}.{host}:9001"), "TLS=true".into(), "TLSSkipVerify=true".into(), "TLSSkipClientVerify=true".into()] { f.extend(["-F".into(), kv]); }
+        }
+        f.push("https://127.0.0.1:9443/api/endpoints".into());
+        let (code, b) = curl(&f.iter().map(String::as_str).collect::<Vec<_>>(), None);
+        assert_eq!(code, 200, "adding {vm} to Portainer: {b}");
+    }
+    let (_, b) = curl(&["-H", &bearer, "https://127.0.0.1:9443/api/endpoints"], None);
+    let envs: Vec<String> = serde_json::from_str::<Value>(&b).unwrap().as_array().unwrap().iter().map(|e| format!("{} ({}, status {})", e["Name"].as_str().unwrap(), e["URL"].as_str().unwrap(), e["Status"])).collect();
+    println!("PROOF Portainer environments: {envs:?}");
+    assert_eq!(envs.len(), 3, "{envs:?}");
+
+    // Nginx Proxy Manager: its admin UI, a token (default login, then the lab password), a proxy host to docker2
+    let (code, _) = until("NPM admin UI", 300, || { let r = curl(&["http://127.0.0.1:81/"], None); (r.0 == 200).then_some(r) });
+    println!("PROOF NPM admin UI http://127.0.0.1:81/ -> HTTP {code}");
+    let tok = |secret: &str| { let (c, b) = curl(&["-X", "POST", "http://127.0.0.1:81/api/tokens"], Some(&json!({ "identity": "admin@example.com", "secret": secret }).to_string())); (c == 200).then(|| serde_json::from_str::<Value>(&b).unwrap()["token"].as_str().unwrap().to_string()) };
+    // recent NPM releases start with a setup wizard: POST /api/users creates the first admin while no user exists
+    // (not INITIAL_ADMIN_PASSWORD, which NPM writes to its log); older ones have admin@example.com / changeme
+    until("NPM API", 300, || (curl(&["http://127.0.0.1:81/api/"], None).0 == 200).then_some(()));
+    let (c, b) = curl(&["-X", "POST", "http://127.0.0.1:81/api/users"], Some(&json!({ "name": "Administrator", "nickname": "Admin", "email": "admin@example.com",
+        "roles": ["admin"], "is_disabled": false, "auth": { "type": "password", "secret": password } }).to_string()));
+    println!("NPM first admin: {c} {}", b.chars().take(120).collect::<String>());
+    let token = tok(&password).or_else(|| tok("changeme")).expect("NPM login refused with the lab and the default password");
+    let bearer = format!("Authorization: Bearer {token}");
+    if tok(&password).is_none() {
+        let (c, b) = curl(&["-X", "PUT", "-H", &bearer, "http://127.0.0.1:81/api/users/1/auth"], Some(&json!({ "type": "password", "current": "changeme", "secret": password }).to_string()));
+        println!("NPM admin password set: {c} {b}");
+    }
+    let hosts = curl(&["-H", &bearer, "http://127.0.0.1:81/api/nginx/proxy-hosts"], None).1;
+    if !hosts.contains("whoami.lab") {
+        let (c, b) = curl(&["-X", "POST", "-H", &bearer, "http://127.0.0.1:81/api/nginx/proxy-hosts"],
+            Some(&json!({ "domain_names": ["whoami.lab"], "forward_scheme": "http", "forward_host": format!("{net}.12"), "forward_port": 8080,
+                "access_list_id": 0, "certificate_id": 0, "meta": {}, "advanced_config": "", "locations": [], "block_exploits": false, "caching_enabled": false, "allow_websocket_upgrade": false, "http2_support": false, "hsts_enabled": false, "hsts_subdomains": false, "ssl_forced": false }).to_string()));
+        assert!(c == 200 || c == 201, "NPM proxy host: {c} {b}");
+    }
+    let b = until("the proxy reaches docker2", 120, || { let (c, b) = curl(&["-H", "Host: whoami.lab", "http://127.0.0.1:80/"], None); (c == 200 && b.contains("Hostname")).then_some(b) });
+    let whoami = exec(&mut m, "lnx-docker2", "docker inspect -f '{{.Config.Hostname}}' whoami");
+    println!("PROOF http://127.0.0.1:80/ Host: whoami.lab ->\n{b}");
+    assert!(b.contains(&format!("Hostname: {}", whoami.trim())), "answered by docker2's whoami ({whoami})");
+
+    for (vm, list) in [("lnx-docker1", vec!["portainer", "nginx-proxy-manager", "watchtower"]), ("lnx-docker2", vec!["portainer_agent", "watchtower", "whoami"]), ("lnx-docker3", vec!["portainer_agent", "watchtower"])] {
+        let ps = exec(&mut m, vm, "docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}'");
+        println!("PROOF {vm} docker ps:\n{ps}");
+        for c in list { assert!(ps.lines().any(|l| l.contains(c) && l.contains("Up")), "{vm}: {c} not running"); }
+    }
+    if keep { std::mem::forget(m); }
 }

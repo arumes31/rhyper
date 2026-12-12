@@ -9,6 +9,7 @@ fn tools() -> Value {
     let mut list = vm_tools(&name);
     list.as_array_mut().unwrap().extend(crate::windows::tools().as_array().unwrap().iter().cloned());
     list.as_array_mut().unwrap().extend(crate::screen::tools(&name).as_array().unwrap().iter().cloned());
+    list.as_array_mut().unwrap().extend(crate::linux::tools(&name).as_array().unwrap().iter().cloned());
     // vm_create takes every setting too
     let extra = settings_schema(&name);
     for t in list.as_array_mut().unwrap().iter_mut().filter(|t| t["name"] == "vm_create") {
@@ -123,7 +124,7 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "switch_rename", "description": "Rename a virtual switch and update the VMs on it. Its VMs must be stopped.", "inputSchema": { "type": "object", "required": ["name", "new_name"], "properties": { "name": name, "new_name": name } } },
         { "name": "switch_delete", "description": "Delete a virtual switch no VM uses.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
-        { "name": "vm_exec", "description": "Run a command inside a running VM through the rhyper guest agent (commands are signed with the VM's agent key). Linux guests run it with /bin/sh, Windows guests with PowerShell (or cmd with shell: cmd). Returns exit code, stdout and stderr.",
+        { "name": "vm_exec", "description": "Run a command inside a running VM through the rhyper guest agent (commands are signed with the VM's agent key), or with user and password over SSH (Windows guests). Linux guests run it with /bin/sh, Windows guests with PowerShell (or cmd with shell: cmd). Returns exit code, stdout and stderr.",
           "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 },
             "shell": { "type": "string", "enum": ["powershell", "cmd"], "description": "Windows guests only; default powershell" },
             "user": { "type": "string", "description": "Run over SSH instead (Windows guests: OpenSSH Server, cmd.exe shell) as this user, through the VM's port forward to guest port 22" },
@@ -139,7 +140,7 @@ fn vm_tools(name: &Value) -> Value {
 }
 
 /// Settings given in the arguments, over `base`: fields not given keep their value.
-fn settings_arg(a: &Value, base: Settings) -> Result<Settings, String> {
+pub(crate) fn settings_arg(a: &Value, base: Settings) -> Result<Settings, String> {
     let mut v = serde_json::to_value(base).unwrap();
     for (k, val) in v.as_object_mut().unwrap().iter_mut() {
         if let Some(x) = a.get(k) { *val = x.clone(); }
@@ -300,6 +301,8 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 .map(|(code, out, err)| serde_json::to_string_pretty(&json!({ "exit_code": code, "stdout": out, "stderr": err })).unwrap())
         }
         "vm_agent_install" => crate::agent_media::install(store, a),
+        "vm_install_linux" => crate::linux::install(store, a),
+        "vm_linux_apps" => crate::linux::apps(store, a),
         "vm_guest_info" => {
             // Windows agents answer the info op with JSON; Linux agents refuse it, and get the shell script below
             match store.agent_call(&name()?, "info", "", "", std::time::Duration::from_secs(60)) {

@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod dhcp;
 pub mod disk;
 pub mod host;
+pub mod linux;
 pub mod mcp;
 pub mod node;
 pub mod screen;

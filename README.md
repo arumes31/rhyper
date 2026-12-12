@@ -75,10 +75,15 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
     Windows agent runs as the service "rhyper Guest Agent" (`rhyper-agent`, automatic, LocalSystem)
     and reads `C:\ProgramData\rhyper\agent.pub`; the Linux one as `rhyper-agent.service` with
     `/etc/rhyper/agent.pub`. Both key folders are writable by administrators/root only.
+  - Windows guests can also run `vm_exec` with `user` and `password` over SSH (OpenSSH Server in the
+    guest, reached through a `port_forwards` entry to guest port 22; the password is used for that call
+    only, passed to the host's `ssh.exe` through `SSH_ASKPASS`, never stored).
   Build: see `CONTRIBUTING.md`.
-  Windows guests: `vm_exec` with `user` and `password` runs the command over SSH (OpenSSH Server in
-  the guest, reached through a `port_forwards` entry to guest port 22; the password is used for that
-  call only, passed to the host's `ssh.exe` through `SSH_ASKPASS`, never stored).
+- **Linux from cloud images**: `vm_install_linux` copies and resizes a cloud image, seeds cloud-init
+  (hostname, user, hashed password or SSH key, static IP or DHCP) and installs the guest agent on first
+  boot; `vm_install_status` reports progress. `vm_linux_apps` installs Docker, Portainer server/agent,
+  Nginx Proxy Manager, watchtower and common tools through the agent. The `docker_lab` e2e builds a
+  three-VM Docker lab with them: see [docs/LINUX-LAB.md](docs/LINUX-LAB.md).
 - **Screen control over MCP** (VMs with a `vnc_port`): `vm_screenshot` (PNG image content, downscaled
   to `max_width`, default 1280), `vm_type`, `vm_keys` (combos like `ctrl+alt+del`, `win+r`, `alt+f4`),
   `vm_mouse` (move, click, double, right, drag in screenshot pixels) and `vm_wait_screen` (until the
