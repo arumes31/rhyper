@@ -184,12 +184,12 @@
     const ver = (re) => (re.exec(f) || [])[1] || "";
     if (/(^|[^a-z])win/.test(f)) {
       const name = /server/.test(f) ? `Windows Server ${ver(/(20\d\d)/)}` : `Windows ${ver(/win(?:dows)?[^0-9]*(1[01])/)}`;
-      return { name: `${name.trim()} (Windows)`, cpus: 2, memory_mb: 4096, disk_size_gb: 64, firmware: "", secure_boot: true, secure_boot_template: "windows", tpm: true };
+      return { name: `${name.trim()} (Windows)`, cpus: 4, memory_mb: 8192, disk_size_gb: 64, firmware: "", secure_boot: true, secure_boot_template: "windows", tpm: true };
     }
     const distro = ["ubuntu", "debian", "fedora", "alpine", "centos", "rocky", "alma", "opensuse", "arch", "mint", "kali", "nixos"].find((d) => f.includes(d));
     if (distro) {
       const name = `${distro[0].toUpperCase()}${distro.slice(1)}${/server/.test(f) ? " Server" : ""} ${ver(new RegExp(`${distro}[^0-9]*(\\d+(?:\\.\\d+)*)`))}`;
-      return { name: `${name.trim()} (Linux)`, cpus: 2, memory_mb: 2048, disk_size_gb: 32, firmware: "", secure_boot: false, secure_boot_template: "", tpm: false };
+      return { name: `${name.trim()} (Linux)`, cpus: 2, memory_mb: 4096, disk_size_gb: 32, firmware: "", secure_boot: false, secure_boot_template: "", tpm: false };
     }
     return { name: "Unknown operating system", cpus: 2, memory_mb: 2048, disk_size_gb: 32 };
   }
