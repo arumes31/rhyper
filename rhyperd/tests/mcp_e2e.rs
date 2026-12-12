@@ -1297,13 +1297,11 @@ fn docker_lab() {
     let tok = |secret: &str| { let (c, b) = curl(&["-X", "POST", "http://127.0.0.1:81/api/tokens"], Some(&json!({ "identity": "admin@example.com", "secret": secret }).to_string())); (c == 200).then(|| serde_json::from_str::<Value>(&b).unwrap()["token"].as_str().unwrap().to_string()) };
     // recent NPM releases start with a setup wizard: POST /api/users creates the first admin while no user exists
     // (not INITIAL_ADMIN_PASSWORD, which NPM writes to its log); older ones have admin@example.com / changeme
+    until("NPM API", 300, || (curl(&["http://127.0.0.1:81/api/"], None).0 == 200).then_some(()));
     let (c, b) = curl(&["-X", "POST", "http://127.0.0.1:81/api/users"], Some(&json!({ "name": "Administrator", "nickname": "Admin", "email": "admin@example.com",
         "roles": ["admin"], "is_disabled": false, "auth": { "type": "password", "secret": password } }).to_string()));
     println!("NPM first admin: {c} {}", b.chars().take(120).collect::<String>());
-    let token = match until("NPM API", 300, || Some(tok(&password).or_else(|| tok("changeme")))) {
-        Some(t) => t,
-        None => panic!("NPM login refused with the lab and the default password"),
-    };
+    let token = tok(&password).or_else(|| tok("changeme")).expect("NPM login refused with the lab and the default password");
     let bearer = format!("Authorization: Bearer {token}");
     if tok(&password).is_none() {
         let (c, b) = curl(&["-X", "PUT", "-H", &bearer, "http://127.0.0.1:81/api/users/1/auth"], Some(&json!({ "type": "password", "current": "changeme", "secret": password }).to_string()));
