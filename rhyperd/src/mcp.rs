@@ -54,7 +54,21 @@ fn settings_schema(name: &Value) -> Value {
         "smbios_manufacturer": { "type": "string", "description": "SMBIOS system manufacturer (sys_vendor); empty = default" },
         "smbios_product": { "type": "string", "description": "SMBIOS product name" }, "smbios_serial": { "type": "string", "description": "SMBIOS serial number" },
         "smbios_uuid": { "type": "string", "description": "SMBIOS system UUID: a GUID or \"random\"" },
-        "notes": s
+        "notes": s,
+        "smt": { "type": "string", "enum": ["auto", "force", "off"], "description": "SMT (hyperthreading) topology; empty = auto" },
+        "vps_per_socket": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "description": "Virtual processors per socket (sockets = cpus / this); null = one socket" },
+        "guest_watchdog": { "type": "boolean", "description": "Guest watchdog device (ACPI WDAT)" },
+        "on_guest_watchdog": { "type": "string", "enum": ["reset", "halt"], "description": "When the watchdog fires (needs guest_watchdog); default reset. halt turns the VM off" },
+        "on_guest_crash": { "type": "string", "enum": ["reset", "halt"], "description": "When the guest triple-faults; default halt (the VM turns off)" },
+        "crash_dump_path": { "type": "string", "description": "Write a WinDbg .vmrs dump to this file on a guest crash; empty = none" },
+        "on_guest_shutdown": { "type": "string", "enum": ["reset", "halt"], "description": "When the guest powers off; default halt (the VM turns off)" },
+        "hibernation": { "type": "boolean", "description": "Let the guest hibernate (UEFI or BIOS firmware)" },
+        "virtio_rng": { "type": "boolean", "description": "virtio entropy device (/dev/hwrng)" },
+        "disable_frontpage": { "type": "boolean", "description": "UEFI: power off instead of showing the frontpage when nothing boots" },
+        "uefi_console": { "type": "string", "enum": ["default", "com1", "com2", "none"], "description": "UEFI console mode" },
+        "start_order": { "type": "integer", "minimum": 0, "description": "Auto-start VMs start in ascending order (then by name)" },
+        "auto_start_delay_s": { "type": "integer", "minimum": 0, "maximum": 3600, "description": "Seconds to wait before this VM auto-starts" },
+        "auto_stop_action": { "type": "string", "enum": ["turn_off", "shut_down"], "description": "When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk" }
     })
 }
 

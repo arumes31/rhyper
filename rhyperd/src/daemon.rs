@@ -48,15 +48,17 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     crate::host::STARTED.get_or_init(Instant::now);
     crate::host::event(false, &format!("rhyperd {} started (pid {})", env!("CARGO_PKG_VERSION"), std::process::id()));
     crate::switch::ensure_all(); // HNS networks do not survive a reboot
-    // automatic start action
-    for (vm, _) in store.list() {
-        if vm.settings.auto_start {
-            match store.start(&vm.name) {
-                Ok(pid) => crate::host::event(false, &format!("VM {}: auto-started (openvmm pid {pid})", vm.name)),
-                Err(e) => crate::host::event(true, &format!("VM {}: auto start failed: {e}", vm.name)),
-            }
+    // automatic start action, by start order, each after its delay; in the background so clients connect meanwhile
+    let mut auto: Vec<_> = store.list().into_iter().map(|(vm, _)| vm).filter(|vm| vm.settings.auto_start).collect();
+    auto.sort_by_key(|vm| vm.settings.start_order); // stable: equal orders stay by name
+    let st = store.clone();
+    std::thread::spawn(move || for vm in auto {
+        std::thread::sleep(Duration::from_secs(vm.settings.auto_start_delay_s.into()));
+        match st.start(&vm.name) {
+            Ok(pid) => crate::host::event(false, &format!("VM {}: auto-started (openvmm pid {pid})", vm.name)),
+            Err(e) => crate::host::event(true, &format!("VM {}: auto start failed: {e}", vm.name)),
         }
-    }
+    });
     if let Some(addr) = listen {
         let remote = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
         let (cfg, (_, _, rtoken)) = (crate::node::server_config(), crate::node::identity());

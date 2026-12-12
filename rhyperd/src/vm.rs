@@ -120,6 +120,31 @@ pub struct Settings {
     /// GUID like 12345678-9abc-def0-1234-56789abcdef0, or "random".
     pub smbios_uuid: String,
     pub notes: String,
+    /// SMT (hyperthreading) topology: "auto" (default), "force" or "off".
+    pub smt: String,
+    /// Virtual processors per socket; none: OpenVMM's default (one socket).
+    pub vps_per_socket: Option<u32>,
+    /// Hyper-V guest watchdog device (ACPI WDAT), and "reset" (default) or "halt" when it fires.
+    pub guest_watchdog: bool,
+    pub on_guest_watchdog: String,
+    /// "halt" (default) or "reset" when the guest triple-faults, and where to write a .vmrs dump first.
+    pub on_guest_crash: String,
+    pub crash_dump_path: String,
+    /// "halt" (default: the VM turns off) or "reset" when the guest powers off.
+    pub on_guest_shutdown: String,
+    /// Let the guest hibernate (UEFI or BIOS firmware).
+    pub hibernation: bool,
+    /// virtio entropy device (/dev/hwrng).
+    pub virtio_rng: bool,
+    /// UEFI: power off instead of showing the boot manager frontpage when nothing boots.
+    pub disable_frontpage: bool,
+    /// UEFI console: "default", "com1", "com2" or "none".
+    pub uefi_console: String,
+    /// Auto-start VMs start in ascending start_order (then by name), each after its auto_start_delay_s.
+    pub start_order: u32,
+    pub auto_start_delay_s: u32,
+    /// When the daemon stops: "turn_off" (default) or "shut_down" (through the guest agent, then turn off).
+    pub auto_stop_action: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -136,6 +161,22 @@ impl Settings {
         one_of(&self.firmware, &["uefi", "bios"], "firmware")?;
         one_of(&self.secure_boot_template, &["windows", "uefi-ca"], "secure_boot_template")?;
         one_of(&self.on_guest_reset, &["reset", "halt"], "on_guest_reset")?;
+        one_of(&self.smt, &["auto", "force", "off"], "smt")?;
+        one_of(&self.on_guest_watchdog, &["reset", "halt"], "on_guest_watchdog")?;
+        one_of(&self.on_guest_crash, &["reset", "halt"], "on_guest_crash")?;
+        one_of(&self.on_guest_shutdown, &["reset", "halt"], "on_guest_shutdown")?;
+        one_of(&self.uefi_console, &["default", "com1", "com2", "none"], "uefi_console")?;
+        if self.auto_stop_action == "save" { return Err("auto_stop_action save is not possible yet: OpenVMM cannot save a VM's state to disk; use turn_off or shut_down".into()); }
+        one_of(&self.auto_stop_action, &["turn_off", "shut_down"], "auto_stop_action")?;
+        if let Some(n) = self.vps_per_socket { if !(1..=64).contains(&n) { return Err("vps_per_socket must be 1-64".into()); } }
+        if !self.on_guest_watchdog.is_empty() && !self.guest_watchdog { return Err("on_guest_watchdog needs guest_watchdog: true".into()); }
+        if !self.crash_dump_path.is_empty() {
+            let p = Path::new(&self.crash_dump_path);
+            if !p.is_absolute() || !p.parent().is_some_and(Path::is_dir) || p.is_dir() { return Err("crash_dump_path must be a file path in an existing folder".into()); }
+        }
+        if self.auto_start_delay_s > 3600 { return Err("auto_start_delay_s must be 0-3600".into()); }
+        if self.hibernation && linux { return Err("hibernation needs UEFI or BIOS firmware".into()); }
+        if (self.disable_frontpage || !self.uefi_console.is_empty()) && (linux || self.firmware == "bios") { return Err("disable_frontpage and uefi_console need UEFI firmware".into()); }
         if linux && !self.firmware.is_empty() { return Err("firmware applies to disk-booted VMs, not Linux direct boot".into()); }
         if (self.secure_boot || !self.secure_boot_template.is_empty() || self.tpm) && (linux || self.firmware == "bios") {
             return Err("Secure Boot and TPM need UEFI firmware".into());
@@ -227,6 +268,7 @@ impl Store {
             if !Path::new(f).is_file() { return Err(format!("file not found: {f}")); }
         }
         vm.settings.validate(vm.kernel.is_some())?;
+        if vm.settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         if vm.agent && vm.initrd.is_none() {
             return Err("agent needs Linux direct boot with an initrd".into());
         }
@@ -281,7 +323,10 @@ impl Store {
                 let fw = self.openvmm.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
                     .map(|r| r.join(".packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd"))
                     .ok_or("cannot locate UEFI firmware")?;
-                push(&["--uefi", &format!("firmware={}", fw.display())]);
+                let mut uefi = format!("firmware={}", fw.display());
+                if st.disable_frontpage { uefi.push_str(",disable_frontpage"); }
+                if !st.uefi_console.is_empty() { uefi.push_str(&format!(",console={}", st.uefi_console)); }
+                push(&["--uefi", &uefi]);
                 if st.secure_boot { push(&["--secure-boot"]); }
                 if !st.secure_boot_template.is_empty() { push(&["--secure-boot-template", &st.secure_boot_template]); }
                 if st.tpm { push(&["--tpm"]); }
@@ -317,6 +362,15 @@ impl Store {
         if let Some(port) = st.vnc_port { push(&["--gfx", "--vnc-port", &port.to_string()]); }
         if st.nested_virt { push(&["--nested-virt"]); }
         if st.on_guest_reset == "halt" { push(&["--guest-reset-action", "halt"]); }
+        if !st.smt.is_empty() { push(&["--smt", &st.smt]); }
+        if let Some(n) = st.vps_per_socket { push(&["--vps-per-socket", &n.to_string()]); }
+        if st.guest_watchdog { push(&["--guest-watchdog"]); }
+        if !st.on_guest_watchdog.is_empty() { push(&["--guest-watchdog-action", &st.on_guest_watchdog]); }
+        if !st.on_guest_crash.is_empty() { push(&["--guest-crash-action", &st.on_guest_crash]); }
+        if !st.crash_dump_path.is_empty() { push(&["--crash-dump-path", &st.crash_dump_path]); }
+        if !st.on_guest_shutdown.is_empty() { push(&["--guest-shutdown-action", &st.on_guest_shutdown]); }
+        if st.hibernation { push(&["--hibernation"]); }
+        if st.virtio_rng { push(&["--virtio-rng"]); }
         Ok(a)
     }
 
@@ -325,6 +379,7 @@ impl Store {
         let mut vm = self.load(name)?;
         if running(name) { return Err(format!("{name} is running; stop it first")); }
         settings.validate(vm.kernel.is_some())?;
+        if settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         if let Some(c) = cpus { if !(1..=64).contains(&c) { return Err("cpus must be 1-64".into()); } vm.cpus = c; }
         if let Some(m) = memory_mb { if !(128..=1_048_576).contains(&m) { return Err("memory_mb must be 128-1048576".into()); } vm.memory_mb = m; }
         vm.settings = settings;
@@ -334,7 +389,13 @@ impl Store {
     /// Stops every VM this daemon runs (daemon shutdown).
     pub fn stop_all(&self) {
         let names: Vec<String> = VMS.lock().unwrap().get_or_insert_with(HashMap::new).keys().cloned().collect();
-        for n in names { let _ = self.stop(&n); }
+        std::thread::scope(|sc| for n in names {
+            sc.spawn(move || {
+                let clean = self.load(&n).is_ok_and(|vm| vm.settings.auto_stop_action == "shut_down")
+                    && self.shutdown(&n, std::time::Duration::from_secs(30)).is_ok();
+                if !clean { let _ = self.stop(&n); }
+            });
+        });
     }
 
     pub fn start(&self, name: &str) -> Result<u32, String> {

@@ -143,7 +143,7 @@ fn create_boot_stop_delete_over_mcp() {
 
 #[test]
 fn guest_agent_exec_over_mcp() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = std::env::var_os("RHYPER_AGENT").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"));
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-agent-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -331,7 +331,7 @@ fn wsl_tools() {
 /// Disks in other formats: a VMDK made from a raw image is converted at vm_create and its bytes reach the guest.
 #[test]
 fn foreign_disk_formats() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = std::env::var_os("RHYPER_AGENT").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"));
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-disk-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -411,7 +411,7 @@ fn sig_file(path: &Path, sig: &[u8; 16]) {
 /// Hyper-V-style settings: validation, OpenVMM mapping (checked in running guests), auto-start.
 #[test]
 fn vm_settings() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = std::env::var_os("RHYPER_AGENT").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"));
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-settings-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -430,6 +430,10 @@ fn vm_settings() {
         json!({ "network": true, "port_forwards": ["tcp::1-:2,hostfwd=tcp::3-:4"] }), json!({ "boot_order": ["hdd"] }),
         json!({ "drives": [{ "path": "C:\\no\\such.iso", "dvd": true }] }), json!({ "on_guest_reset": "explode" }),
         json!({ "smbios_product": "a,uuid=random" }), json!({ "smbios_serial": "x:y" }), json!({ "smbios_uuid": "not-a-guid" }),
+        json!({ "smt": "maybe" }), json!({ "vps_per_socket": 0 }), json!({ "on_guest_watchdog": "reset" }), json!({ "guest_watchdog": true, "on_guest_watchdog": "explode" }),
+        json!({ "on_guest_crash": "explode" }), json!({ "on_guest_shutdown": "explode" }), json!({ "crash_dump_path": "C:\\no\\such\\dir\\crash.vmrs" }),
+        json!({ "hibernation": true }), json!({ "disable_frontpage": true }), json!({ "uefi_console": "com1" }), json!({ "auto_start_delay_s": 99999 }),
+        json!({ "auto_stop_action": "save" }), json!({ "auto_stop_action": "shut_down" }),
     ];
     for b in bad {
         let mut a = json!({ "name": "lv", "kernel": k, "initrd": i, "memory_mb": 512 });
@@ -437,17 +441,21 @@ fn vm_settings() {
         let (t, err) = m.tool("vm_create", a.clone());
         assert!(err, "must be refused: {a} -> {t}");
     }
+    assert!(m.tool("vm_create", json!({ "name": "lv", "kernel": k, "auto_stop_action": "save" })).0.contains("not possible yet"));
 
     // Linux VM: NAT network with a static MAC, a DVD and a data disk on SCSI
     let (t, err) = m.tool("vm_create", json!({ "name": "lv", "kernel": k, "initrd": i, "memory_mb": 512, "agent": true, "network": true, "mac": "00-15-5D-12-34-56",
         "drives": [{ "path": f("data.img") }, { "path": f("cd.iso"), "dvd": true }], "notes": "test VM",
-        "smbios_manufacturer": "Contoso", "smbios_product": "Rhyper Test VM", "smbios_serial": "SN-12345", "smbios_uuid": "12345678-9abc-def0-1234-56789abcdef0" }));
+        "smbios_manufacturer": "Contoso", "smbios_product": "Rhyper Test VM", "smbios_serial": "SN-12345", "smbios_uuid": "12345678-9abc-def0-1234-56789abcdef0",
+        "smt": "off", "vps_per_socket": 2, "guest_watchdog": true, "on_guest_watchdog": "reset", "virtio_rng": true, "on_guest_crash": "halt",
+        "crash_dump_path": f("crash.vmrs"), "on_guest_shutdown": "halt" }));
     assert!(!err, "{t}");
     // vm_configure: partial update keeps the rest; refused while running
-    let (t, err) = m.tool("vm_configure", json!({ "name": "lv", "on_guest_reset": "halt", "cpus": 3 }));
+    let (t, err) = m.tool("vm_configure", json!({ "name": "lv", "on_guest_reset": "halt", "cpus": 4 }));
     assert!(!err, "{t}");
     let st: Value = serde_json::from_str(&t).unwrap();
-    assert_eq!(st["cpus"], 3);
+    assert_eq!(st["cpus"], 4);
+    assert_eq!((st["smt"].as_str(), st["vps_per_socket"].as_u64(), st["virtio_rng"].as_bool()), (Some("off"), Some(2), Some(true)), "{t}");
     assert!(m.tool("vm_configure", json!({ "name": "lv", "cpus": 99 })).1, "cpus validated");
     assert_eq!((st["on_guest_reset"].as_str(), st["network"].as_bool(), st["notes"].as_str(), st["drives"].as_array().unwrap().len()), (Some("halt"), Some(true), Some("test VM"), 2));
     let (t, err) = m.tool("vm_start", json!({ "name": "lv" }));
@@ -459,6 +467,13 @@ fn vm_settings() {
     assert!(!err && out.contains("eth0") && out.contains("00:15:5d:12:34:56"), "network adapter with the static MAC: {out}");
     assert!(out.contains("DATADISK-0000001") && out.contains("OPTICAL-00000001"), "data disk and DVD visible: {out}");
     assert!(out.contains("Contoso\nRhyper Test VM\nSN-12345\n12345678-9abc-def0-1234-56789abcdef0"), "SMBIOS identity: {out}");
+    // compute and devices: 4 vCPUs on 2 sockets without SMT, virtio RNG
+    let cmd = "nproc; grep -c '^processor' /proc/cpuinfo; echo sockets=$(grep '^physical id' /proc/cpuinfo | sort -u | wc -l); echo siblings=$(grep -m1 '^siblings' /proc/cpuinfo); echo cores=$(grep -m1 '^cpu cores' /proc/cpuinfo); ls /dev/hwrng; cat /sys/class/misc/hw_random/rng_current";
+    let (t, err) = m.tool("vm_exec", json!({ "name": "lv", "command": cmd }));
+    let out = serde_json::from_str::<Value>(&t).map(|v| v["stdout"].as_str().unwrap_or("").to_string()).unwrap_or(t.clone());
+    assert!(!err && out.starts_with("4\n") && out.contains("sockets=2") && out.contains(": 2") && !out.contains(": 4"), "4 vCPUs, 2 per socket, no SMT: {out}");
+    assert!(out.contains("/dev/hwrng") && out.contains("virtio"), "virtio RNG: {out}");
+    // the watchdog device is attached, but Linux direct boot gets no WDAT table from OpenVMM: nothing to see in the guest
     assert!(!m.tool("vm_stop", json!({ "name": "lv" })).1);
 
     // UEFI (Generation 2) with Secure Boot, TPM and a VNC console, booting an empty disk: firmware runs
@@ -466,7 +481,8 @@ fn vm_settings() {
     assert!(!err, "{t}");
     let vnc = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let (t, err) = m.tool("vm_create", json!({ "name": "g2", "disk": f("uefi.vhd"), "memory_mb": 512, "secure_boot": true, "secure_boot_template": "uefi-ca", "tpm": true,
-        "vnc_port": vnc, "drives": [{ "path": f("cd.iso"), "dvd": true }], "network": true, "port_forwards": ["tcp:127.0.0.1:0-:22"] }));
+        "vnc_port": vnc, "drives": [{ "path": f("cd.iso"), "dvd": true }], "network": true, "port_forwards": ["tcp:127.0.0.1:0-:22"],
+        "hibernation": true, "uefi_console": "com1" }));
     assert!(!err, "{t}");
     let (t, err) = m.tool("vm_start", json!({ "name": "g2" }));
     assert!(!err, "{t}");
@@ -485,33 +501,53 @@ fn vm_settings() {
     let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
     assert_eq!(l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == "g2").unwrap()["running"], true, "UEFI VM keeps running");
     assert!(!m.tool("vm_stop", json!({ "name": "g2" })).1);
+    // without the frontpage, UEFI with nothing to boot powers the VM off
+    assert!(!m.tool("vm_configure", json!({ "name": "g2", "disable_frontpage": true })).1);
+    assert!(!m.tool("vm_start", json!({ "name": "g2" })).1);
+    let end = Instant::now() + Duration::from_secs(60);
+    while m.tool("vm_list", json!({})).0.contains("\"running\": true") { assert!(Instant::now() < end, "UEFI without frontpage kept running"); std::thread::sleep(Duration::from_millis(500)); }
 
     // BIOS (Generation 1) with a boot order and a DVD on IDE
     let (t, err) = m.tool("disk_create", json!({ "path": f("bios.vhd"), "size_gb": 1, "format": "vhd" }));
     assert!(!err, "{t}");
-    let (t, err) = m.tool("vm_create", json!({ "name": "g1", "disk": f("bios.vhd"), "memory_mb": 512, "firmware": "bios", "boot_order": ["optical", "hdd"], "drives": [{ "path": f("cd.iso"), "dvd": true }] }));
+    let (t, err) = m.tool("vm_create", json!({ "name": "g1", "disk": f("bios.vhd"), "memory_mb": 512, "firmware": "bios", "boot_order": ["optical", "hdd"], "drives": [{ "path": f("cd.iso"), "dvd": true }], "hibernation": true }));
     assert!(!err, "{t}");
     assert!(m.tool("vm_configure", json!({ "name": "g1", "tpm": true })).1, "no TPM on BIOS");
+    assert!(m.tool("vm_configure", json!({ "name": "g1", "uefi_console": "com1" })).1, "no UEFI console on BIOS");
     let (t, err) = m.tool("vm_start", json!({ "name": "g1" }));
     assert!(!err, "{t}");
     std::thread::sleep(Duration::from_secs(2));
     assert!(m.tool("vm_list", json!({})).0.contains("\"running\": true"), "BIOS VM keeps running");
     assert!(!m.tool("vm_stop", json!({ "name": "g1" })).1);
 
-    // automatic start: a new daemon starts the VM; daemon shutdown stops its VMs (no orphans)
-    assert!(!m.tool("vm_configure", json!({ "name": "lv", "auto_start": true })).1);
+    // automatic start in start order with a delay: "ord" (order 1) at once, then "lv" (order 2) 6 s later.
+    // Daemon shutdown stops its VMs (no orphans); lv shuts down cleanly through its agent.
+    assert!(!m.tool("vm_create", json!({ "name": "ord", "kernel": k, "initrd": i, "memory_mb": 256, "auto_start": true, "start_order": 1 })).1);
+    assert!(!m.tool("vm_configure", json!({ "name": "lv", "auto_start": true, "start_order": 2, "auto_start_delay_s": 6, "auto_stop_action": "shut_down" })).1);
+    assert!(m.tool("vm_configure", json!({ "name": "ord", "auto_stop_action": "shut_down" })).0.contains("agent"), "shut_down needs the agent");
     assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
     drop(m);
     std::thread::sleep(Duration::from_millis(800));
     let mut m = Mcp::start(&home);
-    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
-    let by = |n: &str| l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == n).unwrap()["running"].clone();
-    assert_eq!((by("lv"), by("g1"), by("g2")), (json!(true), json!(false), json!(false)), "only the auto-start VM runs");
+    let running = |m: &mut Mcp, n: &str| { let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap(); l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == n).unwrap()["running"].as_bool().unwrap() };
+    let t0 = Instant::now();
+    while !running(&mut m, "ord") { assert!(t0.elapsed() < Duration::from_secs(10), "ord never auto-started"); std::thread::sleep(Duration::from_millis(200)); }
+    assert!(!running(&mut m, "lv"), "lv waits for its delay");
+    while !running(&mut m, "lv") { assert!(t0.elapsed() < Duration::from_secs(30), "lv never auto-started"); std::thread::sleep(Duration::from_millis(200)); }
+    assert!(t0.elapsed() >= Duration::from_secs(5), "lv started after its delay: {:?}", t0.elapsed());
+    assert!(!running(&mut m, "g1") && !running(&mut m, "g2"), "only the auto-start VMs run");
+    let log = std::fs::read_to_string(home.join("run").join("daemon.log")).unwrap_or_default();
+    assert!(log.find("VM ord: auto-started").unwrap() < log.find("VM lv: auto-started").unwrap(), "start order: {log}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "lv", "command": "echo up" }));
+    assert!(!err && t.contains("up"), "lv agent up before the daemon stops: {t}");
     assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
     std::thread::sleep(Duration::from_millis(800));
-    let pidfile = home.join("vms").join("lv").join("vm.json");
-    let pid = serde_json::from_str::<Value>(&std::fs::read_to_string(pidfile).unwrap()).unwrap()["pid"].clone();
-    assert!(pid.is_null(), "VM stopped with the daemon");
+    for n in ["lv", "ord"] {
+        let pid = serde_json::from_str::<Value>(&std::fs::read_to_string(home.join("vms").join(n).join("vm.json")).unwrap()).unwrap()["pid"].clone();
+        assert!(pid.is_null(), "{n} stopped with the daemon");
+    }
+    let serial = std::fs::read_to_string(home.join("vms").join("lv").join("serial.log")).unwrap_or_default();
+    assert!(serial.contains("Power down") || serial.contains("poweroff"), "lv shut down cleanly: {}", &serial[serial.len().saturating_sub(800)..]);
 }
 
 /// Removes the test's HNS networks even when an assertion fails.
@@ -526,7 +562,7 @@ impl Drop for SwitchGuard {
 /// Hyper-V-style virtual switches on HNS: private, internal and NAT, with real traffic between guests and host.
 #[test]
 fn virtual_switches() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = std::env::var_os("RHYPER_AGENT").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"));
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-switch-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
