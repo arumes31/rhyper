@@ -51,7 +51,7 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     // automatic start action
     for (vm, _) in store.list() {
         if vm.settings.auto_start {
-            match store.start(&vm.name) {
+            match store.start(&vm.name, false) {
                 Ok(pid) => crate::host::event(false, &format!("VM {}: auto-started (openvmm pid {pid})", vm.name)),
                 Err(e) => crate::host::event(true, &format!("VM {}: auto start failed: {e}", vm.name)),
             }

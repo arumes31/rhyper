@@ -97,7 +97,13 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   switches** section with New switch and Delete, and a switch select in VM **Settings**.
 - **VM identity:** `smbios_manufacturer`, `smbios_product`, `smbios_serial` and `smbios_uuid` (a GUID or
   `random`); BIOS VMs take only serial and UUID. `vm_guest_info` returns the guest's OS, kernel,
-  hostname and uptime through the agent.
+  hostname, uptime and memory (`mem_total_mb`, `mem_available_mb`) through the agent.
+- **Host memory and paths:** `host_settings` reads and sets `reserve_mb` (RAM kept for the host,
+  default 2048), `vm_dir` (folder for new VMs; default `RHYPER_HOME`) and `disk_dir` (folder for
+  relative `disk_create` paths), stored in `host_settings.json` in the runtime folder. `vm_start`
+  refuses when the VM's memory plus the reserve exceeds the host's free RAM (`force: true` overrides);
+  while WSL runs, `.wslconfig`'s `[wsl2] memory=` counts toward the reserve. With `nested_virt`,
+  `vm_start` warns when WHP refuses nested virtualization on this host.
 - **Host:** `host_health` (version, uptime, VM counts, WHP, OpenVMM, warning when the Hyper-V role is
   on) and `host_diagnostics` (a support zip with secrets left out or redacted). The daemon logs to
   `daemon.log` in its runtime folder; logs rotate at 10 MB and keep 3 old files. VM events go to the

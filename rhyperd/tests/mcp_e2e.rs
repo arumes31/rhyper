@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 const PKG: &str = r"D:\BUILD\openvmm\.packages\underhill-deps-private\x64";
 
+/// The guest agent binary: RHYPER_AGENT (as the daemon reads it), else the repo's build.
+fn agent_path() -> std::path::PathBuf {
+    std::env::var_os("RHYPER_AGENT").map(Into::into).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"))
+}
+
 struct Mcp { child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout>, id: u64 }
 
 impl Mcp {
@@ -78,7 +83,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_diagnostics", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -143,7 +148,7 @@ fn create_boot_stop_delete_over_mcp() {
 
 #[test]
 fn guest_agent_exec_over_mcp() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-agent-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -172,6 +177,8 @@ fn guest_agent_exec_over_mcp() {
     assert!(!err, "{t}");
     let g: Value = serde_json::from_str(&t).unwrap();
     assert!(!g["os"].as_str().unwrap().is_empty() && g["kernel"].as_str().unwrap().contains('.') && !g["hostname"].as_str().unwrap().is_empty() && g["uptime_s"].as_f64().unwrap() > 0.0, "{t}");
+    let (total, avail) = (g["mem_total_mb"].as_u64().unwrap_or(0), g["mem_available_mb"].as_u64().unwrap_or(0));
+    assert!(total > 300 && total <= 512 && avail > 0 && avail <= total, "{t}");
 
     let (t, _) = m.tool("vm_exec", json!({ "name": "ag", "command": "echo oops >&2; exit 7" }));
     let r: Value = serde_json::from_str(&t).unwrap();
@@ -331,7 +338,7 @@ fn wsl_tools() {
 /// Disks in other formats: a VMDK made from a raw image is converted at vm_create and its bytes reach the guest.
 #[test]
 fn foreign_disk_formats() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-disk-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -411,7 +418,7 @@ fn sig_file(path: &Path, sig: &[u8; 16]) {
 /// Hyper-V-style settings: validation, OpenVMM mapping (checked in running guests), auto-start.
 #[test]
 fn vm_settings() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-settings-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -526,7 +533,7 @@ impl Drop for SwitchGuard {
 /// Hyper-V-style virtual switches on HNS: private, internal and NAT, with real traffic between guests and host.
 #[test]
 fn virtual_switches() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-switch-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -660,5 +667,48 @@ fn host_health_and_diagnostics() {
     assert!(all.contains("rhyperd") && all.contains("n1"), "{all}");
     for secret in [token.as_str(), "node-secret-token-123"] { assert!(!all.contains(secret), "secret {secret} in bundle"); }
     assert!(!out.join("host_key").exists() && !out.join("daemon.json").exists() && !out.join("tls_key.der").exists());
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+}
+
+#[test]
+fn host_settings_memory_check_and_vm_dir() {
+    if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-hostset-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+
+    let (t, err) = m.tool("host_settings", json!({}));
+    assert!(!err, "{t}");
+    let h: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!((h["reserve_mb"].as_u64(), h["vm_dir"].as_str(), h["disk_dir"].as_str()), (Some(2048), Some(""), Some("")), "{t}");
+    assert!(m.tool("host_settings", json!({ "reserve_mb": -1 })).1);
+    assert!(m.tool("host_settings", json!({ "vm_dir": "relative" })).1);
+
+    // a reserve larger than any host's RAM: every start is refused unless forced
+    let alt = home.join("alt");
+    let (t, err) = m.tool("host_settings", json!({ "reserve_mb": 1_000_000, "vm_dir": alt.display().to_string(), "disk_dir": home.join("disks").display().to_string() }));
+    assert!(!err, "{t}");
+    let h: Value = serde_json::from_str(&m.tool("host_settings", json!({})).0).unwrap();
+    assert_eq!((h["reserve_mb"].as_u64(), h["vm_dir"].as_str()), (Some(1_000_000), Some(alt.to_str().unwrap())));
+    assert!(home.join("run").join("host_settings.json").is_file());
+
+    let (t, err) = m.tool("disk_create", json!({ "path": "d.vhd", "size_gb": 1 }));
+    assert!(!err, "{t}");
+    assert!(home.join("disks").join("d.vhd").is_file(), "{t}");
+
+    let (t, err) = m.tool("vm_create", json!({ "name": "big", "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd") }));
+    assert!(!err, "{t}");
+    assert!(alt.join("big").join("vm.json").is_file() && !home.join("vms").join("big").exists());
+    let list: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(list[0]["vm"]["name"], "big");
+
+    let (t, err) = m.tool("vm_start", json!({ "name": "big" }));
+    assert!(err && t.contains("not enough host memory") && t.contains("force"), "{t}");
+    let (t, err) = m.tool("vm_start", json!({ "name": "big", "force": true }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_stop", json!({ "name": "big" }));
+    assert!(!err, "{t}");
+    assert!(!m.tool("vm_delete", json!({ "name": "big" })).1);
+    assert!(!alt.join("big").exists());
     assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
 }

@@ -24,6 +24,8 @@ fn tools() -> Value {
         { "name": "node_list", "description": "List added nodes and whether each is reachable.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "node_remove", "description": "Forget a node.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "host_health", "description": "Daemon version and uptime, VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "host_settings", "description": "Get the host settings, or change those given: reserve_mb (RAM kept for the host when starting VMs, default 2048), vm_dir (folder for new VMs; empty: RHYPER_HOME) and disk_dir (folder for relative disk_create paths). Returns the settings.",
+          "inputSchema": { "type": "object", "properties": { "reserve_mb": { "type": "integer", "minimum": 0 }, "vm_dir": { "type": "string", "description": "absolute path, or empty" }, "disk_dir": { "type": "string", "description": "absolute path, or empty" } } } },
         { "name": "host_diagnostics", "description": "Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "wsl_list", "description": "WSL distros on this machine: name, state, version and whether it is the default.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "wsl_action", "description": "Start, stop or set_default a WSL distro, or shutdown all of WSL (no name). Distros are never deleted; Docker Desktop's distros are not stopped.",
@@ -67,11 +69,12 @@ fn vm_tools(name: &Value) -> Value {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
             "kernel": { "type": "string" }, "initrd": { "type": "string" }, "cmdline": { "type": "string" }, "disk": { "type": "string" },
             "agent": { "type": "boolean", "default": false, "description": "Inject the rhyper guest agent so vm_exec works (needs kernel + initrd)" } } } },
-        { "name": "vm_start", "description": "Start a VM.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_start", "description": "Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb, plus .wslconfig's WSL memory while WSL runs) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.",
+          "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "force": { "type": "boolean", "default": false, "description": "Start despite the host memory check" } } } },
         { "name": "vm_stop", "description": "Turn off a VM immediately (like pulling the power).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_shutdown", "description": "Shut down a VM cleanly from inside (needs the guest agent). Waits until it has powered off.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "timeout_s": { "type": "integer", "default": 60 } } } },
         { "name": "disk_create", "description": "Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly. With parent, creates a qcow2 differencing disk on it (size_gb is ignored); a VM given one gets a flattened copy, as OpenVMM cannot read the chain.",
-          "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "size_gb": { "type": "integer" }, "format": fmt, "parent": { "type": "string", "description": "parent disk path" } } } },
+          "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string", "description": "relative paths go under the host setting disk_dir" }, "size_gb": { "type": "integer" }, "format": fmt, "parent": { "type": "string", "description": "parent disk path" } } } },
         { "name": "disk_convert", "description": "Convert a disk between formats (raw, vhd, vhdx, vmdk, qcow2, vdi, parallels), e.g. import a VMware VMDK or export to QCOW2. vm_create also converts a non-native disk automatically.",
           "inputSchema": { "type": "object", "required": ["source", "dest", "format"], "properties": { "source": { "type": "string" }, "dest": { "type": "string" }, "format": fmt } } },
         { "name": "disk_info", "description": "Format, virtual size and allocation of a disk file, and its parent (backing-filename) if it is a differencing disk.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
@@ -91,7 +94,7 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_exec", "description": "Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key). Returns exit code, stdout and stderr.",
           "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 } } } },
-        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname and uptime of a running VM, through the rhyper guest agent.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname, uptime and memory (mem_total_mb, mem_available_mb) of a running VM, through the rhyper guest agent.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_serial", "description": "Read the last lines of a VM's serial console.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 50 } } } }
     ])
 }
@@ -128,11 +131,21 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             let n = vm.name.clone();
             store.create(vm).map(|_| format!("created {n}"))
         }
-        "vm_start" => { let n = name()?; logged(&n, "start", store.start(&n).map(|pid| format!("started (openvmm pid {pid})"))) }
+        "vm_start" => {
+            let n = name()?;
+            let r = logged(&n, "start", store.start(&n, a.get("force").and_then(Value::as_bool).unwrap_or(false)).map(|pid| format!("started (openvmm pid {pid})")))?;
+            let nested = store.load(&n).map(|vm| vm.settings.nested_virt).unwrap_or(false);
+            Ok(match nested.then(crate::host::nested_supported).flatten() {
+                Some(false) => format!("{r}; warning: this host does not support nested virtualization (WHP refused it), so the guest cannot run its own VMs"),
+                _ => r,
+            })
+        }
         "vm_stop" => { let n = name()?; logged(&n, "stop", store.stop(&n).map(|_| "stopped".into())) }
         "vm_shutdown" => store.shutdown(&name()?, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))).map(|_| "shut down".into()),
         "disk_create" => {
-            let p = s("path").ok_or("missing argument: path")?;
+            let mut p = s("path").ok_or("missing argument: path")?;
+            let dd = crate::host::settings().disk_dir;
+            if !dd.is_empty() && std::path::Path::new(&p).is_relative() { p = std::path::Path::new(&dd).join(&p).display().to_string(); }
             crate::disk::create(&p, a.get("size_gb").and_then(Value::as_u64).unwrap_or(0), &s("format").unwrap_or(if s("parent").is_some() { "qcow2" } else { "vhd" }.into()), s("parent").as_deref()).map(|_| format!("created {p}"))
         }
         "disk_convert" => {
@@ -179,11 +192,12 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 .map(|(code, out, err)| serde_json::to_string_pretty(&json!({ "exit_code": code, "stdout": out, "stderr": err })).unwrap())
         }
         "vm_guest_info" => {
-            let sh = "([ -r /etc/os-release ] && . /etc/os-release; echo \"${PRETTY_NAME:-$(uname -s)}\"); uname -r; cat /proc/sys/kernel/hostname; cut -d' ' -f1 /proc/uptime";
+            let sh = "([ -r /etc/os-release ] && . /etc/os-release; echo \"${PRETTY_NAME:-$(uname -s)}\"); uname -r; cat /proc/sys/kernel/hostname; cut -d' ' -f1 /proc/uptime; while read k v u; do case $k in MemTotal:|MemAvailable:) echo $v;; esac; done < /proc/meminfo";
             let (code, out, err) = store.exec(&name()?, sh, std::time::Duration::from_secs(30))?;
             let l: Vec<&str> = out.lines().collect();
             if code != 0 || l.len() < 4 { return Err(format!("guest info failed ({code}): {err}{out}")); }
-            Ok(serde_json::to_string_pretty(&json!({ "os": l[0], "kernel": l[1], "hostname": l[2], "uptime_s": l[3].parse::<f64>().unwrap_or(0.0) })).unwrap())
+            let mb = |i: usize| l.get(i).and_then(|v| v.trim().parse::<u64>().ok()).map(|kb| kb / 1024);
+            Ok(serde_json::to_string_pretty(&json!({ "os": l[0], "kernel": l[1], "hostname": l[2], "uptime_s": l[3].parse::<f64>().unwrap_or(0.0), "mem_total_mb": mb(4), "mem_available_mb": mb(5) })).unwrap())
         }
         "vm_serial" => store.serial(&name()?, a.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize),
         _ => Err(format!("unknown tool: {tool}")),
@@ -211,7 +225,7 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
                 (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
                 (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
-                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool)).or_else(|| crate::wsl::call(tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
+                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
                 (false, None) if local_only => Err(format!("{tool} is only available locally")),
                 (false, None) => call(store, tool, &args),
             };

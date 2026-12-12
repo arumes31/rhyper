@@ -188,7 +188,17 @@ pub fn valid_name(name: &str) -> Result<(), String> {
 }
 
 impl Store {
-    fn dir(&self, name: &str) -> PathBuf { self.root.join(name) }
+    /// RHYPER_HOME, then the host setting vm_dir (where new VMs go) when set.
+    fn roots(&self) -> Vec<PathBuf> {
+        let mut r = vec![self.root.clone()];
+        let d = crate::host::settings().vm_dir;
+        if !d.is_empty() && Path::new(&d) != self.root { r.push(d.into()); }
+        r
+    }
+    fn dir(&self, name: &str) -> PathBuf {
+        let roots = self.roots();
+        roots.iter().map(|r| r.join(name)).find(|d| d.join("vm.json").is_file()).unwrap_or_else(|| roots.last().unwrap().join(name))
+    }
     fn cfg_path(&self, name: &str) -> PathBuf { self.dir(name).join("vm.json") }
     pub fn serial_log(&self, name: &str) -> PathBuf { self.dir(name).join("serial.log") }
     fn agent_initrd(&self, name: &str) -> PathBuf { self.dir(name).join("initrd.rhyper") }
@@ -205,10 +215,10 @@ impl Store {
     }
 
     pub fn list(&self) -> Vec<(VmConfig, bool)> {
-        let Ok(entries) = fs::read_dir(&self.root) else { return vec![] };
-        let mut out: Vec<_> = entries
-            .flatten()
-            .filter_map(|e| self.load(&e.file_name().to_string_lossy()).ok())
+        let names: std::collections::BTreeSet<String> = self.roots().iter().filter_map(|r| fs::read_dir(r).ok())
+            .flat_map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned())).collect();
+        let mut out: Vec<_> = names.iter()
+            .filter_map(|n| self.load(n).ok())
             .map(|vm| { let r = running(&vm.name); (vm, r) })
             .collect();
         out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
@@ -337,20 +347,27 @@ impl Store {
         for n in names { let _ = self.stop(&n); }
     }
 
-    pub fn start(&self, name: &str) -> Result<u32, String> {
+    /// `force`: start even when the VM's memory plus the host reserve exceeds the free host RAM.
+    pub fn start(&self, name: &str, force: bool) -> Result<u32, String> {
         // a switch created moments ago may not take ports yet
         let mut tries = 0;
         loop {
-            match self.start_once(name) {
+            match self.start_once(name, force) {
                 Err(e) if e.contains("failed to create switch port") && tries < 30 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(1000)); }
                 r => return r,
             }
         }
     }
 
-    fn start_once(&self, name: &str) -> Result<u32, String> {
+    fn start_once(&self, name: &str, force: bool) -> Result<u32, String> {
         let mut vm = self.load(name)?;
         if running(name) { return Err(format!("{name} is already running")); }
+        if !force {
+            let (reserve, avail) = (crate::host::reserve_mb(), crate::host::avail_mb());
+            if vm.memory_mb as u64 + reserve > avail {
+                return Err(format!("not enough host memory: {name} needs {} MB plus a {reserve} MB host reserve, {avail} MB available; pass force: true to start anyway", vm.memory_mb));
+            }
+        }
         let mut args: Vec<String> = vec!["-p".into(), vm.cpus.to_string(), "-m".into(), format!("{}M", vm.memory_mb)];
         let mut agent_port = None;
         if let Some(k) = &vm.kernel {

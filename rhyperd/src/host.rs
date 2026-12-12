@@ -70,6 +70,93 @@ fn health(store: &Store) -> Value {
     })
 }
 
+/// Host settings (host_settings tool), in the runtime dir.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct HostSettings {
+    /// RAM kept for the host when starting VMs (MB).
+    pub reserve_mb: u64,
+    /// Folder for new VMs; empty: RHYPER_HOME.
+    pub vm_dir: String,
+    /// Folder for disk_create paths that are not absolute; empty: none.
+    pub disk_dir: String,
+}
+impl Default for HostSettings { fn default() -> Self { HostSettings { reserve_mb: 2048, vm_dir: String::new(), disk_dir: String::new() } } }
+
+fn settings_file() -> PathBuf { runtime_dir().join("host_settings.json") }
+
+pub fn settings() -> HostSettings {
+    std::fs::read_to_string(settings_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn set_settings(a: &Value) -> Result<String, String> {
+    let mut v = serde_json::to_value(settings()).unwrap();
+    for (k, val) in v.as_object_mut().unwrap().iter_mut() { if let Some(x) = a.get(k) { *val = x.clone(); } }
+    let s: HostSettings = serde_json::from_value(v).map_err(|e| format!("invalid host settings: {e}"))?;
+    if s.reserve_mb > 1_048_576 { return Err("reserve_mb must be 0-1048576".into()); }
+    for d in [&s.vm_dir, &s.disk_dir] {
+        if d.is_empty() { continue; }
+        if !Path::new(d).is_absolute() { return Err(format!("{d}: give an absolute path")); }
+        std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
+    }
+    std::fs::create_dir_all(runtime_dir()).map_err(|e| e.to_string())?;
+    std::fs::write(settings_file(), serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string_pretty(&s).unwrap())
+}
+
+/// Available physical memory of the host, in MB.
+pub fn avail_mb() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::*;
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return u64::MAX / 2; } // unknown: do not block starts
+    m.ullAvailPhys / (1024 * 1024)
+}
+
+/// `[wsl2] memory=` from a .wslconfig, in MB ("8GB", "4096MB", plain bytes).
+pub fn wslconfig_memory_mb(s: &str) -> Option<u64> {
+    let mut wsl2 = false;
+    for l in s.lines().map(str::trim) {
+        if l.starts_with('[') { wsl2 = l.eq_ignore_ascii_case("[wsl2]"); continue; }
+        let Some((k, v)) = l.split_once('=') else { continue };
+        if !wsl2 || !k.trim().eq_ignore_ascii_case("memory") { continue; }
+        let v = v.split('#').next().unwrap().trim().to_ascii_uppercase();
+        let num = |suf: &str| v.strip_suffix(suf).and_then(|n| n.trim().parse::<f64>().ok());
+        return num("GB").or(num("G")).map(|n| n * 1024.0).or(num("MB").or(num("M"))).or(num("KB").map(|n| n / 1024.0))
+            .or(v.parse::<f64>().ok().map(|n| n / 1048576.0)).map(|n| n as u64);
+    }
+    None
+}
+
+/// The host reserve plus WSL's configured memory while WSL runs.
+// shortcut: counts .wslconfig's limit, not WSL's actual use; read vmmemWSL's working set if that proves too strict.
+pub fn reserve_mb() -> u64 {
+    let wsl = std::env::var_os("USERPROFILE").and_then(|h| std::fs::read_to_string(PathBuf::from(h).join(".wslconfig")).ok())
+        .and_then(|s| wslconfig_memory_mb(&s))
+        .filter(|_| crate::wsl::running()).unwrap_or(0);
+    settings().reserve_mb + wsl
+}
+
+/// Whether WHP lets a partition enable nested virtualization; None: WHP not available.
+pub fn nested_supported() -> Option<bool> {
+    use windows_sys::Win32::System::Hypervisor::*;
+    use windows_sys::Win32::System::LibraryLoader::*;
+    // loaded at run time, so rhyperd still starts on hosts without WHP
+    unsafe {
+        let lib = LoadLibraryW("WinHvPlatform.dll\0".encode_utf16().collect::<Vec<_>>().as_ptr());
+        if lib.is_null() { return None; }
+        let create: unsafe extern "system" fn(*mut WHV_PARTITION_HANDLE) -> i32 = std::mem::transmute(GetProcAddress(lib, c"WHvCreatePartition".as_ptr().cast())?);
+        let set: unsafe extern "system" fn(WHV_PARTITION_HANDLE, WHV_PARTITION_PROPERTY_CODE, *const core::ffi::c_void, u32) -> i32 = std::mem::transmute(GetProcAddress(lib, c"WHvSetPartitionProperty".as_ptr().cast())?);
+        let delete: unsafe extern "system" fn(WHV_PARTITION_HANDLE) -> i32 = std::mem::transmute(GetProcAddress(lib, c"WHvDeletePartition".as_ptr().cast())?);
+        let mut h: WHV_PARTITION_HANDLE = 0;
+        if create(&mut h) < 0 { return None; }
+        let on: i32 = 1;
+        let ok = set(h, WHvPartitionPropertyCodeNestedVirtualization, (&on as *const i32).cast(), 4) >= 0;
+        delete(h);
+        Some(ok)
+    }
+}
+
 /// Copies `src` into `dir` if it exists.
 fn put(dir: &Path, name: &str, src: &Path) {
     if src.is_file() { let _ = std::fs::copy(src, dir.join(name)); }
@@ -104,8 +191,9 @@ fn diagnostics(store: &Store) -> Result<String, String> {
 }
 
 /// Host tools, handled by the local daemon only.
-pub fn call(store: &Store, tool: &str) -> Option<Result<String, String>> {
+pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, String>> {
     Some(match tool {
+        "host_settings" => set_settings(a),
         "host_health" => Ok(serde_json::to_string_pretty(&health(store)).unwrap()),
         "host_diagnostics" => diagnostics(store),
         _ => return None,
@@ -114,6 +202,14 @@ pub fn call(store: &Store, tool: &str) -> Option<Result<String, String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wslconfig() {
+        let m = super::wslconfig_memory_mb;
+        assert_eq!(m("[wsl2]\nmemory=8GB\n"), Some(8192));
+        assert_eq!(m("[user]\nmemory=8GB\n[wsl2]\nprocessors=2\nmemory = 4096MB # comment\n"), Some(4096));
+        assert_eq!(m("[wsl2]\nswap=8GB\n"), None);
+        assert_eq!(m("[experimental]\nmemory=2GB\n"), None);
+    }
     #[test]
     fn rotate_keeps_three() {
         let d = std::env::temp_dir().join(format!("rhyper-rotate-{}", std::process::id()));

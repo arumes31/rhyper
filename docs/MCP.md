@@ -48,10 +48,11 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 
 ## `vm_start`
 
-Start a VM.
+Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb, plus .wslconfig's WSL memory while WSL runs) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
+| `force` | boolean |  | Start despite the host memory check |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 
@@ -83,7 +84,7 @@ Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly
 | `format` | `"raw"`, `"vhd"`, `"vhdx"`, `"vmdk"`, `"qcow2"`, `"vdi"`, `"parallels"` |  |  |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `parent` | string |  | parent disk path |
-| `path` | string | yes |  |
+| `path` | string | yes | relative paths go under the host setting disk_dir |
 | `size_gb` | integer |  |  |
 
 ## `disk_convert`
@@ -235,7 +236,7 @@ Run a shell command inside a running VM through the rhyper guest agent (commands
 
 ## `vm_guest_info`
 
-Guest OS name, kernel, hostname and uptime of a running VM, through the rhyper guest agent.
+Guest OS name, kernel, hostname, uptime and memory (mem_total_mb, mem_available_mb) of a running VM, through the rhyper guest agent.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -288,6 +289,16 @@ Forget a node.
 Daemon version and uptime, VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.
 
 No arguments.
+
+## `host_settings`
+
+Get the host settings, or change those given: reserve_mb (RAM kept for the host when starting VMs, default 2048), vm_dir (folder for new VMs; empty: RHYPER_HOME) and disk_dir (folder for relative disk_create paths). Returns the settings.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `disk_dir` | string |  | absolute path, or empty |
+| `reserve_mb` | integer |  |  |
+| `vm_dir` | string |  | absolute path, or empty |
 
 ## `host_diagnostics`
 
