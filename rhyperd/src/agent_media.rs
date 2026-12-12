@@ -125,12 +125,14 @@ fn ssh_forward(forwards: &[String]) -> Option<u16> {
 
 /// ssh/scp to 127.0.0.1:port. A password goes to OpenSSH through SSH_ASKPASS (rhyperd answers it, see main.rs),
 /// never on a command line.
-fn ssh(prog: &str, port: u16, password: Option<&str>, key: Option<&str>) -> Command {
+fn ssh(prog: &str, port: u16, password: Option<&str>, key: Option<&str>, known_hosts: &Path) -> Command {
     use std::os::windows::process::CommandExt;
     let mut c = Command::new(prog);
     c.args([if prog == "scp" { "-P" } else { "-p" }, &port.to_string()]);
     // shortcut: the host key is not checked; the connection is to this machine's NAT forward. Pin it to harden.
-    c.args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR"]);
+    c.args(["-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR"]);
+    // a throwaway known_hosts (not NUL: some OpenSSH builds on Windows create a file by that name)
+    c.arg("-o").arg(format!("UserKnownHostsFile={}", known_hosts.display()));
     if let Some(k) = key { c.args(["-i", k, "-o", "IdentitiesOnly=yes"]); }
     match password {
         Some(p) => { c.env("SSH_ASKPASS", std::env::current_exe().unwrap_or_default()).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", p); }
@@ -159,16 +161,17 @@ fn ssh_install(os: &str, user: &str, port: u16, password: Option<&str>, key: Opt
     let r = (|| {
         for (n, b) in files { std::fs::write(dir.join(n), b).map_err(|e| e.to_string())?; }
         let target = format!("{user}@127.0.0.1");
-        let mut c = ssh("scp", port, password, key);
+        let kh = dir.parent().unwrap().join("known_hosts");
+        let mut c = ssh("scp", port, password, key, &kh);
         c.arg("-r").arg(&dir).arg(format!("{target}:"));
         run(c, None).map_err(|e| format!("copying the agent: {e}"))?;
-        let mut c = ssh("ssh", port, password, key);
+        let mut c = ssh("ssh", port, password, key, &kh);
         c.arg(&target);
         if os == "windows" {
             // OpenSSH on Windows runs an administrator's session elevated
             c.arg("powershell -NoProfile -ExecutionPolicy Bypass -File rhyper-agent/install.ps1");
             let r = run(c, None).map_err(|e| format!("install.ps1: {e}"));
-            let mut c = ssh("ssh", port, password, key);
+            let mut c = ssh("ssh", port, password, key, &kh);
             c.arg(&target).arg("powershell -NoProfile -Command Remove-Item -Recurse -Force rhyper-agent");
             let _ = run(c, None);
             r.map(|_| ())

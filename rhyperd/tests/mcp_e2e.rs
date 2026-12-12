@@ -899,7 +899,7 @@ fn host_settings_memory_check_and_vm_dir() {
 /// noble-server-cloudimg-amd64.img) with a cloud-init seed; vm_agent_install over SSH, then vm_exec over COM2.
 #[test]
 fn agent_install_in_disk_linux_guest() {
-    let Some(img) = std::env::var_os("RHYPER_TEST_LINUX_DISK") else { eprintln!("skipped: set RHYPER_TEST_LINUX_DISK"); return };
+    let Ok(img) = std::env::var("RHYPER_TEST_LINUX_DISK") else { eprintln!("skipped: set RHYPER_TEST_LINUX_DISK"); return };
     if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-diskagent-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -913,7 +913,7 @@ fn agent_install_in_disk_linux_guest() {
         "port_forwards": [format!("tcp::{port}-:22")], "drives": [{ "path": seed, "dvd": true, "read_only": true }] }));
     assert!(!err, "{t}");
     assert!(home.join("vms").join("dl").join("agent.key").exists(), "per-VM key");
-    let (t, err) = m.tool("vm_start", json!({ "name": "dl" }));
+    let (t, err) = m.tool("vm_start", json!({ "name": "dl", "force": true }));
     assert!(!err, "{t}");
     // cloud-init sets the password on first boot; retry until SSH takes it
     let end = Instant::now() + Duration::from_secs(600);
