@@ -199,7 +199,7 @@ impl Store {
         serde_json::from_str(&s).map_err(|e| format!("{name}: corrupt vm.json: {e}"))
     }
 
-    fn save(&self, vm: &VmConfig) -> Result<(), String> {
+    pub fn save(&self, vm: &VmConfig) -> Result<(), String> {
         fs::create_dir_all(self.dir(&vm.name)).map_err(|e| e.to_string())?;
         fs::write(self.cfg_path(&vm.name), serde_json::to_string_pretty(vm).unwrap()).map_err(|e| e.to_string())
     }

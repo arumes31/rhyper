@@ -76,14 +76,15 @@ Shut down a VM cleanly from inside (needs the guest agent). Waits until it has p
 
 ## `disk_create`
 
-Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly.
+Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly. With parent, creates a qcow2 differencing disk on it (size_gb is ignored); a VM given one gets a flattened copy, as OpenVMM cannot read the chain.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `format` | `"raw"`, `"vhd"`, `"vhdx"`, `"vmdk"`, `"qcow2"`, `"vdi"`, `"parallels"` |  |  |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `parent` | string |  | parent disk path |
 | `path` | string | yes |  |
-| `size_gb` | integer | yes |  |
+| `size_gb` | integer |  |  |
 
 ## `disk_convert`
 
@@ -98,7 +99,16 @@ Convert a disk between formats (raw, vhd, vhdx, vmdk, qcow2, vdi, parallels), e.
 
 ## `disk_info`
 
-Format, virtual size and allocation of a disk file.
+Format, virtual size and allocation of a disk file, and its parent (backing-filename) if it is a differencing disk.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+
+## `disk_merge`
+
+Merge a differencing disk's changes into its parent (qemu-img commit). Stop VMs using either first.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -184,6 +194,16 @@ Virtual switches and the physical adapters an external switch can use.
 |---|---|---|---|
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 
+## `switch_rename`
+
+Rename a virtual switch and update the VMs on it. Its VMs must be stopped.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `new_name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
 ## `switch_delete`
 
 Delete a virtual switch no VM uses.
@@ -262,3 +282,15 @@ Forget a node.
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
+
+## `host_health`
+
+Daemon version and uptime, VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.
+
+No arguments.
+
+## `host_diagnostics`
+
+Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.
+
+No arguments.

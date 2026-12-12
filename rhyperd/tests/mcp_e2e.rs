@@ -78,7 +78,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_diagnostics"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_diagnostics"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -313,6 +313,17 @@ fn foreign_disk_formats() {
     let i: Value = serde_json::from_str(&m.tool("disk_info", json!({ "path": p("new.qcow2") })).0).unwrap();
     assert_eq!(i["virtual-size"].as_u64(), Some(4 << 30));
 
+    // differencing disk: a qcow2 child on the raw image shows its parent, and merge writes back into it
+    let (t, err) = m.tool("disk_create", json!({ "path": p("child.qcow2"), "parent": p("src.img") }));
+    assert!(!err, "{t}");
+    let i: Value = serde_json::from_str(&m.tool("disk_info", json!({ "path": p("child.qcow2") })).0).unwrap();
+    assert!(i["backing-filename"].as_str().unwrap().ends_with("src.img") && i["virtual-size"].as_u64() == Some(1 << 20), "{i}");
+    assert!(m.tool("disk_create", json!({ "path": p("child.vhdx"), "parent": p("src.img"), "format": "vhdx" })).0.contains("must be qcow2"));
+    assert!(m.tool("disk_merge", json!({ "path": p("new.qcow2") })).0.contains("no parent"));
+    let (t, err) = m.tool("disk_merge", json!({ "path": p("child.qcow2") }));
+    assert!(!err, "{t}");
+    assert_eq!(std::fs::read(p("src.img")).unwrap(), raw, "unchanged child merges to the same parent");
+
     // a VM given the VMDK gets a fixed-VHD copy; the original is untouched; the guest reads the bytes
     let before = std::fs::read(p("disk.vmdk")).unwrap();
     let (t, err) = m.tool("vm_create", json!({ "name": "dv", "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true, "disk": p("disk.vmdk") }));
@@ -526,10 +537,21 @@ fn virtual_switches() {
     assert!(!String::from_utf8_lossy(&ping.stdout).contains("TTL="), "private switch is not reachable from the host");
 
     assert!(m.tool("switch_delete", json!({ "name": p })).0.contains("used by"));
+    assert!(m.tool("switch_rename", json!({ "name": p, "new_name": "r1" })).0.contains("running VMs"));
     for v in ["va", "vb", "vi"] {
         assert!(!m.tool("vm_stop", json!({ "name": v })).1);
         assert!(!m.tool("vm_delete", json!({ "name": v })).1);
     }
+    // rename: the stopped VMs follow the switch (va..vb are deleted above, so use a fresh one)
+    let (t, err) = m.tool("vm_create", json!({ "name": "vr", "kernel": k, "switch": p }));
+    assert!(!err, "{t}");
+    assert!(m.tool("switch_rename", json!({ "name": p, "new_name": i })).0.contains("already exists"));
+    let p = format!("r{tag}");
+    let (t, err) = m.tool("switch_rename", json!({ "name": format!("p{tag}"), "new_name": p }));
+    assert!(!err, "{t}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l[0]["vm"]["switch"], json!(p));
+    assert!(!m.tool("vm_delete", json!({ "name": "vr" })).1);
     for s in [&p, &i] {
         let (t, err) = m.tool("switch_delete", json!({ "name": s }));
         assert!(!err, "{t}");

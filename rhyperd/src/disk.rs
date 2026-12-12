@@ -41,8 +41,9 @@ fn fixed_vhd_footer(path: &str) -> bool {
     std::fs::File::open(path).and_then(|mut f| { f.seek(SeekFrom::End(-512))?; f.read_exact(&mut cookie) }).is_ok() && &cookie == b"conectix"
 }
 
-pub fn create(path: &str, size_gb: u64, format: &str) -> Result<(), String> {
+pub fn create(path: &str, size_gb: u64, format: &str, parent: Option<&str>) -> Result<(), String> {
     if Path::new(path).exists() { return Err(format!("{path} already exists")); }
+    if let Some(b) = parent { return create_child(path, format, b); }
     if !(1..=65536).contains(&size_gb) { return Err("size_gb must be 1-65536".into()); }
     let q = qformat(format)?;
     let size = format!("{size_gb}G");
@@ -50,6 +51,24 @@ pub fn create(path: &str, size_gb: u64, format: &str) -> Result<(), String> {
     if q == "vpc" { args.extend(["-o", "subformat=fixed"]); } // OpenVMM boots fixed VHDs
     args.extend([path, &size]);
     run(&args).map(|_| ())
+}
+
+/// A differencing disk: a qcow2 child that records only its changes over `parent`. Only qcow2 children
+/// work (qemu-img has no backing files for vhd, vhdx or vdi); OpenVMM cannot follow the chain, so a VM
+/// given a child gets a flattened fixed-VHD copy (vm_create converts it).
+fn create_child(path: &str, format: &str, parent: &str) -> Result<(), String> {
+    if qformat(format)? != "qcow2" { return Err("a differencing disk (parent) must be qcow2".into()); }
+    let pf = info(parent)?["format"].as_str().unwrap_or("raw").to_string();
+    // qemu-img resolves a relative backing path against the child's folder; pass it absolute
+    let abs = std::fs::canonicalize(parent).map_err(|e| e.to_string())?.display().to_string();
+    let abs = abs.trim_start_matches(r"\\?\");
+    run(&["create", "-q", "-f", "qcow2", "-b", abs, "-F", &pf, path]).map(|_| ())
+}
+
+/// Folds a differencing disk's changes into its parent (qemu-img commit); the child stays valid and empty.
+pub fn merge(path: &str) -> Result<(), String> {
+    if info(path)?["backing-filename"].is_null() { return Err(format!("{path} has no parent disk")); }
+    run(&["commit", "-q", path]).map(|_| ())
 }
 
 pub fn convert(src: &str, dest: &str, format: &str) -> Result<(), String> {
