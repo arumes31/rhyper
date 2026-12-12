@@ -85,6 +85,23 @@ await js(`document.querySelector('.rb[data-act=stop]').click()`);
 check("stopped VM: MEMORY USAGE empty", await until(async () => (await cell(VM, 1)) === "Stopped" && (await cell(VM, 9)) === "", 30000));
 check("Stop: VM stopped", await until(async () => (await cell(VM, 1)) === "Stopped", 30000), { state: await cell(VM, 1), error: await js(`document.getElementById('error').textContent`), status: await js(`document.getElementById('status').textContent`), sel: await js(`selected`), stopDisabled: await btn("stop") });
 check("stopped VM: Delete and Start enabled", !(await btn("delete")) && !(await btn("start")));
+// MACHINE contextual ribbon: the rhyper VM's own actions, which work
+{
+  const ctxActs = () => js(`[...document.querySelectorAll('#ribbon-ctx .rb[data-act]')].map(b => b.dataset.act).sort()`);
+  const homeEnabled = () => js(`[...document.querySelectorAll('#ribbon-home .rb[data-act]')].filter(b => !b.disabled && b.dataset.act !== 'new').map(b => b.dataset.act).sort()`);
+  await js(`document.getElementById('ctx-tab').click()`);
+  check("MACHINE tab opens its own ribbon", await js(`!document.getElementById('ribbon-ctx').hidden && document.getElementById('ribbon-home').hidden`));
+  let ca = await ctxActs();
+  check("VM ctx ribbon: the stopped VM's enabled actions only", JSON.stringify(ca) === JSON.stringify(await homeEnabled()) && ["start", "settings", "delete"].every((a) => ca.includes(a)) && !ca.includes("stop") && !ca.includes("terminal"), [ca, await homeEnabled()]);
+  await js(`document.querySelector('#ribbon-ctx .rb[data-act=start]').click()`);
+  check("Start (MACHINE ribbon): running", await until(async () => (await cell(VM, 1)) === "Running", 30000));
+  check("VM ctx ribbon rebuilds: Stop, no Start/Delete", await until(async () => { const a = await ctxActs(); return a.includes("stop") && !a.includes("start") && !a.includes("delete"); }, 10000), await ctxActs());
+  await js(`document.querySelector('#ribbon-ctx .rb[data-act=stop]').click()`);
+  check("Stop (MACHINE ribbon): stopped", await until(async () => (await cell(VM, 1)) === "Stopped", 30000));
+  await js(`select(null)`);
+  check("selecting nothing returns to HOME", await until(`document.getElementById('ctx-tab').hidden && !document.getElementById('ribbon-home').hidden && document.getElementById('ribbon-ctx').hidden`, 5000));
+  await js(`select('rhyper:${VM}')`);
+}
 await js(`${row(VM)}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 300, clientY: 300 }))`);
 await js(`document.querySelector('#ctxmenu [data-act=start]').click()`);
 check("Start (context menu): running", await until(async () => (await cell(VM, 1)) === "Running", 30000));
