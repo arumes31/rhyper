@@ -81,7 +81,7 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "vm_create", "description": "Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
-            "kernel": { "type": "string" }, "initrd": { "type": "string" }, "cmdline": { "type": "string" }, "disk": { "type": "string" },
+            "kernel": { "type": "string" }, "initrd": { "type": "string" }, "cmdline": { "type": "string" }, "disk": { "type": "string" }, "disk_size_gb": { "type": "integer", "description": "Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives" },
             "agent": { "type": "boolean", "default": false, "description": "Inject the rhyper guest agent so vm_exec works (needs kernel + initrd)" } } } },
         { "name": "vm_start", "description": "Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb, plus .wslconfig's WSL memory while WSL runs) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "force": { "type": "boolean", "default": false, "description": "Start despite the host memory check" } } } },
@@ -153,7 +153,24 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 settings: settings_arg(a, Default::default())?,
             };
             let n = vm.name.clone();
-            store.create(vm).map(|_| format!("created {n}"))
+            let mut vm = vm;
+            // a new empty disk in the VM's folder, e.g. to install from an ISO on a DVD drive
+            let new_disk = match a.get("disk_size_gb").and_then(Value::as_u64) {
+                Some(gb) if vm.disk.is_none() && vm.kernel.is_none() => {
+                    crate::vm::valid_name(&n)?;
+                    if store.exists(&n) { return Err(format!("VM {n} already exists")); }
+                    let d = store.vm_dir(&n);
+                    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                    let p = d.join("disk.vhd").display().to_string();
+                    if let Err(e) = crate::disk::create(&p, gb, "vhd", None, "fixed") { let _ = std::fs::remove_dir_all(&d); return Err(e); }
+                    vm.disk = Some(p);
+                    true
+                }
+                Some(_) => return Err("disk_size_gb makes a new disk for a firmware-booted VM: leave out disk and kernel".into()),
+                None => false,
+            };
+            let d = store.vm_dir(&n);
+            store.create(vm).map(|_| format!("created {n}")).inspect_err(|_| if new_disk { let _ = std::fs::remove_dir_all(&d); })
         }
         "vm_start" => {
             let n = name()?;

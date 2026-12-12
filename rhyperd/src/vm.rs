@@ -268,6 +268,9 @@ impl Store {
         roots.iter().map(|r| r.join(name)).find(|d| d.join("vm.json").is_file()).unwrap_or_else(|| roots.last().unwrap().join(name))
     }
     fn cfg_path(&self, name: &str) -> PathBuf { self.dir(name).join("vm.json") }
+    /// The VM's folder (where a new VM goes if it does not exist yet).
+    pub fn vm_dir(&self, name: &str) -> PathBuf { self.dir(name) }
+    pub fn exists(&self, name: &str) -> bool { self.cfg_path(name).exists() }
     pub fn serial_log(&self, name: &str) -> PathBuf { self.dir(name).join("serial.log") }
     fn agent_initrd(&self, name: &str) -> PathBuf { self.dir(name).join("initrd.rhyper") }
 

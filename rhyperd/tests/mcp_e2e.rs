@@ -340,6 +340,32 @@ fn wsl_tools() {
 }
 
 /// Disks in other formats: a VMDK made from a raw image is converted at vm_create and its bytes reach the guest.
+/// vm_create with disk_size_gb: a new fixed VHD in the VM's folder (install from an ISO on a DVD drive).
+#[test]
+fn new_vm_with_new_disk() {
+    let home = std::env::temp_dir().join(format!("rhyperd-newdisk-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let iso = home.join("x.iso");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(&iso, vec![0u8; 1 << 20]).unwrap();
+    let (t, err) = m.tool("vm_create", json!({ "name": "inst", "disk_size_gb": 1, "firmware": "bios", "drives": [{ "path": iso, "dvd": true, "read_only": true }] }));
+    assert!(!err, "{t}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    let disk = l[0]["vm"]["disk"].as_str().unwrap().to_string();
+    assert!(disk.ends_with("disk.vhd") && Path::new(&disk).starts_with(&home), "{disk}");
+    assert!(std::fs::metadata(&disk).unwrap().len() > 1 << 30 && rhyperd::disk::openvmm_native(&disk).unwrap(), "a fixed VHD of at least 1 GB, which OpenVMM boots");
+    assert!(m.tool("vm_create", json!({ "name": "inst", "disk_size_gb": 1 })).0.contains("already exists"));
+    assert!(m.tool("vm_create", json!({ "name": "both", "disk_size_gb": 1, "disk": disk })).1, "disk_size_gb with disk is refused");
+    let (t, err) = m.tool("vm_create", json!({ "name": "bad", "disk_size_gb": 1, "cpus": 99 }));
+    assert!(err, "{t}");
+    assert!(!Path::new(&disk).parent().unwrap().parent().unwrap().join("bad").exists(), "a failed create removes the new disk");
+    let (t, err) = m.tool("vm_start", json!({ "name": "inst" }));
+    assert!(!err, "{t}");
+    assert!(!m.tool("vm_stop", json!({ "name": "inst" })).1);
+    assert!(!m.tool("vm_delete", json!({ "name": "inst" })).1);
+}
+
 #[test]
 fn foreign_disk_formats() {
     let agent = agent_path();

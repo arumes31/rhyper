@@ -211,13 +211,24 @@
       <fieldset>
         <legend>Boot</legend>
         <label class="inline"><input type="radio" name="boot" value="kernel" checked> Linux kernel</label>
-        <label class="inline"><input type="radio" name="boot" value="disk"> UEFI disk (VHD/VHDX)</label>
+        <label class="inline"><input type="radio" name="boot" value="iso"> Install from ISO</label>
+        <label class="inline"><input type="radio" name="boot" value="disk"> Existing disk</label>
       </fieldset>
       <div data-boot="kernel">
         <label>Kernel <input name="kernel" placeholder="C:\path\vmlinux"></label>
         <label>Initrd (optional) <input name="initrd" placeholder="C:\path\initrd"></label>
         <label>Kernel command line (optional) <input name="cmdline"></label>
         <label class="inline"><input type="checkbox" name="agent"> Install the rhyper guest agent (needs an initrd; lets MCP run commands in the VM)</label>
+      </div>
+      <div data-boot="iso" hidden>
+        <label>ISO image <input name="iso" placeholder="C:\path\installer.iso"></label>
+        <label>New disk size (GB) <input name="disk_size_gb" type="number" min="1" max="65536" value="32"></label>
+        <label class="inline"><input type="checkbox" name="network" checked> Network adapter (NAT, internet access)</label>
+        <p class="hint">The ISO is attached as a DVD drive next to a new empty disk, and the console opens after start so you can follow the installer.</p>
+      </div>
+      <div data-boot="iso disk" hidden>
+        <label>Firmware <select name="firmware"><option value="bios">BIOS (Generation 1): boot menus visible in the console</option><option value="">UEFI (Generation 2)</option></select></label>
+        <p class="hint" id="newvm-fw-hint">UEFI boot screens (firmware, boot menu, "Press any key to boot from CD") are not drawn by this OpenVMM build: the console shows the OS only once it has loaded. Use BIOS to see and answer them, or UEFI for Secure Boot, TPM and Windows 11.</p>
       </div>
       <div data-boot="disk" hidden>
         <label>Disk <input name="disk" placeholder="C:\path\disk.vmdk"></label>

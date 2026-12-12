@@ -34,7 +34,7 @@ const VIEWS = {
         ...[...rh, ...remote.flat()].map(({ vm, running, paused, node, memory_bytes, uptime_s }) => ({
           id: vmId(vm.name, node), name: vm.name, node, nodeLabel: node || "This computer",
           kind: "rhyper", running, paused, state: paused ? "Paused" : running ? "Running" : "Stopped", kindLabel: "RHYPER",
-          version: vm.kernel ? "Linux" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
+          version: vm.kernel ? "Linux" : vm.firmware === "bios" ? "BIOS" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
           cpus: vm.cpus, memory: `${vm.memory_mb} MB`, agent: vm.agent, disk: vm.disk, cfg: vm,
           usage: memory_bytes == null ? "" : `${Math.round(memory_bytes / 1048576)} MB`, uptime_s,
         })),
@@ -452,7 +452,7 @@ function splash(d) {
     }
     if (Date.now() - started > 20000 && !el.classList.contains("idle")) {
       el.classList.add("idle");
-      el.querySelector("p").textContent = "No picture yet. The VM may have nothing to boot: UEFI shows nothing without a boot device. Check its serial console.";
+      el.querySelector("p").textContent = "No picture yet. This OpenVMM build does not draw UEFI firmware screens or boot menus: the display appears once the OS has loaded. If nothing boots, check the serial console. To see boot menus, use BIOS (Generation 1) firmware in Settings.";
     }
   }, 500);
 }
@@ -601,9 +601,14 @@ function openNewVm() {
 }
 function syncBoot() {
   const mode = $("newvm-form").boot.value;
-  document.querySelectorAll("#newvm [data-boot]").forEach((d) => { d.hidden = d.dataset.boot !== mode; });
+  document.querySelectorAll("#newvm [data-boot]").forEach((d) => { d.hidden = !d.dataset.boot.split(" ").includes(mode); });
+  $("newvm-fw-hint").hidden = $("newvm-form").firmware.value === "bios";
 }
-$("newvm-form").addEventListener("change", (e) => { if (e.target.name === "boot") syncBoot(); });
+$("newvm-form").addEventListener("change", (e) => {
+  // installs default to BIOS, whose boot menus the console shows; existing disks to UEFI as before
+  if (e.target.name === "boot") $("newvm-form").firmware.value = e.target.value === "iso" ? "bios" : "";
+  if (e.target.name === "boot" || e.target.name === "firmware") syncBoot();
+});
 $("newvm-cancel").addEventListener("click", () => $("newvm").close());
 $("newvm-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -615,7 +620,14 @@ $("newvm-form").addEventListener("submit", async (e) => {
     if (f.initrd.trim()) args.initrd = f.initrd.trim();
     if (f.cmdline.trim()) args.cmdline = f.cmdline.trim();
     if (f.agent) args.agent = true;
-  } else args.disk = f.disk.trim();
+  } else {
+    if (f.firmware) args.firmware = f.firmware;
+    if (f.boot === "iso") {
+      Object.assign(args, { disk_size_gb: +f.disk_size_gb, drives: [{ path: f.iso.trim(), dvd: true, read_only: true }], network: !!f.network, boot_order: ["optical", "hdd"] });
+      if (f.firmware !== "bios") delete args.boot_order;
+      args.vnc_port = 20000 + Math.floor(Math.random() * 10000); // a graphical console to follow the installer
+    } else args.disk = f.disk.trim();
+  }
   $("newvm-create").disabled = true;
   try {
     await rhyper("vm_create", args);
@@ -623,6 +635,7 @@ $("newvm-form").addEventListener("submit", async (e) => {
     $("newvm").close();
     selected = vmId(args.name, args.node);
     await refresh();
+    if (f.start && args.vnc_port && !args.node) { const r = rows.find((x) => x.id === selected); if (r) openConsole(r); }
   } catch (err) {
     $("newvm-error").textContent = String(err);
     $("newvm-error").hidden = false;
