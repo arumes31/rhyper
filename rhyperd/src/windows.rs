@@ -290,7 +290,7 @@ try {
         Say "sshd $((Get-Service sshd).Status)"
         Mark 'ssh'
     }
-    if ($Features.Count -and -not (Done-State 'features')) {
+    if ($Features.Count -and ($Mode -ne 'setup' -or -not (Done-State 'features'))) {
         Say 'phase=features'
         $server = (Get-CimInstance Win32_OperatingSystem).ProductType -ne 1
         $restart = $false
@@ -323,7 +323,7 @@ try {
         }
         'codex-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1'))) }
     }
-    if ($Apps.Count -and -not (Done-State 'apps')) {
+    if ($Apps.Count -and ($Mode -ne 'setup' -or -not (Done-State 'apps'))) {
         Say 'phase=apps'
         $wg = { Get-Command winget.exe -ErrorAction SilentlyContinue }
         for ($i = 0; ($Apps | Where-Object { $_ -notlike 'script:*' }) -and -not (& $wg) -and $i -lt 20; $i++) {
@@ -596,12 +596,14 @@ fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
     let script = setup_ps1(&o, "apps");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = store.vm_dir(name).join("install-apps.log");
+    let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     let mut child = std::process::Command::new("ssh")
         .args(["-p", &port.to_string(), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ConnectTimeout=15",
-            &format!("{user}@127.0.0.1"), "powershell -NoProfile -ExecutionPolicy Bypass -Command -"])
+            &format!("{user}@127.0.0.1"), // -Command - runs stdin line by line, which breaks multi-line try/catch: read it whole, then run it
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"iex ([Console]::In.ReadToEnd())\""])
         // ssh asks rhyperd itself for the password (see main): it is only in this child's environment
         .env("SSH_ASKPASS", &exe).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", &pw)
-        .stdin(std::process::Stdio::piped()).stdout(std::fs::File::create(&log).map_err(|e| e.to_string())?).stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped()).stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out)
         .creation_flags(0x0800_0000).spawn().map_err(|e| format!("ssh: {e}"))?;
     let mut stdin = child.stdin.take().unwrap();
     std::thread::spawn(move || { let _ = stdin.write_all(script.as_bytes()); drop(stdin); let _ = child.wait(); });

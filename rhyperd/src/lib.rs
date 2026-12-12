@@ -15,6 +15,7 @@ pub mod secret;
 pub mod switch;
 pub mod vm;
 pub mod windows;
+pub mod winrole;
 pub mod service;
 pub mod wsl;
 
