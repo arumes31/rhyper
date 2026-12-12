@@ -4,12 +4,25 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::collections::HashMap;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
-/// OpenVMM stops its VM when its console input closes, so rhyperd holds every VM's stdin.
-// shortcut: VMs live only as long as this rhyperd process; switch to OpenVMM's --rpc control when rhyperd runs as a service.
-static HELD_STDIN: Mutex<Vec<(u32, ChildStdin)>> = Mutex::new(Vec::new());
+/// Every VM this daemon started, by name. Holding the Child keeps OpenVMM's stdin open
+/// (it stops the VM when its console input closes) and gives exact liveness.
+// shortcut: VMs live as long as the daemon; switch to OpenVMM's --rpc control to survive daemon restarts.
+static VMS: Mutex<Option<HashMap<String, Child>>> = Mutex::new(None);
+
+/// True while the OpenVMM process this daemon started for `name` has not exited.
+pub fn running(name: &str) -> bool {
+    let mut g = VMS.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    match map.get_mut(name).map(|c| c.try_wait()) {
+        Some(Ok(None)) => true,
+        Some(_) => { map.remove(name); false }
+        None => false,
+    }
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -60,7 +73,7 @@ impl Store {
         let mut out: Vec<_> = entries
             .flatten()
             .filter_map(|e| self.load(&e.file_name().to_string_lossy()).ok())
-            .map(|vm| { let r = running(vm.pid); (vm, r) })
+            .map(|vm| { let r = running(&vm.name); (vm, r) })
             .collect();
         out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         out
@@ -83,7 +96,7 @@ impl Store {
 
     pub fn start(&self, name: &str) -> Result<u32, String> {
         let mut vm = self.load(name)?;
-        if running(vm.pid) { return Err(format!("{name} is already running")); }
+        if running(name) { return Err(format!("{name} is already running")); }
         let mut args: Vec<String> = vec!["-p".into(), vm.cpus.to_string(), "-m".into(), format!("{}M", vm.memory_mb)];
         if let Some(k) = &vm.kernel {
             args.extend(["-k".into(), k.clone()]);
@@ -97,7 +110,7 @@ impl Store {
             args.extend(["--uefi".into(), format!("firmware={}", fw.display()), "--vmbus-scsi".into(), "id=scsi0".into(), "--disk".into(), format!("file:{d},on=scsi0")]);
         }
         args.extend(["--com1".into(), format!("file={}", self.serial_log(name).display())]);
-        let mut child = Command::new(&self.openvmm)
+        let child = Command::new(&self.openvmm)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
@@ -105,25 +118,27 @@ impl Store {
             .stderr(fs::File::create(self.dir(name).join("openvmm.log")).map_err(|e| e.to_string())?)
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.openvmm.display()))?;
-        HELD_STDIN.lock().unwrap().push((child.id(), child.stdin.take().unwrap()));
-        vm.pid = Some(child.id());
+        let pid = child.id();
+        VMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), child);
+        vm.pid = Some(pid);
         self.save(&vm)?;
-        Ok(child.id())
+        Ok(pid)
     }
 
     pub fn stop(&self, name: &str) -> Result<(), String> {
         let mut vm = self.load(name)?;
-        if !running(vm.pid) { return Err(format!("{name} is not running")); }
-        let out = Command::new("taskkill").args(["/PID", &vm.pid.unwrap().to_string(), "/F"]).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
-        if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
-        HELD_STDIN.lock().unwrap().retain(|(pid, _)| Some(*pid) != vm.pid);
+        let child = VMS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
+        let Some(mut child) = child else { return Err(format!("{name} is not running")) };
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() { return Err(format!("{name} is not running")); }
+        child.kill().map_err(|e| e.to_string())?;
+        child.wait().map_err(|e| e.to_string())?;
         vm.pid = None;
         self.save(&vm)
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {
         let vm = self.load(name)?;
-        if running(vm.pid) { return Err(format!("{name} is running; stop it first")); }
+        if running(&vm.name) { return Err(format!("{name} is running; stop it first")); }
         fs::remove_dir_all(self.dir(name)).map_err(|e| e.to_string())
     }
 
@@ -134,17 +149,6 @@ impl Store {
         let all: Vec<&str> = s.lines().collect();
         Ok(all[all.len().saturating_sub(lines)..].join("\n"))
     }
-}
-
-/// shortcut: liveness is "a process with this pid is openvmm.exe"; pid reuse by another openvmm is not detected. Upgrade to a job object held by rhyperd.
-pub fn running(pid: Option<u32>) -> bool {
-    let Some(pid) = pid else { return false };
-    Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("\"openvmm.exe\""))
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

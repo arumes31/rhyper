@@ -40,6 +40,8 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   with HOME/VIEW tabs, inventory tree, searchable/sortable grid, context menu, status bar.
   - **Machines**: WSL distros with state, version, default; start, stop, restart, set default,
     inline terminal, shut down WSL. Every WSL distro is protected: rhyper never deletes one.
+    rhyper VMs (OpenVMM): New VM dialog (Linux kernel or UEFI disk boot, CPUs, memory), start,
+    turn off, restart, delete, serial console docked in the app. Actions never interleave.
   - **Docker**: containers grouped by compose stack (tree + grid), CPU and memory, start/stop/restart,
     logs and an interactive shell (`docker exec`) docked inside the app.
   - **Networks**: adapters (state, IPv4, MAC, speed) and NAT networks.
@@ -47,13 +49,17 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   - **Clipboard** in logs and terminals: select + Ctrl+C, Ctrl+Shift+C, Ctrl+V / Ctrl+Shift+V
     (bracketed paste), right-click copy/paste, "Copy all"; Ctrl+C without a selection interrupts.
   - **VIEW tab**: toggle inventory pane, status bar, auto refresh.
-- **rhyperd** (`rhyperd/`): `rhyperd mcp` is an MCP server (stdio) with `vm_list`, `vm_create`,
-  `vm_start`, `vm_stop`, `vm_delete`, `vm_serial` on OpenVMM. VMs live while that rhyperd runs.
+- **rhyperd** (`rhyperd/`): `rhyperd serve` is the daemon that owns every VM (127.0.0.1, per-user
+  token in `%LOCALAPPDATA%\rhyper\daemon.json`). `rhyperd mcp` is the MCP server (stdio) for Claude
+  and other clients: `vm_list`, `vm_create`, `vm_start`, `vm_stop`, `vm_delete`, `vm_serial`; it
+  relays to the daemon and starts it if needed, so VMs outlive any client. The desktop app uses the
+  same daemon. VMs stop when the daemon stops (until rhyperd uses OpenVMM's RPC control).
 
 ### Tests
 
 ```powershell
-cd rhyperd; cargo test          # MCP end-to-end: create, boot Linux to a shell, stop, delete
+cd rhyperd; cargo test          # MCP end-to-end: create, boot Linux to a shell, VM survives the
+                                # MCP client, wrong token rejected, stop, delete
 cd ui/src-tauri; cargo test     # parsers, UTF-8 terminal stream splitting
 ```
 
@@ -73,8 +79,10 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 - [ ] Connect to remote rhyper hosts
 
 **VM lifecycle**
-- [ ] New VM wizard (generation/firmware, memory, network, new/existing/no disk, ISO install)
-- [ ] Start, Turn off, Shut down (guest), Save, Pause/Resume, Reset
+- [x] New VM dialog: firmware (Linux direct / UEFI), CPUs, memory, existing disk
+- [ ] New VM: networking, new disk, ISO install
+- [x] Start, Turn off, Restart
+- [ ] Shut down (guest), Save, Pause/Resume
 - [ ] Rename, Delete, Export, Import (copy/register/restore), Move storage
 - [ ] Checkpoints: create, apply, revert, rename, delete (subtree), standard + production
 

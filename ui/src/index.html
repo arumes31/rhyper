@@ -153,6 +153,36 @@
     <li role="menuitem" data-act="delete">Delete</li>
   </ul>
 
+  <dialog id="newvm" aria-labelledby="newvm-title">
+    <form id="newvm-form" method="dialog">
+      <h2 id="newvm-title">New virtual machine</h2>
+      <label>Name <input name="name" required pattern="[A-Za-z0-9_-]{1,64}" title="1-64 letters, digits, - or _"></label>
+      <div class="row">
+        <label>Processors <input name="cpus" type="number" min="1" max="64" value="2" required></label>
+        <label>Memory (MB) <input name="memory_mb" type="number" min="128" step="128" value="1024" required></label>
+      </div>
+      <fieldset>
+        <legend>Boot</legend>
+        <label class="inline"><input type="radio" name="boot" value="kernel" checked> Linux kernel</label>
+        <label class="inline"><input type="radio" name="boot" value="disk"> UEFI disk (VHD/VHDX)</label>
+      </fieldset>
+      <div data-boot="kernel">
+        <label>Kernel <input name="kernel" placeholder="C:\path\vmlinux"></label>
+        <label>Initrd (optional) <input name="initrd" placeholder="C:\path\initrd"></label>
+        <label>Kernel command line (optional) <input name="cmdline"></label>
+      </div>
+      <div data-boot="disk" hidden>
+        <label>Disk <input name="disk" placeholder="C:\path\disk.vhdx"></label>
+      </div>
+      <label class="inline"><input type="checkbox" name="start" checked> Start after creation</label>
+      <p class="error" id="newvm-error" hidden></p>
+      <div class="buttons-row">
+        <button type="button" id="newvm-cancel">Cancel</button>
+        <button type="submit" class="primary" id="newvm-create">Create</button>
+      </div>
+    </form>
+  </dialog>
+
   <footer class="status" id="status">Loading…</footer>
 </body>
 </html>

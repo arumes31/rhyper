@@ -303,6 +303,37 @@ async fn term_close(terms: State<'_, Terms>, sid: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Connection to the rhyperd daemon, which owns rhyper VMs (they outlive this app).
+#[derive(Default)]
+struct Daemon(Mutex<Option<rhyperd::daemon::Client>>);
+
+fn rhyperd_exe() -> std::path::PathBuf {
+    // shortcut: dev default next to this source tree; ship rhyperd.exe beside rhyper-ui.exe in the installer.
+    std::env::var_os("RHYPERD_EXE").map(Into::into).unwrap_or_else(|| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rhyperd/target/debug/rhyperd.exe")
+    })
+}
+
+/// Calls an rhyperd MCP tool; reconnects (starting the daemon) once if the connection dropped.
+#[tauri::command]
+async fn rhyper_tool(daemon: State<'_, Daemon>, tool: String, args: serde_json::Value) -> Result<String, String> {
+    const TOOLS: [&str; 6] = ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_delete", "vm_serial"];
+    if !TOOLS.contains(&tool.as_str()) {
+        return Err(format!("unknown tool: {tool}"));
+    }
+    let mut guard = daemon.0.lock().unwrap();
+    for attempt in 0..2 {
+        if guard.is_none() {
+            *guard = Some(rhyperd::daemon::Client::connect_or_start(&rhyperd_exe())?);
+        }
+        match guard.as_mut().unwrap().tool(&tool, args.clone()) {
+            Err(e) if attempt == 0 && e.contains("os error") => *guard = None, // dropped connection: retry
+            r => return r,
+        }
+    }
+    unreachable!()
+}
+
 /// Native clipboard: WebView2's navigator.clipboard.readText waits on a permission prompt.
 #[tauri::command]
 async fn clipboard_read() -> Result<String, String> {
@@ -335,7 +366,8 @@ fn main() {
             Ok(())
         })
         .manage(Terms::default())
-        .invoke_handler(tauri::generate_handler![clipboard_read, clipboard_write, term_open, term_write, term_resize, term_close, list_vms, wsl_action, wsl_shutdown, docker_list, docker_stats, docker_action, docker_logs, networks, host_info])
+        .manage(Daemon::default())
+        .invoke_handler(tauri::generate_handler![rhyper_tool, clipboard_read, clipboard_write, term_open, term_write, term_resize, term_close, list_vms, wsl_action, wsl_shutdown, docker_list, docker_stats, docker_action, docker_logs, networks, host_info])
         .run(tauri::generate_context!())
         .expect("error while running rhyper");
 }

@@ -83,7 +83,7 @@ await selectRow("docker-desktop");
 check("docker-desktop: Delete disabled", await btn("delete"));
 await selectRow("Ubuntu");
 check("default distro: Set default disabled", await btn("default"));
-check("Checkpoint and New VM disabled (need rhyperd)", (await btn("checkpoint")) && (await btn("new")));
+check("Checkpoint disabled, New VM enabled in Machines", (await btn("checkpoint")) && !(await btn("new")));
 
 // Start (ribbon) + keep-alive
 await selectRow(T);

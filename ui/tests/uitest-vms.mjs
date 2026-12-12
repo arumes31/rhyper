@@ -1,0 +1,93 @@
+// rhyper VMs in the UI: New VM dialog, serial console, power actions, delete.
+// Run the app with RHYPER_HOME / RHYPER_RUNTIME pointing at a temp dir (see README).
+setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 8 * 60 * 1000);
+const PKG = String.raw`D:\BUILD\openvmm\.packages\underhill-deps-private\x64`;
+const VM = "uitest-vm";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pages = await (await fetch("http://127.0.0.1:9333/json")).json();
+const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
+await new Promise((r) => (ws.onopen = r));
+let id = 0;
+const pending = new Map();
+ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
+async function js(expr) {
+  const d = await new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, awaitPromise: true, returnByValue: true } })); });
+  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
+  return d.result.result.value;
+}
+let failed = 0;
+const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
+const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(400); } return false; };
+const row = (n) => `[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === ${JSON.stringify(n)})`;
+const cell = (n, i) => js(`${row(n)}?.cells[${i}].textContent`);
+const btn = (a) => js(`document.querySelector('.rb[data-act="${a}"]').disabled`);
+const fill = (fields) => js(`(() => { const f = document.getElementById('newvm-form'); for (const [k, v] of Object.entries(${JSON.stringify(fields)})) { if (f[k].type === 'checkbox') f[k].checked = v; else if (f[k] instanceof RadioNodeList) { f[k].value = v; [...f[k]].find(r => r.checked).dispatchEvent(new Event('change', { bubbles: true })); } else f[k].value = v; } })()`);
+const submit = () => js(`document.getElementById('newvm-form').requestSubmit()`);
+const dialogOpen = () => js(`document.getElementById('newvm').open`);
+const confirmYes = () => js(`window.confirm = () => true`);
+
+await js(`location.reload()`); await sleep(3000);
+await until(`document.querySelectorAll('#rows tr:not(.empty)').length > 0`);
+check("isolated store: no rhyper VMs yet", (await js(`rows.filter(r => r.kind === 'rhyper').length`)) === 0);
+check("no daemon error shown", await js(`document.getElementById('error').hidden`), await js(`document.getElementById('error').textContent`));
+check("New VM enabled without a selection", !(await btn("new")));
+
+// Dialog validation
+await js(`document.querySelector('.rb[data-act=new]').click()`);
+check("New VM opens the dialog", await dialogOpen());
+await fill({ name: "../evil", kernel: `${PKG}\\vmlinux` });
+await submit(); await sleep(500);
+check("invalid name blocked by the form", await dialogOpen() && (await js(`rows.filter(r => r.kind === 'rhyper').length`)) === 0);
+await fill({ name: VM, kernel: String.raw`C:\no\such\vmlinux` });
+await submit();
+check("missing kernel file reported in the dialog", await until(`!document.getElementById('newvm-error').hidden`, 10000) && /file not found/.test(await js(`document.getElementById('newvm-error').textContent`)));
+await fill({ boot: "disk" });
+check("UEFI mode shows the disk field only", await js(`!document.querySelector('[data-boot=disk]').hidden && document.querySelector('[data-boot=kernel]').hidden`));
+await fill({ boot: "kernel" });
+await js(`document.getElementById('newvm-cancel').click()`);
+check("Cancel closes the dialog", !(await dialogOpen()));
+
+// Create + start
+await js(`document.querySelector('.rb[data-act=new]').click()`);
+await fill({ name: VM, cpus: 2, memory_mb: 512, kernel: `${PKG}\\vmlinux`, initrd: `${PKG}\\initrd`, start: true });
+await submit();
+check("Create closes the dialog", await until(async () => !(await dialogOpen()), 20000), await js(`document.getElementById('newvm-error').textContent`));
+check("new VM listed as RHYPER, running", await until(async () => (await cell(VM, 2)) === "RHYPER" && (await cell(VM, 1)) === "Running"));
+check("new VM is selected", await js(`selected === 'rhyper:${VM}'`));
+check("CPUS and MEMORY columns", (await cell(VM, 6)) === "2" && (await cell(VM, 7)) === "512 MB");
+check("tree counts rhyper machines (1)", await js(`[...document.querySelectorAll('#tree div')].some(d => d.textContent === 'rhyper machines(1)')`));
+check("running VM: Stop/Restart/Logs on, Start/Delete/Terminal off", !(await btn("stop")) && !(await btn("restart")) && !(await btn("logs")) && (await btn("start")) && (await btn("delete")) && (await btn("terminal")));
+
+// Serial console in the dock
+await js(`document.querySelector('.rb[data-act=logs]').click()`);
+check("serial console opens in the dock", await js(`document.getElementById('dock-title').textContent.startsWith('Serial console: ${VM}')`));
+check("guest boots to a shell (seen on serial)", await until(`document.getElementById('logs-text').textContent.includes('~ #')`, 60000), (await js(`document.getElementById('logs-text').textContent`)).slice(-300));
+check("serial shows the Linux boot log", await js(`document.getElementById('logs-text').textContent.includes('Linux version')`));
+await js(`document.getElementById('dock-close').click()`);
+
+// Restart, Stop, Start via context menu, Delete
+await confirmYes();
+await js(`document.querySelector('.rb[data-act=restart]').click()`);
+check("while an action runs, all actions are disabled", await js(`busy && [...document.querySelectorAll('.rb[data-act]')].every(b => b.disabled)`));
+await js(`document.querySelector('.rb[data-act=stop]').disabled = false; document.querySelector('.rb[data-act=stop]').click()`); // forced click mid-restart must be ignored
+check("Restart: finishes and VM is running", await until(async () => !(await js(`busy`)) && (await cell(VM, 1)) === "Running", 30000));
+check("Restart: no interleaved-action error", await js(`document.getElementById('error').hidden`), await js(`document.getElementById('error').textContent`));
+await js(`document.querySelector('.rb[data-act=stop]').click()`);
+check("Stop: VM stopped", await until(async () => (await cell(VM, 1)) === "Stopped", 30000), { state: await cell(VM, 1), error: await js(`document.getElementById('error').textContent`), status: await js(`document.getElementById('status').textContent`), sel: await js(`selected`), stopDisabled: await btn("stop") });
+check("stopped VM: Delete and Start enabled", !(await btn("delete")) && !(await btn("start")));
+await js(`${row(VM)}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 300, clientY: 300 }))`);
+await js(`document.querySelector('#ctxmenu [data-act=start]').click()`);
+check("Start (context menu): running", await until(async () => (await cell(VM, 1)) === "Running", 30000));
+check("Delete refused while running (button off)", await btn("delete"));
+await js(`document.querySelector('.rb[data-act=stop]').click()`);
+await until(async () => (await cell(VM, 1)) === "Stopped", 30000);
+let asked = "";
+await js(`window.confirm = (m) => { window.__asked = m; return true; }`);
+await js(`document.querySelector('.rb[data-act=delete]').click()`);
+check("Delete asks for confirmation", /Delete VM uitest-vm/.test(await js(`window.__asked`)));
+check("Delete removes the VM", await until(async () => (await js(`${row(VM)} === undefined`)), 15000));
+check("selection cleared after delete", await js(`selected === null`));
+
+console.log(failed ? `\n${failed} FAILED` : "\nALL PASSED");
+ws.close();
+process.exit(failed ? 1 : 0);

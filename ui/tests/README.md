@@ -1,13 +1,19 @@
 # UI tests
 
 They drive the running app over the WebView2 DevTools protocol (debug builds only).
+Run the app against a throwaway VM store and daemon so tests never touch real VMs:
 
 ```powershell
-cd ui/src-tauri; cargo build
-$env:RHYPER_DEVTOOLS_PORT = '9333'; Start-Process .\target\debug\rhyper-ui.exe
-node ../tests/uitest-views.mjs   # read-only: views, ribbon, stacks, logs, container shell, clipboard
+cd ui/src-tauri; cargo build; cd ../../rhyperd; cargo build; cd ../ui/src-tauri
+$t = "$env:TEMP\rhyper-uitest"
+$env:RHYPER_HOME = "$t\vms"; $env:RHYPER_RUNTIME = "$t\run"; $env:RHYPER_DEVTOOLS_PORT = '9333'
+Start-Process .\target\debug\rhyper-ui.exe
+node ../tests/uitest-vms.mjs     # rhyper VMs: New VM dialog, serial console, power actions, delete
+node ../tests/uitest-views.mjs   # views, ribbon, stacks, CPU/memory, logs, container shell, clipboard
 node ../tests/uitest.mjs         # WSL actions on a throwaway distro "rhyper-test"
 ```
 
-`uitest.mjs` needs a distro named `rhyper-test` (e.g. `wsl --import rhyper-test <dir> alpine-minirootfs.tar.gz`).
-It starts/stops it and switches the default distro to it and back to `Ubuntu`. Both save and restore the clipboard.
+- `uitest-vms.mjs` boots OpenVMM's test kernel (`cargo xflowey restore-packages` in the OpenVMM tree).
+- `uitest.mjs` needs a distro named `rhyper-test` (e.g. `wsl --import rhyper-test <dir> alpine-minirootfs.tar.gz`);
+  it starts/stops it and switches the default distro to it and back to `Ubuntu`.
+- Suites save and restore the clipboard. Stop the test daemon afterwards (pid in `$t\run\daemon.json`).

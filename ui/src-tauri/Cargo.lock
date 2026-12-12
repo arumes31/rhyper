@@ -2680,10 +2680,20 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "portable-pty",
+ "rhyperd",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+]
+
+[[package]]
+name = "rhyperd"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

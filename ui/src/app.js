@@ -13,23 +13,42 @@ const VIEWS = {
       { label: "WSL distributions", icon: "vm", filter: (r) => r.kind === "wsl", indent: true },
       { label: "rhyper machines", icon: "vm", filter: (r) => r.kind === "rhyper", indent: true },
     ],
-    columns: [["name", "NAME"], ["state", "STATE"], ["kindLabel", "TYPE"], ["version", "VERSION"], ["defaultLabel", "DEFAULT"], ["protectedLabel", "PROTECTED"]],
+    columns: [["name", "NAME"], ["state", "STATE"], ["kindLabel", "TYPE"], ["version", "VERSION"], ["defaultLabel", "DEFAULT"], ["protectedLabel", "PROTECTED"], ["cpus", "CPUS"], ["memory", "MEMORY"]],
     async load() {
-      return (await invoke("list_vms")).map((v) => ({
-        ...v, id: v.name, state: v.running ? "Running" : "Stopped", kindLabel: v.kind.toUpperCase(),
-        defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected),
-      }));
+      const [wsl, rh] = await Promise.all([
+        invoke("list_vms"),
+        rhyper("vm_list").then(JSON.parse).catch((e) => { showError(`rhyperd: ${e}`); return []; }),
+      ]);
+      return [
+        ...wsl.map((v) => ({
+          ...v, id: v.name, state: v.running ? "Running" : "Stopped", kindLabel: v.kind.toUpperCase(),
+          defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected), cpus: "", memory: "",
+        })),
+        ...rh.map(({ vm, running }) => ({
+          id: "rhyper:" + vm.name, name: vm.name, kind: "rhyper", running, state: running ? "Running" : "Stopped", kindLabel: "RHYPER",
+          version: vm.kernel ? "Linux" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
+          cpus: vm.cpus, memory: `${vm.memory_mb} MB`,
+        })),
+      ];
     },
     enabled(v, act) {
-      if (v.kind !== "wsl") return false;
+      if (v.kind === "rhyper") return { start: !v.running, stop: v.running, restart: v.running, delete: !v.running, logs: true }[act] ?? false;
       return { start: !v.running, stop: v.running, restart: v.running, terminal: true, default: !v.default, delete: !v.protected }[act] ?? false;
     },
     confirm: {
-      stop: (v) => `Stop ${v.name}? Programs running in it will be closed.` + (v.name.startsWith("docker-desktop") ? " This also stops Docker Desktop's engine." : ""),
-      restart: (v) => `Restart ${v.name}? Programs running in it will be closed.` + (v.name.startsWith("docker-desktop") ? " This also restarts Docker Desktop's engine." : ""),
-      delete: (v) => `Delete ${v.name}? This permanently erases its files.`,
+      stop: (v) => v.kind === "rhyper" ? `Turn off ${v.name}? Like pulling the power: unsaved data in the VM is lost.`
+        : `Stop ${v.name}? Programs running in it will be closed.` + (v.name.startsWith("docker-desktop") ? " This also stops Docker Desktop's engine." : ""),
+      restart: (v) => v.kind === "rhyper" ? `Restart ${v.name}? It is turned off first: unsaved data in the VM is lost.`
+        : `Restart ${v.name}? Programs running in it will be closed.` + (v.name.startsWith("docker-desktop") ? " This also restarts Docker Desktop's engine." : ""),
+      delete: (v) => v.kind === "rhyper" ? `Delete VM ${v.name}? Its definition and logs are removed; disk files you gave it are kept.`
+        : `Delete ${v.name}? This permanently erases its files.`,
     },
+    logs: (v) => rhyper("vm_serial", { name: v.name, lines: 500 }),
     async act(v, act) {
+      if (v.kind === "rhyper") {
+        if (act === "restart") { await rhyper("vm_stop", { name: v.name }); return rhyper("vm_start", { name: v.name }); }
+        return rhyper("vm_" + act, { name: v.name });
+      }
       if (act === "restart") {
         await invoke("wsl_action", { name: v.name, action: "stop" });
         return invoke("wsl_action", { name: v.name, action: "start" });
@@ -98,6 +117,7 @@ const VIEWS = {
 };
 
 const NO_STACK = "(no stack)";
+const rhyper = (tool, args = {}) => invoke("rhyper_tool", { tool, args });
 
 /// docker ps prints labels as "k=v,k=v"; values may contain '=' but compose project names cannot contain ','.
 function composeProject(labels) {
@@ -125,7 +145,13 @@ const V = () => VIEWS[view];
 const treeNodes = () => (typeof V().tree === "function" ? V().tree(rows) : V().tree);
 const currentNode = () => treeNodes().find((t) => t.label === node) || treeNodes()[0];
 const current = () => rows.find((r) => r.id === selected);
-const enabled = (act) => { const r = current(); return !!r && V().enabled(r, act); };
+let busy = false; // an action is running: no second action may interleave with it (e.g. Stop inside a Restart)
+const enabled = (act) => {
+  if (busy) return false;
+  if (act === "new") return view === "machines";
+  const r = current();
+  return !!r && V().enabled(r, act);
+};
 
 function renderTree() {
   const cur = currentNode();
@@ -282,7 +308,7 @@ async function loadLogs() {
 }
 
 function openLogs(r) {
-  openDock("logs", r, `Logs: ${r.name} (last 500 lines)`);
+  openDock("logs", r, r.kind === "rhyper" ? `Serial console: ${r.name} (last 500 lines)` : `Logs: ${r.name} (last 500 lines)`);
   $("logs-text").textContent = "Loading…";
   loadLogs();
 }
@@ -350,18 +376,23 @@ window.__TAURI__.event.listen("term-exit", ({ payload: sid }) => {
 });
 
 async function run(act) {
+  if (act === "new") return enabled("new") && openNewVm();
   const r = current();
   if (!r || !enabled(act)) return;
   if (act === "logs") return openLogs(r);
   if (act === "terminal") return openTerminal(r);
   const ask = V().confirm?.[act];
   if (ask && !confirm(ask(r))) return;
+  busy = true;
+  render();
   $("status").textContent = `${act} ${r.name}…`;
   try {
     await V().act(r, act);
     if (act === "delete") selected = null;
   } catch (e) {
     showError(e);
+  } finally {
+    busy = false;
   }
   await refresh();
 }
@@ -443,6 +474,43 @@ $("wsl-shutdown").addEventListener("click", async () => {
 });
 document.addEventListener("click", () => { $("ctxmenu").hidden = true; });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("ctxmenu").hidden = true; });
+
+// New VM dialog
+function openNewVm() {
+  $("newvm-form").reset();
+  $("newvm-error").hidden = true;
+  syncBoot();
+  $("newvm").showModal();
+}
+function syncBoot() {
+  const mode = $("newvm-form").boot.value;
+  document.querySelectorAll("#newvm [data-boot]").forEach((d) => { d.hidden = d.dataset.boot !== mode; });
+}
+$("newvm-form").addEventListener("change", (e) => { if (e.target.name === "boot") syncBoot(); });
+$("newvm-cancel").addEventListener("click", () => $("newvm").close());
+$("newvm-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = Object.fromEntries(new FormData(e.target));
+  const args = { name: f.name.trim(), cpus: +f.cpus, memory_mb: +f.memory_mb };
+  if (f.boot === "kernel") {
+    Object.assign(args, { kernel: f.kernel.trim() });
+    if (f.initrd.trim()) args.initrd = f.initrd.trim();
+    if (f.cmdline.trim()) args.cmdline = f.cmdline.trim();
+  } else args.disk = f.disk.trim();
+  $("newvm-create").disabled = true;
+  try {
+    await rhyper("vm_create", args);
+    if (f.start) await rhyper("vm_start", { name: args.name });
+    $("newvm").close();
+    selected = "rhyper:" + args.name;
+    await refresh();
+  } catch (err) {
+    $("newvm-error").textContent = String(err);
+    $("newvm-error").hidden = false;
+  } finally {
+    $("newvm-create").disabled = false;
+  }
+});
 
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 $("win-min").addEventListener("click", () => appWindow.minimize());
