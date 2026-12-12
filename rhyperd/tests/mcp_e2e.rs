@@ -992,7 +992,7 @@ fn until_drawn(m: &mut Mcp, vm: &str, min: usize, secs: u64) -> Vec<u8> {
     }
 }
 
-const UBUNTU_ISO: &str = r"C:\Users\Daniel\Downloads\ubuntu-26.04.1-live-server-amd64.iso";
+const UBUNTU_ISO: &str = r"D:\ISO\ubuntu-26.04.1-live-server-amd64.iso";
 
 #[test]
 fn screen_keyboard_mouse_over_mcp() {

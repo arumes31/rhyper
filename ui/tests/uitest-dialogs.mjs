@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 6 * 60 * 1000);
 const PKG = String.raw`D:\BUILD\openvmm\.packages\underhill-deps-private\x64`;
-const ISO = process.env.RHYPER_ISO || String.raw`C:\Users\Daniel\Downloads\ubuntu-26.04.1-live-server-amd64.iso`;
+const ISO = process.env.RHYPER_ISO || String.raw`D:\ISO\ubuntu-26.04.1-live-server-amd64.iso`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
 const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
