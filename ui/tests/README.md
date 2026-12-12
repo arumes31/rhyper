@@ -24,4 +24,4 @@ node ../tests/uitest-shell.mjs   # app shell: theme, QAT, search, rail, banner, 
   it starts/stops it and switches the default distro to it and back to `Ubuntu`.
 - Debug builds take `RHYPER_WEBVIEW_DATA` (a WebView2 profile folder), so a test instance runs beside
   another one without WebView2 error 0x8007139F.
-- Suites save and restore the clipboard. Stop the test daemon afterwards (pid in `$t\run\daemon.json`).
+- Suites save and restore the clipboard. Stop the test daemon afterwards (pid in `$t\run\daemon.json`), and the test store's `openvmm.exe` processes: VMs outlive their daemon.
