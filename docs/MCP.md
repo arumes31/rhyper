@@ -80,11 +80,49 @@ Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
+| `allocation` | `"fixed"`, `"dynamic"` |  | default: fixed for VHD (which VMs boot), dynamic otherwise; parallels has no fixed |
 | `format` | `"raw"`, `"vhd"`, `"vhdx"`, `"vmdk"`, `"qcow2"`, `"vdi"`, `"parallels"` |  |  |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `parent` | string |  | parent disk path |
 | `path` | string | yes |  |
 | `size_gb` | integer |  |  |
+
+## `disk_compact`
+
+Reclaim unused space: rewrite the disk in its own format (qemu-img convert) and replace it. Refused while a VM using it runs, and for differencing disks.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+
+## `disk_resize`
+
+Set a disk's virtual size (qemu-img resize). Only the disk grows: extend the guest's partition and filesystem inside the guest afterwards. Shrinking cuts data off the end and needs shrink: true. Refused while a VM using it runs.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+| `shrink` | boolean |  |  |
+| `size_gb` | integer | yes |  |
+
+## `disk_check`
+
+Check a disk for corruption and leaked clusters (qemu-img check; qcow2, vhdx, vdi, vmdk, parallels).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+
+## `disk_orphans`
+
+Disk files under the VM store that no VM uses (checkpoints excluded).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 
 ## `disk_convert`
 

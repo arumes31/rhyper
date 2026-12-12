@@ -92,7 +92,11 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
 
 - **Disks:** differencing disks (`disk_create` with `parent`, qcow2 only; `disk_merge`). OpenVMM can't
   read the chain, so a VM given a child disk boots from a flattened fixed-VHD copy. In the app:
-  **New disk** and **Convert disk**, with **Inspect source**.
+  **New disk** and **Convert disk**, with **Inspect source**. `disk_compact` (rewrite in place),
+  `disk_resize` (grow; shrink only with `shrink: true`; grow the guest partition yourself),
+  `disk_check` (`qemu-img check`), `disk_orphans` (disks in the store no VM uses) and
+  `disk_create` `allocation: fixed|dynamic`. Compact, resize and merge refuse a disk a running VM
+  uses. A drive with `bus: nvme` attaches as an NVMe disk (UEFI and Linux VMs).
 - **Switches:** `switch_rename` (the VMs on the switch must be stopped). In the app: a **Virtual
   switches** section with New switch and Delete, and a switch select in VM **Settings**.
 - **VM identity:** `smbios_manufacturer`, `smbios_product`, `smbios_serial` and `smbios_uuid` (a GUID or

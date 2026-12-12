@@ -78,7 +78,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_diagnostics", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_diagnostics", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -143,7 +143,7 @@ fn create_boot_stop_delete_over_mcp() {
 
 #[test]
 fn guest_agent_exec_over_mcp() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = agent_bin();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-agent-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -331,7 +331,7 @@ fn wsl_tools() {
 /// Disks in other formats: a VMDK made from a raw image is converted at vm_create and its bytes reach the guest.
 #[test]
 fn foreign_disk_formats() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = agent_bin();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-disk-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -371,6 +371,26 @@ fn foreign_disk_formats() {
     assert!(!err, "{t}");
     assert_eq!(std::fs::read(p("src.img")).unwrap(), raw, "unchanged child merges to the same parent");
 
+    // check, resize (grow; shrink only with shrink: true), compact
+    let c: Value = serde_json::from_str(&m.tool("disk_check", json!({ "path": p("new.qcow2") })).0).unwrap();
+    assert_eq!(c["check-errors"].as_u64(), Some(0), "{c}");
+    let size = |m: &mut Mcp, f: &str| serde_json::from_str::<Value>(&m.tool("disk_info", json!({ "path": p(f) })).0).unwrap()["virtual-size"].as_u64().unwrap();
+    assert!(!m.tool("disk_resize", json!({ "path": p("new.qcow2"), "size_gb": 6 })).1);
+    assert_eq!(size(&mut m, "new.qcow2"), 6 << 30);
+    assert!(m.tool("disk_resize", json!({ "path": p("new.qcow2"), "size_gb": 2 })).0.contains("shrink: true"));
+    assert!(!m.tool("disk_resize", json!({ "path": p("new.qcow2"), "size_gb": 2, "shrink": true })).1);
+    assert_eq!(size(&mut m, "new.qcow2"), 2 << 30);
+    let (t, err) = m.tool("disk_compact", json!({ "path": p("disk.vhdx") }));
+    assert!(!err, "{t}");
+    assert_eq!(size(&mut m, "disk.vhdx"), 1 << 20);
+    assert!(m.tool("disk_compact", json!({ "path": p("child.qcow2") })).0.contains("differencing"));
+    // allocation: VHD dynamic is not OpenVMM-native; VHDX fixed takes its full size; parallels has no fixed
+    assert!(!m.tool("disk_create", json!({ "path": p("dyn.vhd"), "size_gb": 1, "allocation": "dynamic" })).1);
+    assert!(!rhyperd::disk::openvmm_native(&p("dyn.vhd")).unwrap(), "dynamic VHD");
+    assert!(!m.tool("disk_create", json!({ "path": p("fix.vhdx"), "size_gb": 1, "format": "vhdx", "allocation": "fixed" })).1);
+    assert!(std::fs::metadata(p("fix.vhdx")).unwrap().len() >= 1 << 30, "fixed VHDX is full size");
+    assert!(m.tool("disk_create", json!({ "path": p("x.hdd"), "size_gb": 1, "format": "parallels", "allocation": "fixed" })).0.contains("no fixed"));
+
     // a VM given the VMDK gets a fixed-VHD copy; the original is untouched; the guest reads the bytes
     let before = std::fs::read(p("disk.vmdk")).unwrap();
     let (t, err) = m.tool("vm_create", json!({ "name": "dv", "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true, "disk": p("disk.vmdk") }));
@@ -378,8 +398,20 @@ fn foreign_disk_formats() {
     let copy = home.join("vms").join("dv").join("disk.vhd");
     assert!(rhyperd::disk::openvmm_native(&copy.display().to_string()).unwrap(), "converted to a fixed VHD");
     assert_eq!(std::fs::read(p("disk.vmdk")).unwrap(), before, "original disk unchanged");
+    // orphans: a stray disk in the store is listed, the VM's disk is not
+    let stray = home.join("vms").join("stray.qcow2").display().to_string();
+    assert!(!m.tool("disk_create", json!({ "path": stray, "size_gb": 1, "format": "qcow2" })).1);
+    let o = m.tool("disk_orphans", json!({})).0;
+    assert!(o.contains("stray.qcow2") && !o.contains("disk.vhd"), "{o}");
+    let cpath = copy.display().to_string();
+    let vchild = p("vmchild.qcow2");
+    assert!(!m.tool("disk_create", json!({ "path": vchild, "parent": cpath })).1);
     let (t, err) = m.tool("vm_start", json!({ "name": "dv" }));
     assert!(!err, "{t}");
+    // disk tools refuse a disk a running VM uses
+    assert!(m.tool("disk_compact", json!({ "path": cpath })).0.contains("running"));
+    assert!(m.tool("disk_resize", json!({ "path": cpath, "size_gb": 2 })).0.contains("running"));
+    assert!(m.tool("disk_merge", json!({ "path": vchild })).0.contains("running"), "parent in use");
     let (t, err) = m.tool("vm_exec", json!({ "name": "dv", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; head -c 16 /dev/sda" }));
     assert!(!err && t.contains("RHYPERDISK-12345"), "{t}\n{}", m.tool("vm_serial", json!({ "name": "dv", "lines": 30 })).0);
     // checkpoint: refused while running; then save, change the disk in the guest, restore, see the old bytes
@@ -400,6 +432,16 @@ fn foreign_disk_formats() {
     assert!(!cp(&mut m, "delete", "before").1);
     assert_eq!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0, "[]");
     assert!(!m.tool("vm_delete", json!({ "name": "dv" })).1);
+
+    // NVMe: a data disk on bus nvme shows up as /dev/nvme0n1 with the image's bytes
+    assert!(m.tool("vm_create", json!({ "name": "nb", "firmware": "bios", "disk": p("src.img"), "drives": [{ "path": p("src.img"), "bus": "nvme" }] })).0.contains("nvme"));
+    let (t, err) = m.tool("vm_create", json!({ "name": "nv", "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true, "drives": [{ "path": p("src.img"), "bus": "nvme" }] }));
+    assert!(!err, "{t}");
+    assert!(!m.tool("vm_start", json!({ "name": "nv" })).1);
+    let (t, err) = m.tool("vm_exec", json!({ "name": "nv", "command": "for i in $(seq 50); do [ -b /dev/nvme0n1 ] && break; sleep 0.2; done; head -c 16 /dev/nvme0n1" }));
+    assert!(!err && t.contains("RHYPERDISK-12345"), "{t}\n{}", m.tool("vm_serial", json!({ "name": "nv", "lines": 40 })).0);
+    assert!(!m.tool("vm_stop", json!({ "name": "nv" })).1);
+    assert!(!m.tool("vm_delete", json!({ "name": "nv" })).1);
 }
 
 fn sig_file(path: &Path, sig: &[u8; 16]) {
@@ -411,7 +453,7 @@ fn sig_file(path: &Path, sig: &[u8; 16]) {
 /// Hyper-V-style settings: validation, OpenVMM mapping (checked in running guests), auto-start.
 #[test]
 fn vm_settings() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = agent_bin();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-settings-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -526,7 +568,7 @@ impl Drop for SwitchGuard {
 /// Hyper-V-style virtual switches on HNS: private, internal and NAT, with real traffic between guests and host.
 #[test]
 fn virtual_switches() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = agent_bin();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-switch-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -661,4 +703,9 @@ fn host_health_and_diagnostics() {
     for secret in [token.as_str(), "node-secret-token-123"] { assert!(!all.contains(secret), "secret {secret} in bundle"); }
     assert!(!out.join("host_key").exists() && !out.join("daemon.json").exists() && !out.join("tls_key.der").exists());
     assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+}
+
+/// The agent binary: RHYPER_AGENT (as the daemon reads it), else the repo's release build.
+fn agent_bin() -> std::path::PathBuf {
+    std::env::var_os("RHYPER_AGENT").map(Into::into).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"))
 }

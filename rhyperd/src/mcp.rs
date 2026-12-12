@@ -42,7 +42,7 @@ fn settings_schema(name: &Value) -> Value {
         "firmware": { "type": "string", "enum": ["uefi", "bios"], "description": "uefi = Generation 2, bios = Generation 1 (disk-booted VMs)" },
         "secure_boot": b, "secure_boot_template": { "type": "string", "enum": ["windows", "uefi-ca"] }, "tpm": b,
         "nested_virt": { "type": "boolean", "description": "Expose virtualization extensions to the guest" },
-        "drives": { "type": "array", "description": "More drives: hard disks or DVD drives (ISO files)", "items": { "type": "object", "required": ["path"], "properties": { "path": s, "dvd": b, "read_only": b } } },
+        "drives": { "type": "array", "description": "More drives: hard disks or DVD drives (ISO files)", "items": { "type": "object", "required": ["path"], "properties": { "path": s, "dvd": b, "read_only": b, "bus": { "type": "string", "enum": ["scsi", "nvme"], "description": "nvme: an NVMe disk (UEFI and Linux VMs, not DVDs)" } } } },
         "network": { "type": "boolean", "description": "Network adapter on rhyper's per-VM NAT (with port_forwards)" },
         "switch": { "type": "string", "description": "Network adapter on this virtual switch (switch_create); empty = none" },
         "mac": { "type": "string", "description": "Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic" },
@@ -71,7 +71,13 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "vm_stop", "description": "Turn off a VM immediately (like pulling the power).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_shutdown", "description": "Shut down a VM cleanly from inside (needs the guest agent). Waits until it has powered off.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "timeout_s": { "type": "integer", "default": 60 } } } },
         { "name": "disk_create", "description": "Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly. With parent, creates a qcow2 differencing disk on it (size_gb is ignored); a VM given one gets a flattened copy, as OpenVMM cannot read the chain.",
-          "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "size_gb": { "type": "integer" }, "format": fmt, "parent": { "type": "string", "description": "parent disk path" } } } },
+          "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "size_gb": { "type": "integer" }, "format": fmt, "parent": { "type": "string", "description": "parent disk path" },
+            "allocation": { "type": "string", "enum": ["fixed", "dynamic"], "description": "default: fixed for VHD (which VMs boot), dynamic otherwise; parallels has no fixed" } } } },
+        { "name": "disk_compact", "description": "Reclaim unused space: rewrite the disk in its own format (qemu-img convert) and replace it. Refused while a VM using it runs, and for differencing disks.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
+        { "name": "disk_resize", "description": "Set a disk's virtual size (qemu-img resize). Only the disk grows: extend the guest's partition and filesystem inside the guest afterwards. Shrinking cuts data off the end and needs shrink: true. Refused while a VM using it runs.",
+          "inputSchema": { "type": "object", "required": ["path", "size_gb"], "properties": { "path": { "type": "string" }, "size_gb": { "type": "integer" }, "shrink": { "type": "boolean" } } } },
+        { "name": "disk_check", "description": "Check a disk for corruption and leaked clusters (qemu-img check; qcow2, vhdx, vdi, vmdk, parallels).", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
+        { "name": "disk_orphans", "description": "Disk files under the VM store that no VM uses (checkpoints excluded).", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "disk_convert", "description": "Convert a disk between formats (raw, vhd, vhdx, vmdk, qcow2, vdi, parallels), e.g. import a VMware VMDK or export to QCOW2. vm_create also converts a non-native disk automatically.",
           "inputSchema": { "type": "object", "required": ["source", "dest", "format"], "properties": { "source": { "type": "string" }, "dest": { "type": "string" }, "format": fmt } } },
         { "name": "disk_info", "description": "Format, virtual size and allocation of a disk file, and its parent (backing-filename) if it is a differencing disk.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
@@ -133,14 +139,28 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         "vm_shutdown" => store.shutdown(&name()?, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))).map(|_| "shut down".into()),
         "disk_create" => {
             let p = s("path").ok_or("missing argument: path")?;
-            crate::disk::create(&p, a.get("size_gb").and_then(Value::as_u64).unwrap_or(0), &s("format").unwrap_or(if s("parent").is_some() { "qcow2" } else { "vhd" }.into()), s("parent").as_deref()).map(|_| format!("created {p}"))
+            crate::disk::create(&p, a.get("size_gb").and_then(Value::as_u64).unwrap_or(0), &s("format").unwrap_or(if s("parent").is_some() { "qcow2" } else { "vhd" }.into()), s("parent").as_deref(), &s("allocation").unwrap_or_default()).map(|_| format!("created {p}"))
         }
         "disk_convert" => {
             let (src, dest) = (s("source").ok_or("missing argument: source")?, s("dest").ok_or("missing argument: dest")?);
             crate::disk::convert(&src, &dest, &s("format").ok_or("missing argument: format")?).map(|_| format!("converted to {dest}"))
         }
         "disk_info" => crate::disk::info(&s("path").ok_or("missing argument: path")?).map(|v| serde_json::to_string_pretty(&v).unwrap()),
-        "disk_merge" => { let p = s("path").ok_or("missing argument: path")?; crate::disk::merge(&p).map(|_| format!("merged {p} into its parent")) }
+        "disk_merge" => {
+            let p = s("path").ok_or("missing argument: path")?;
+            let parent = crate::disk::info(&p)?["backing-filename"].as_str().unwrap_or_default().to_string();
+            store.refuse_if_in_use(&[&p, &parent])?;
+            crate::disk::merge(&p).map(|_| format!("merged {p} into its parent"))
+        }
+        "disk_compact" => { let p = s("path").ok_or("missing argument: path")?; store.refuse_if_in_use(&[&p])?; crate::disk::compact(&p).map(|_| format!("compacted {p}")) }
+        "disk_resize" => {
+            let p = s("path").ok_or("missing argument: path")?;
+            store.refuse_if_in_use(&[&p])?;
+            let gb = a.get("size_gb").and_then(Value::as_u64).ok_or("missing argument: size_gb")?;
+            crate::disk::resize(&p, gb, a.get("shrink").and_then(Value::as_bool).unwrap_or(false)).map(|_| format!("resized {p} to {gb} GB; grow the partition and filesystem inside the guest"))
+        }
+        "disk_check" => crate::disk::check(&s("path").ok_or("missing argument: path")?).map(|v| serde_json::to_string_pretty(&v).unwrap()),
+        "disk_orphans" => Ok(serde_json::to_string_pretty(&store.orphan_disks()).unwrap()),
         "vm_checkpoint" => store.checkpoint(&name()?, &s("op").ok_or("missing argument: op")?, s("checkpoint").as_deref()),
         "vm_pause" => store.pause(&name()?, true).map(|_| "paused".into()),
         "vm_resume" => store.pause(&name()?, false).map(|_| "resumed".into()),
