@@ -17,6 +17,11 @@
 - **Node.js** for the UI suites: `C:\Program Files\nodejs` (call `node.exe` by full path if it is not on `PATH`).
 - **Guest agent**: a static Linux binary, built in Docker:
   `docker run --rm -v "<repo>/agent:/src" -w /src rust:1-alpine sh -c "apk add musl-dev && cargo build --release"`.
+  The Windows agent, natively (keep the target explicit so it does not share `target/release` with the
+  Linux build, and do not change the rustup default):
+  `cd agent; cargo build --release --target x86_64-pc-windows-msvc`
+  (`target\x86_64-pc-windows-msvc\release\rhyper-agent.exe`, or set `RHYPER_AGENT_WINDOWS`).
+  The installers it ships with are in `agent/install/`.
 - **qemu-img** for disk tools: `choco install qemu-img` (or `RHYPER_QEMU_IMG`).
 
 ## Tests
@@ -25,6 +30,7 @@
 cd rhyperd; cargo test --lib    # fast unit tests, incl. MCP schema checks and docs/MCP.md freshness
 cd rhyperd; cargo test          # plus the MCP end-to-end suite (tests/mcp_e2e.rs): boots real VMs
 cd agent; cargo test            # in rust:1-alpine
+cd agent; cargo test --target x86_64-pc-windows-msvc   # Windows agent, on the host
 cd ui/src-tauri; cargo test
 ```
 
