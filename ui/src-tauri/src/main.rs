@@ -308,8 +308,8 @@ async fn term_close(terms: State<'_, Terms>, sid: u32) -> Result<(), String> {
 struct Daemon(Mutex<Option<rhyperd::daemon::Client>>);
 
 fn rhyperd_exe() -> std::path::PathBuf {
-    // shortcut: dev default next to this source tree; ship rhyperd.exe beside rhyper-ui.exe in the installer.
-    std::env::var_os("RHYPERD_EXE").map(Into::into).unwrap_or_else(|| {
+    // installed: beside rhyper-ui.exe; otherwise the dev build next to this source tree
+    std::env::var_os("RHYPERD_EXE").map(Into::into).or_else(|| rhyperd::beside_exe("rhyperd.exe")).unwrap_or_else(|| {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rhyperd/target/debug/rhyperd.exe")
     })
 }
@@ -321,17 +321,21 @@ async fn rhyper_tool(daemon: State<'_, Daemon>, tool: String, args: serde_json::
     if !TOOLS.contains(&tool.as_str()) {
         return Err(format!("unknown tool: {tool}"));
     }
-    let mut guard = daemon.0.lock().unwrap();
-    for attempt in 0..2 {
-        if guard.is_none() {
-            *guard = Some(rhyperd::daemon::Client::connect_or_start(&rhyperd_exe())?);
+    let call = |args: &serde_json::Value| -> Result<String, String> {
+        let mut guard = daemon.0.lock().unwrap();
+        for attempt in 0..2 {
+            if guard.is_none() {
+                *guard = Some(rhyperd::daemon::Client::connect_or_start(&rhyperd_exe())?);
+            }
+            match guard.as_mut().unwrap().tool(&tool, args.clone()) {
+                Err(e) if attempt == 0 && e.contains("os error") => *guard = None, // dropped connection: retry
+                r => return r,
+            }
         }
-        match guard.as_mut().unwrap().tool(&tool, args.clone()) {
-            Err(e) if attempt == 0 && e.contains("os error") => *guard = None, // dropped connection: retry
-            r => return r,
-        }
-    }
-    unreachable!()
+        unreachable!()
+    };
+    // WSL and Explorer run in this app, as the user: the daemon may be a LocalSystem service
+    rhyperd::mcp::as_user(&tool, &args, &call).unwrap_or_else(|| call(&args))
 }
 
 /// Graphical console: a one-shot WebSocket-to-TCP bridge from noVNC to a running local VM's VNC port.

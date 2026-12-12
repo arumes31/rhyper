@@ -19,7 +19,7 @@ impl Mcp {
     fn start(home: &Path) -> Self { Self::start_in(&home.join("vms"), &home.join("run")) }
     fn start_in(vms: &Path, run: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rhyperd"))
-            .arg("mcp").env("RHYPER_HOME", vms).env("RHYPER_RUNTIME", run).env("RHYPER_WSL_RESERVE_MB", "0")
+            .arg("mcp").env("RHYPER_HOME", vms).env("RHYPER_RUNTIME", run)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -52,6 +52,9 @@ impl Drop for DaemonGuard {
                 let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
             }
         }
+        // VMs outlive their daemon (it adopts them on restart): end this test's OpenVMM processes too
+        let ps = format!("Get-CimInstance Win32_Process -Filter \"name='openvmm.exe'\" | Where-Object {{ $_.CommandLine -like '*{}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}", self.0.display());
+        let _ = Command::new("powershell").args(["-NoProfile", "-Command", &ps]).output();
         std::thread::sleep(Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -66,7 +69,7 @@ fn create_boot_stop_delete_over_mcp() {
     // (the daemon must not inherit the relay's stdio).
     {
         let mut r = Command::new(env!("CARGO_BIN_EXE_rhyperd"))
-            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run")).env("RHYPER_WSL_RESERVE_MB", "0")
+            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run"))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         drop(r.stdin.take()); // EOF on stdin: the relay exits
         let mut out = r.stdout.take().unwrap();
@@ -245,7 +248,7 @@ fn manage_vms_on_another_node_over_tls() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
     Command::new(env!("CARGO_BIN_EXE_rhyperd")).args(["serve", "--listen", &addr])
-        .env("RHYPER_HOME", remote.join("vms")).env("RHYPER_RUNTIME", remote.join("run")).env("RHYPER_WSL_RESERVE_MB", "0")
+        .env("RHYPER_HOME", remote.join("vms")).env("RHYPER_RUNTIME", remote.join("run"))
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(10);
     while std::net::TcpStream::connect(&addr).is_err() { assert!(Instant::now() < end, "node did not listen"); std::thread::sleep(Duration::from_millis(100)); }
@@ -1252,7 +1255,7 @@ fn docker_lab() {
         p
     });
     let net = "192.168.123";
-    // RHYPER_LAB_FORCE=1 skips rhyperd's memory check, which counts .wslconfig's memory limit as used while WSL runs
+    // RHYPER_LAB_FORCE=1 skips rhyperd's host memory check
     let force = env("RHYPER_LAB_FORCE").is_some();
     let sw: Value = serde_json::from_str(&m.tool("switch_list", json!({})).0).unwrap();
     if !sw.to_string().contains("\"lab\"") {
@@ -1368,4 +1371,41 @@ fn docker_lab() {
         for c in list { assert!(ps.lines().any(|l| l.contains(c) && l.contains("Up")), "{vm}: {c} not running"); }
     }
     if keep { std::mem::forget(m); }
+}
+
+/// A daemon restart (upgrade) keeps VMs running: the new daemon adopts the OpenVMM process, its agent and console.
+#[test]
+fn vm_survives_daemon_restart() {
+    let agent = agent_path();
+    if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-adopt-{}", std::process::id()));
+    let guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (t, err) = m.tool("vm_create", json!({ "name": "keep", "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_start", json!({ "name": "keep", "force": true }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo before" }));
+    assert!(!err && t.contains("before"), "{t}");
+    let pid = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_list", json!({})).0).unwrap()[0]["vm"]["pid"].as_u64();
+    let before = pid(&mut m).expect("running VM has a pid");
+
+    // kill the daemon outright, as an upgrade or crash does; the next client starts a new one
+    drop(m);
+    let ep: Value = serde_json::from_str(&std::fs::read_to_string(home.join("run").join("daemon.json")).unwrap()).unwrap();
+    Command::new("taskkill").args(["/PID", &ep["pid"].to_string(), "/F"]).output().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let mut m = Mcp::start(&home);
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!((l[0]["running"].as_bool(), l[0]["vm"]["pid"].as_u64()), (Some(true), Some(before)), "{l}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo after" }));
+    assert!(!err && t.contains("after"), "agent after restart: {t}");
+    assert!(!m.tool("vm_pause", json!({ "name": "keep" })).1, "console after restart");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo frozen", "timeout_s": 3 }));
+    assert!(err && t.contains("timeout"), "a paused guest must not answer: {t}");
+    assert!(!m.tool("vm_resume", json!({ "name": "keep" })).1);
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo resumed" }));
+    assert!(!err && t.contains("resumed"), "{t}\n{}", std::fs::read_to_string(home.join("vms").join("keep").join("openvmm.log")).unwrap_or_default().lines().filter(|l| !l.contains("msr") && !l.contains("device io")).collect::<Vec<_>>().join("\n"));
+    assert!(!m.tool("vm_stop", json!({ "name": "keep" })).1);
+    drop(guard);
 }

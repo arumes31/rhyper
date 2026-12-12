@@ -24,6 +24,34 @@
   The installers it ships with are in `agent/install/`.
 - **qemu-img** for disk tools: `choco install qemu-img` (or `RHYPER_QEMU_IMG`).
 
+## Installing a build
+
+After building a new version, run `scripts/install.ps1` (elevated PowerShell). It builds the release installer
+into `target-int\` (a separate target dir: a running dev build locks `target\debug`) and installs it silently over
+the existing install in `C:\Program Files\rhyper`:
+
+- **What it bundles**: `rhyperd.exe` (release), `openvmm.exe` (release build of `D:\BUILD\openvmm`, or the existing
+  debug build with `-DebugOpenVmm`), the guest agent and `scripts/service.ps1`, plus the UEFI firmware from the
+  local OpenVMM `.packages` folder (`hyperv.uefi.mscoreuefi.x64.RELEASE` and, when present, `mu_msvm-legacy`).
+  Microsoft firmware is never committed: it is picked up from `.packages` at build time only.
+- **Paths**: the env overrides first (`RHYPERD_EXE`, `RHYPER_OPENVMM`, `RHYPER_AGENT`), then beside the running exe
+  (`rhyperd.exe`, `openvmm.exe`, `rhyper-agent`; UEFI firmware in `.packages\...` beside `openvmm.exe`), then the
+  dev-tree paths, so tests and dev runs are unchanged.
+- **Version**: the Apps & features entry shows `<version>-b<yyyyMMddHHmm>`, the build time.
+- **Service**: the installer's hooks (`ui/src-tauri/windows/hooks.nsh`) stop the `rhyper` service, set the old
+  `rhyperd.exe`/`openvmm.exe` aside (running VMs keep using theirs), copy the new files and run `service.ps1`,
+  which registers and starts the service. VMs keep running: the new daemon adopts them (pid, console, agent,
+  halt watcher). The service is not started while a dev `rhyperd.exe` runs; stop it, then `Start-Service rhyper`.
+- **Runtime folder**: with the service installed, `%ProgramData%\rhyper\runtime` replaces
+  `%LOCALAPPDATA%\rhyper`, also for dev builds. Set `RHYPER_RUNTIME` (and `RHYPER_HOME`) to run a separate dev daemon.
+- **VMs outlive their daemon**: a test that kills its daemon by pid must also end its VMs' `openvmm.exe`
+  processes (see `DaemonGuard` in `rhyperd/tests/mcp_e2e.rs`).
+- **LocalSystem limits**: the service sees no per-user WSL distros (`wsl_list`), cannot open Explorer windows on
+  your desktop: `rhyperd mcp` and the desktop app run the `wsl_*` tools and open `vm_open_folder`'s folder
+  themselves, as the calling user (`mcp::as_user`).
+- **Uninstall** (Apps & features) removes the service and the program files; never `RHYPER_HOME`, the VMs or
+  `%ProgramData%\rhyper`.
+
 ## Tests
 
 ```powershell

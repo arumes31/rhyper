@@ -92,7 +92,7 @@ fn vm_tools(name: &Value) -> Value {
             "kernel": { "type": "string" }, "initrd": { "type": "string" }, "cmdline": { "type": "string" }, "disk": { "type": "string" }, "disk_size_gb": { "type": "integer", "description": "Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives" },
             "template": { "type": "string", "description": "Clone this stopped VM's disk into the new VM's folder as a fixed VHD (firmware boot, no disk or kernel given); settings are not copied" },
             "agent": { "type": "boolean", "default": false, "description": "The rhyper guest agent, so vm_exec works: injected into the initrd for Linux direct boot (needs kernel + initrd); for disk-booted VMs COM2 is wired for an agent installed with vm_agent_install" } } } },
-        { "name": "vm_start", "description": "Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb, plus .wslconfig's WSL memory while WSL runs) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.",
+        { "name": "vm_start", "description": "Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "force": { "type": "boolean", "default": false, "description": "Start despite the host memory check" } } } },
         { "name": "vm_stop", "description": "Turn off a VM immediately (like pulling the power).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_shutdown", "description": "Shut down a VM cleanly from inside (needs the guest agent). Waits until it has powered off.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "timeout_s": { "type": "integer", "default": 60 } } } },
@@ -169,7 +169,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 name: name()?,
                 cpus: a.get("cpus").and_then(Value::as_u64).unwrap_or(2) as u32,
                 memory_mb: a.get("memory_mb").and_then(Value::as_u64).unwrap_or(1024) as u32,
-                kernel: s("kernel"), initrd: s("initrd"), cmdline: s("cmdline").unwrap_or_default(), disk: s("disk"), pid: None,
+                kernel: s("kernel"), initrd: s("initrd"), cmdline: s("cmdline").unwrap_or_default(), disk: s("disk"), pid: None, run: None,
                 agent: a.get("agent").and_then(Value::as_bool).unwrap_or(false),
                 settings: settings_arg(a, Default::default())?,
             };
@@ -325,6 +325,34 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     }
 }
 
+/// A tools/call result: text, plus an image when the text carries a screenshot.
+fn tool_result(result: Result<String, String>) -> Value {
+    let (text, err) = match result { Ok(t) => (t, false), Err(e) => (e, true) };
+    match text.strip_prefix(crate::screen::IMAGE).and_then(|t| t.split_once('\n')) {
+        Some((png, text)) => json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }, { "type": "image", "data": png, "mimeType": "image/png" }], "isError": err }),
+        None => json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }], "isError": err }),
+    }
+}
+
+/// Tools that run as the calling user rather than in the daemon, which as a LocalSystem service has no user
+/// session: WSL distros are per user, and Explorer opens on the caller's desktop. Local clients (`rhyperd mcp`,
+/// the desktop app) call this first; `daemon` calls the daemon. None: send the call to the daemon unchanged.
+pub fn as_user(tool: &str, args: &Value, daemon: impl FnOnce(&Value) -> Result<String, String>) -> Option<Result<String, String>> {
+    if args.get("node").is_some() { return None; } // the daemon forwards or refuses node calls
+    if tool.starts_with("wsl_") { return crate::wsl::call(tool, args); }
+    if tool == "vm_open_folder" && args.get("open").and_then(Value::as_bool).unwrap_or(true) {
+        let mut a = args.clone();
+        a["open"] = json!(false);
+        return Some(daemon(&a).and_then(|dir| {
+            // a folder, never a file path (Explorer would run a file)
+            if !std::path::Path::new(&dir).is_dir() { return Err(format!("not a folder: {dir}")); }
+            std::process::Command::new("explorer.exe").arg(&dir).spawn().map_err(|e| e.to_string())?;
+            Ok(dir)
+        }));
+    }
+    None
+}
+
 /// `local`: the caller is on this machine, so node tools and forwarding to nodes are allowed.
 pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
     let id = req.get("id")?.clone(); // notifications get no reply
@@ -350,11 +378,7 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
                 (false, None) if local_only => Err(format!("{tool} is only available locally")),
                 (false, None) => crate::windows::call(store, tool, &args).unwrap_or_else(|| call(store, tool, &args)),
             };
-            let (text, err) = match result { Ok(t) => (t, false), Err(e) => (e, true) };
-            match text.strip_prefix(crate::screen::IMAGE).and_then(|t| t.split_once('\n')) {
-                Some((png, text)) => json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }, { "type": "image", "data": png, "mimeType": "image/png" }], "isError": err }),
-                None => json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }], "isError": err }),
-            }
+            tool_result(result)
         }
         m => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {m}") } })),
     };
@@ -374,6 +398,19 @@ pub fn relay() {
     let stdout = std::io::stdout();
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         if line.trim().is_empty() { continue; }
+        // WSL and Explorer run here, as the user who runs this relay
+        if let Ok(req) = serde_json::from_str::<Value>(&line) {
+            let p = &req["params"];
+            if req["method"] == "tools/call" && req.get("id").is_some() {
+                let args = p.get("arguments").cloned().unwrap_or(json!({}));
+                if let Some(r) = as_user(p["name"].as_str().unwrap_or(""), &args, |a| client.tool(p["name"].as_str().unwrap_or(""), a.clone())) {
+                    let mut out = stdout.lock();
+                    let _ = writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": req["id"], "result": tool_result(r) }));
+                    let _ = out.flush();
+                    continue;
+                }
+            }
+        }
         match client.raw(&line) {
             Ok(Some(reply)) => {
                 let mut out = stdout.lock();

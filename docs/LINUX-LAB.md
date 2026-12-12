@@ -69,8 +69,8 @@ Current Portainer wants the setup token from its log for the first admin (`X-Set
 with `docker logs portainer` through the agent). Current NPM starts with a setup wizard: the test creates the
 first admin with `POST /api/users` (not `INITIAL_ADMIN_PASSWORD`, which NPM logs), then logs in.
 
-rhyperd's start check counts `.wslconfig`'s memory limit as used while WSL runs; with a large limit it refuses
-to start VMs although the host has room. Check free memory yourself and set `RHYPER_LAB_FORCE=1`.
+If rhyperd's start check refuses a VM although the host has room, check free memory yourself and set
+`RHYPER_LAB_FORCE=1`.
 
 Check it from the host:
 

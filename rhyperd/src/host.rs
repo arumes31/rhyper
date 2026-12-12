@@ -166,30 +166,10 @@ pub fn avail_mb() -> u64 {
     m.ullAvailPhys / (1024 * 1024)
 }
 
-/// `[wsl2] memory=` from a .wslconfig, in MB ("8GB", "4096MB", plain bytes).
-pub fn wslconfig_memory_mb(s: &str) -> Option<u64> {
-    let mut wsl2 = false;
-    for l in s.lines().map(str::trim) {
-        if l.starts_with('[') { wsl2 = l.eq_ignore_ascii_case("[wsl2]"); continue; }
-        let Some((k, v)) = l.split_once('=') else { continue };
-        if !wsl2 || !k.trim().eq_ignore_ascii_case("memory") { continue; }
-        let v = v.split('#').next().unwrap().trim().to_ascii_uppercase();
-        let num = |suf: &str| v.strip_suffix(suf).and_then(|n| n.trim().parse::<f64>().ok());
-        return num("GB").or(num("G")).map(|n| n * 1024.0).or(num("MB").or(num("M"))).or(num("KB").map(|n| n / 1024.0))
-            .or(v.parse::<f64>().ok().map(|n| n / 1048576.0)).map(|n| n as u64);
-    }
-    None
-}
-
-/// The host reserve plus WSL's configured memory while WSL runs.
-// shortcut: counts .wslconfig's limit, not WSL's actual use; read vmmemWSL's working set if that proves too strict.
+/// The host reserve (host_settings reserve_mb). WSL's memory is not added: what its VM uses now is already
+/// missing from the host's available memory, and its configured maximum (.wslconfig) is no real demand.
 pub fn reserve_mb() -> u64 {
-    // RHYPER_WSL_RESERVE_MB replaces the WSL term (tests: 0, so a running distro does not block their VMs)
-    let fixed = std::env::var("RHYPER_WSL_RESERVE_MB").ok().and_then(|v| v.parse().ok());
-    let wsl = fixed.or_else(|| std::env::var_os("USERPROFILE").and_then(|h| std::fs::read_to_string(PathBuf::from(h).join(".wslconfig")).ok())
-        .and_then(|s| wslconfig_memory_mb(&s))
-        .filter(|_| crate::wsl::running())).unwrap_or(0);
-    settings().reserve_mb + wsl
+    settings().reserve_mb
 }
 
 /// Whether WHP lets a partition enable nested virtualization; None: WHP not available.
@@ -258,14 +238,6 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn wslconfig() {
-        let m = super::wslconfig_memory_mb;
-        assert_eq!(m("[wsl2]\nmemory=8GB\n"), Some(8192));
-        assert_eq!(m("[user]\nmemory=8GB\n[wsl2]\nprocessors=2\nmemory = 4096MB # comment\n"), Some(4096));
-        assert_eq!(m("[wsl2]\nswap=8GB\n"), None);
-        assert_eq!(m("[experimental]\nmemory=2GB\n"), None);
-    }
     #[test]
     fn rotate_keeps_three() {
         let d = std::env::temp_dir().join(format!("rhyper-rotate-{}", std::process::id()));
