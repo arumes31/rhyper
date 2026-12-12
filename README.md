@@ -66,7 +66,8 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   or `RHYPER_QEMU_IMG`). OpenVMM reads raw and fixed VHD; `vm_create` converts any other disk into the
   VM's folder. A Linux direct-boot VM can also get a disk (VMBus SCSI, with `--hv`).
 - **Shutdown and checkpoints**: `vm_shutdown` powers the guest off through the agent; rhyperd ends
-  OpenVMM when a guest halts. `vm_checkpoint` saves and applies the disk of a stopped VM.
+  OpenVMM when a guest halts. `vm_checkpoint` saves and applies the disk of a stopped VM, and
+  renames checkpoints and keeps notes and the creation time with each.
 - **Nodes**: `rhyperd serve --listen 0.0.0.0:7443` also accepts other rhyper hosts over TLS (self-signed
   certificate, pinned by SHA-256 fingerprint, plus a remote token; both from MCP `node_info` on that
   host). `node_add`, `node_list`, `node_remove` manage nodes; every `vm_*` tool takes `node` to act on
@@ -121,6 +122,12 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   `virtio_rng`, and for UEFI `disable_frontpage` and `uefi_console`. Auto-start VMs start by `start_order`,
   each after `auto_start_delay_s`. `auto_stop_action` is `turn_off` or `shut_down` (through the agent, turned
   off after 30 s) when the daemon stops; save is not possible yet, as OpenVMM cannot save state to disk.
+- **VM details pane:** below the grid, for the selected rhyper VM: **Summary** (state, firmware, CPUs,
+  memory, memory usage, uptime, notes, and guest OS, kernel, host name and uptime when the agent runs),
+  **Networking** (switch, NAT, MAC, port forwards) and **Checkpoints** (apply, rename, notes, delete,
+  with creation time). The grid has a **MEMORY USAGE** column: the OpenVMM process working set, also
+  in `vm_list` as `memory_bytes` with `uptime_s`. VM **Settings** edit port forwards row by row and
+  each drive's read-only flag. No subtree delete: checkpoints have no parents.
 - **App:** logo #547 as app, title-bar and tray icon; the tray menu has Show and Quit.
 
 ## Hyper-V Manager feature parity
@@ -132,7 +139,7 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 - [x] Inventory tree, searchable/sortable machine grid, ribbon, context menu, status bar
 - [x] WSL distros: list (state, version, default), start, stop, restart, terminal,
       set default, delete (refused for Docker Desktop's distros), shut down WSL
-- [ ] VM details pane (summary, memory, networking, checkpoints tree)
+- [x] VM details pane (summary, memory, networking, checkpoints)
 - [ ] VM console window (video + keyboard/mouse, enhanced session: clipboard, resolution)
 - [x] Connect to remote rhyper hosts (nodes over pinned TLS)
 
@@ -144,8 +151,8 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 - [x] Pause/Resume
 - [ ] Save state
 - [ ] Rename, Delete, Export, Import (copy/register/restore), Move storage
-- [x] Checkpoints of stopped VMs: create, apply, delete, list
-- [ ] Live checkpoints with memory state, rename, subtree
+- [x] Checkpoints of stopped VMs: create, apply, delete, list, rename, notes with timestamp
+- [ ] Live checkpoints with memory state, checkpoint tree and subtree delete (checkpoints are flat full copies today)
 
 **VM settings**
 - [x] Firmware (UEFI / BIOS Gen1), boot order, Secure Boot + template, TPM

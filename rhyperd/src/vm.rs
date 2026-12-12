@@ -60,6 +60,29 @@ pub fn running(name: &str) -> bool {
     }
 }
 
+/// Working set (bytes) and uptime (seconds) of a running VM's OpenVMM process.
+pub fn process_stats(name: &str) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let g = VMS.lock().unwrap();
+    let h = g.as_ref()?.get(name)?.as_raw_handle();
+    let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: h is the live process handle owned by the Child, held under the lock
+    if unsafe { K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } == 0 { return None; }
+    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut a, mut b, mut c) = (z, z, z, z);
+    let up = if unsafe { GetProcessTimes(h, &mut created, &mut a, &mut b, &mut c) } != 0 {
+        // FILETIME: 100 ns ticks since 1601
+        let t = ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64) / 10_000_000;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        now.saturating_sub(t.saturating_sub(11_644_473_600))
+    } else { 0 };
+    Some((pmc.WorkingSetSize as u64, up))
+}
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -550,26 +573,58 @@ impl Store {
         self.save(&vm)
     }
 
-/// Checkpoints of a stopped VM's disk (Hyper-V's standard checkpoints, without memory state).
+/// Checkpoints of a VM's disk (Hyper-V's standard checkpoints, without memory state).
+    /// Create, restore and delete need the VM stopped; rename and notes only touch the checkpoint's metadata.
     // shortcut: full copies, and only while stopped; use differencing disks and OpenVMM save-state for live checkpoints.
-    pub fn checkpoint(&self, name: &str, op: &str, cp: Option<&str>) -> Result<String, String> {
+    // Checkpoints are flat (no parent chain), so there is no subtree delete.
+    pub fn checkpoint(&self, name: &str, op: &str, cp: Option<&str>, new_name: Option<&str>, notes: Option<&str>) -> Result<String, String> {
         let vm = self.load(name)?;
         let dir = self.dir(name).join("checkpoints");
+        // metadata beside each <cp>.disk: {"created": unix seconds, "notes": "..."}
+        let meta = |cp: &str| -> serde_json::Value {
+            fs::read_to_string(dir.join(format!("{cp}.json"))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}))
+        };
+        let write_meta = |cp: &str, m: &serde_json::Value| fs::write(dir.join(format!("{cp}.json")), m.to_string()).map_err(|e| e.to_string());
         if op == "list" {
-            let mut v: Vec<String> = fs::read_dir(&dir).map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".disk").map(str::to_string)).collect()).unwrap_or_default();
-            v.sort();
+            let mut v: Vec<serde_json::Value> = fs::read_dir(&dir).map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".disk").map(|n| {
+                let m = meta(n);
+                serde_json::json!({ "name": n, "created": m["created"].as_u64().unwrap_or(0), "notes": m["notes"].as_str().unwrap_or("") })
+            })).collect()).unwrap_or_default();
+            v.sort_by(|a, b| (a["created"].as_u64(), a["name"].as_str()).cmp(&(b["created"].as_u64(), b["name"].as_str())));
             return Ok(serde_json::to_string(&v).unwrap());
         }
         let cp = cp.ok_or("missing argument: checkpoint")?;
         valid_name(cp)?;
+        let file = dir.join(format!("{cp}.disk"));
+        if op == "rename" || op == "notes" {
+            if !file.exists() { return Err(format!("no checkpoint {cp}")); }
+            let mut m = meta(cp);
+            if op == "notes" {
+                let n = notes.ok_or("missing argument: notes")?;
+                if n.len() > 4096 { return Err("notes: at most 4096 bytes".into()); }
+                m["notes"] = n.into();
+                write_meta(cp, &m)?;
+                return Ok(format!("notes of checkpoint {cp} saved"));
+            }
+            let new = new_name.ok_or("missing argument: new_name")?;
+            valid_name(new)?;
+            let to = dir.join(format!("{new}.disk"));
+            if to.exists() { return Err(format!("checkpoint {new} already exists")); }
+            fs::rename(&file, &to).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(dir.join(format!("{cp}.json")));
+            write_meta(new, &m)?;
+            return Ok(format!("renamed checkpoint {cp} to {new}"));
+        }
         let disk = vm.disk.as_ref().ok_or(format!("{name} has no disk to checkpoint"))?;
         if running(name) { return Err(format!("{name} is running; stop it first")); }
-        let file = dir.join(format!("{cp}.disk"));
         match op {
             "create" => {
                 if file.exists() { return Err(format!("checkpoint {cp} already exists")); }
                 fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 fs::copy(disk, &file).map_err(|e| e.to_string())?;
+                // the copy keeps the disk's mtime, so the time is stored explicitly
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                write_meta(cp, &serde_json::json!({ "created": now, "notes": notes.unwrap_or("") }))?;
                 Ok(format!("checkpoint {cp} created"))
             }
             "restore" => {
@@ -580,7 +635,11 @@ impl Store {
                 fs::rename(&tmp, disk).map_err(|e| e.to_string())?;
                 Ok(format!("restored {cp}"))
             }
-            "delete" => fs::remove_file(&file).map(|_| format!("checkpoint {cp} deleted")).map_err(|_| format!("no checkpoint {cp}")),
+            "delete" => {
+                fs::remove_file(&file).map_err(|_| format!("no checkpoint {cp}"))?;
+                let _ = fs::remove_file(dir.join(format!("{cp}.json")));
+                Ok(format!("checkpoint {cp} deleted"))
+            }
             _ => Err(format!("unknown checkpoint operation {op}")),
         }
     }

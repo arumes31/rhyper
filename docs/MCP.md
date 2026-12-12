@@ -5,7 +5,7 @@ Regenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.
 
 ## `vm_list`
 
-List rhyper VMs with their configuration and running state.
+List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -170,14 +170,16 @@ Merge a differencing disk's changes into its parent (qemu-img commit). Stop VMs 
 
 ## `vm_checkpoint`
 
-Checkpoints of a stopped VM's disk: op create, restore, delete or list. Restore replaces the VM's current disk contents.
+Checkpoints of a VM's disk: op create, restore, delete (VM stopped), rename, notes or list. Restore replaces the VM's current disk contents. list returns name, created (unix seconds) and notes of each. Checkpoints are flat full copies: there is no parent chain.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `checkpoint` | string |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `new_name` | string |  | rename: the new checkpoint name |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
-| `op` | `"create"`, `"restore"`, `"delete"`, `"list"` | yes |  |
+| `notes` | string |  | notes, or create: the checkpoint's description |
+| `op` | `"create"`, `"restore"`, `"delete"`, `"rename"`, `"notes"`, `"list"` | yes |  |
 
 ## `vm_pause`
 

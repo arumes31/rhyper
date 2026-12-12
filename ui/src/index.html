@@ -147,6 +147,15 @@
         <thead><tr id="head"></tr></thead>
         <tbody id="rows"></tbody>
       </table>
+      <section class="details" id="details" hidden aria-label="Details">
+        <div class="det-tabs" role="tablist">
+          <button role="tab" data-det="summary">Summary</button>
+          <button role="tab" data-det="net">Networking</button>
+          <button role="tab" data-det="cp">Checkpoints</button>
+        </div>
+        <p class="error" id="det-error" hidden></p>
+        <div class="det-body" id="det-body"></div>
+      </section>
       <section class="dock" id="dock" hidden aria-label="Output">
         <header>
           <span id="dock-title"></span>
@@ -233,7 +242,9 @@
         <label class="inline"><input type="checkbox" name="network"> Connected to NAT</label>
         <label>Virtual switch <select name="switch"><option value="">None</option></select></label>
         <label>MAC address (empty = dynamic) <input name="mac" placeholder="00-15-5D-01-02-03"></label>
-        <label>Port forwards, one per line <textarea name="port_forwards" rows="2" placeholder="tcp::2222-:22"></textarea></label>
+        <span class="legend-sub">Port forwards from this computer into the VM (NAT only)</span>
+        <ul id="vmset-fwd" class="cp-list"></ul>
+        <button type="button" id="vmset-add-fwd">Add port forward</button>
       </fieldset>
       <fieldset class="col"><legend>Console, start and reset</legend>
         <label>Graphical console VNC port (empty = none) <input name="vnc_port" type="number" min="1024" max="65535"></label>

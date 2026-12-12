@@ -119,12 +119,16 @@ fn create_boot_stop_delete_over_mcp() {
     assert_eq!(list[0]["vm"]["name"], "e2e");
     assert_eq!(list[0]["running"], true);
     assert_eq!(list[0]["vm"]["memory_mb"], 512);
+    let ws = list[0]["memory_bytes"].as_u64().unwrap_or(0);
+    assert!(ws > 1 << 20, "working set of the OpenVMM process: {ws}");
+    assert!(list[0]["uptime_s"].as_u64().is_some());
 
     assert!(m.tool("vm_delete", json!({ "name": "e2e" })).1, "delete while running must fail");
     let (t, err) = m.tool("vm_stop", json!({ "name": "e2e" }));
     assert!(!err, "{t}");
     let (list, _) = m.tool("vm_list", json!({}));
     assert!(list.contains("\"running\": false"));
+    assert!(list.contains("\"memory_bytes\": null"), "no memory for a stopped VM");
     let (t, err) = m.tool("vm_delete", json!({ "name": "e2e" }));
     assert!(!err, "{t}");
     assert_eq!(m.tool("vm_list", json!({})).0, "[]");
@@ -434,9 +438,23 @@ fn foreign_disk_formats() {
     let (t, err) = cp(&mut m, "restore", "before");
     assert!(!err, "{t}");
     assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"RHYPERDISK-12345", "restored disk has the checkpoint's bytes");
-    assert_eq!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0, r#"["before"]"#);
+    let list = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0).unwrap();
+    let l = list(&mut m);
+    assert_eq!(l[0]["name"], "before");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(now.abs_diff(l[0]["created"].as_u64().unwrap()) < 600, "created timestamp stored: {l}");
     assert!(cp(&mut m, "restore", "nope").0.contains("no checkpoint"));
-    assert!(!cp(&mut m, "delete", "before").1);
+    // rename and notes keep the timestamp; a taken name or a bad name is refused
+    let (t, err) = m.tool("vm_checkpoint", json!({ "name": "dv", "op": "notes", "checkpoint": "before", "notes": "clean install" }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_checkpoint", json!({ "name": "dv", "op": "rename", "checkpoint": "before", "new_name": "base" }));
+    assert!(!err, "{t}");
+    let l2 = list(&mut m);
+    assert_eq!((l2[0]["name"].as_str(), l2[0]["notes"].as_str(), &l2[0]["created"]), (Some("base"), Some("clean install"), &l[0]["created"]), "{l2}");
+    assert_eq!(l2.as_array().unwrap().len(), 1);
+    assert!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "rename", "checkpoint": "base", "new_name": "../x" })).1);
+    assert!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "rename", "checkpoint": "nope", "new_name": "y" })).0.contains("no checkpoint"));
+    assert!(!cp(&mut m, "delete", "base").1);
     assert_eq!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0, "[]");
     assert!(!m.tool("vm_delete", json!({ "name": "dv" })).1);
 
