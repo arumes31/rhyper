@@ -350,6 +350,23 @@ async fn wsl_shutdown() -> Result<(), String> {
     wsl(&["--shutdown"]).map(drop)
 }
 
+/// Tray icon (logo #547): left click shows the window; menu with Show and Quit.
+fn tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tauri::Manager;
+    fn show(app: &tauri::AppHandle) {
+        if let Some(w) = app.get_webview_window("main") { let _ = w.unminimize(); let _ = w.show(); let _ = w.set_focus(); }
+    }
+    let menu = Menu::with_items(app, &[&MenuItem::with_id(app, "show", "Show rhyper", true, None::<&str>)?, &MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?])?;
+    let mut b = TrayIconBuilder::with_id("main").tooltip("rhyper").menu(&menu).show_menu_on_left_click(false)
+        .on_menu_event(|app, e| match e.id().as_ref() { "show" => show(app), "quit" => app.exit(0), _ => {} })
+        .on_tray_icon_event(|t, e| if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { show(t.app_handle()) });
+    if let Some(i) = app.default_window_icon() { b = b.icon(i.clone()); }
+    b.build(app)?;
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -363,6 +380,7 @@ fn main() {
                 _ => builder,
             };
             builder.build()?;
+            tray(app)?;
             Ok(())
         })
         .manage(Terms::default())
