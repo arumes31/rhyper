@@ -83,7 +83,7 @@ fn hns_props(id: &str) -> Option<(String, String)> {
 }
 
 /// An rhyper internal/nat switch on this host, from any rhyper store (HNS allows one that takes ports).
-fn host_attached_rhyper_switch() -> Option<String> {
+pub fn host_attached_rhyper_switch() -> Option<String> {
     hns_ids().ok()?.iter().filter_map(|id| hns_props(id))
         .find(|(n, t)| n.starts_with("rhyper-") && t.eq_ignore_ascii_case("Internal")).map(|(n, _)| n)
 }

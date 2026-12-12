@@ -669,6 +669,8 @@ impl Drop for SwitchGuard {
 fn virtual_switches() {
     let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
+    // HNS allows one host-attached rhyper switch per host; another session's (e.g. rhyper-lab) must not be touched
+    if let Some(n) = rhyperd::switch::host_attached_rhyper_switch() { eprintln!("skipped: internal/nat switch {n} from another session exists"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-switch-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
     let sw = SwitchGuard(Default::default());
