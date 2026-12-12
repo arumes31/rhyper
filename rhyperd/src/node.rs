@@ -104,7 +104,7 @@ pub fn connect(n: &Node) -> Result<Client, String> {
         .dangerous().with_custom_certificate_verifier(Arc::new(Pinned(n.fingerprint.clone(), p)))
         .with_no_client_auth();
     let addr = n.address.to_socket_addrs().map_err(|e| format!("{}: {e}", n.address))?.next().ok_or("address did not resolve")?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("{}: {e}", n.address))?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("{UNREACHABLE} {}: {e}", n.address))?;
     tcp.set_read_timeout(Some(Duration::from_secs(120))).ok();
     let conn = rustls::ClientConnection::new(Arc::new(cfg), ServerName::try_from("rhyper").unwrap()).map_err(|e| e.to_string())?;
     let mut c = Client::over(Box::new(rustls::StreamOwned::new(conn, tcp)), &n.token).map_err(|e| format!("{}: {e}", n.address))?;
@@ -170,11 +170,14 @@ pub fn forward(node: &str, tool: &str, args: &Value) -> Result<String, String> {
     connect_retry(&get(node)?)?.tool(tool, args)
 }
 
-/// Connects, retrying after 0.5, 1 and 2 s when the node cannot be reached.
+const UNREACHABLE: &str = "unreachable:";
+
+/// Connects, retrying after 0.5, 1 and 2 s when the node cannot be reached
+/// (not on fingerprint or token failures, which a retry cannot fix).
 fn connect_retry(n: &Node) -> Result<Client, String> {
     let mut r = connect(n);
     for ms in [500, 1000, 2000] {
-        if r.is_ok() { break; }
+        if !r.as_ref().is_err_and(|e| e.starts_with(UNREACHABLE)) { break; }
         std::thread::sleep(Duration::from_millis(ms));
         r = connect(n);
     }
