@@ -9,6 +9,7 @@ pub mod disk;
 pub mod host;
 pub mod mcp;
 pub mod node;
+pub mod screen;
 pub mod secret;
 pub mod switch;
 pub mod vm;

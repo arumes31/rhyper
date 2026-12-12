@@ -75,7 +75,8 @@ const flipped = await rows();
 check("sort: clicking NAME reverses order", flipped[flipped.length - 1] === first && await js(`document.querySelector('th[data-sort=name]').getAttribute('aria-sort') === 'descending'`));
 await click(`th[data-sort="name"]`);
 
-// Selection + enabled state
+// Selection + enabled state. The shared test distro may be up from another run: stop it first and wait.
+await until(async () => { execFileSync("wsl.exe", ["--terminate", T]); await reload(); return await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === ${JSON.stringify(T)})?.textContent.includes('Stopped')`); }, 30000);
 await selectRow(T);
 check("selection shows MACHINE context tab", await js(`!document.getElementById('ctx-tab').hidden`));
 check("stopped distro: Start on, Stop off, Delete off (protected)", !(await btn("start")) && (await btn("stop")) && (await btn("delete")));
@@ -85,10 +86,23 @@ await selectRow("Ubuntu");
 check("default distro: Set default disabled", await btn("default"));
 check("Checkpoint disabled, New VM enabled in Machines", (await btn("checkpoint")) && !(await btn("new")));
 
-// Start (ribbon) + keep-alive
+// MACHINE contextual ribbon: a WSL row gets only its WSL actions, and they work
+const ctxActs = () => js(`[...document.querySelectorAll('#ribbon-ctx .rb[data-act]')].map(b => b.dataset.act).sort()`);
+const homeEnabled = () => js(`[...document.querySelectorAll('#ribbon-home .rb[data-act]')].filter(b => !b.disabled && b.dataset.act !== 'new').map(b => b.dataset.act).sort()`);
 await selectRow(T);
-await click(`.rb[data-act="start"]`);
+await click(`#ctx-tab`);
+check("MACHINE tab opens its own ribbon", await js(`!document.getElementById('ribbon-ctx').hidden && document.getElementById('ribbon-home').hidden && document.getElementById('ctx-tab').classList.contains('active')`));
+let ca = await ctxActs();
+check("WSL ctx ribbon: the selection's enabled actions only", JSON.stringify(ca) === JSON.stringify(await homeEnabled()), [ca, await homeEnabled()]);
+check("WSL ctx ribbon: Start, no Stop/Delete, no rhyper-only actions", ca.includes("start") && !ca.includes("stop") && !ca.includes("delete") && !ca.some((a) => ["settings", "checkpoint", "console", "pause", "resume", "new"].includes(a)), ca);
+
+// Start (MACHINE ribbon) + keep-alive
+await click(`#ribbon-ctx .rb[data-act="start"]`);
 check("Start: distro running", await until(() => wslList()[T]?.state === "Running"));
+check("WSL ctx ribbon rebuilds: Stop instead of Start", await until(async () => { await reload(); const a = await ctxActs(); return a.includes("stop") && !a.includes("start"); }, 15000), await ctxActs());
+await js(`select(null)`);
+check("selecting nothing returns to HOME", await until(`document.getElementById('ctx-tab').hidden && !document.getElementById('ribbon-home').hidden && document.getElementById('ribbon-ctx').hidden`, 5000));
+await selectRow(T);
 await sleep(20000);
 check("Start: still running after 20s (keep-alive)", wslList()[T]?.state === "Running");
 await reload();

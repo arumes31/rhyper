@@ -72,12 +72,12 @@ try {
 
   // OS detection and recommendations
   await set({ iso: String.raw`D:\iso\Win11_24H2_English_x64.iso` });
-  check("Windows ISO: detected, UEFI + Secure Boot (windows) + TPM, 4 GB, 64 GB", await js(`(() => { const f = ${F}; return /Windows 11/.test(document.getElementById('newvm-os').textContent)
-    && f.firmware.value === '' && f.secure_boot.checked && f.secure_boot_template.value === 'windows' && f.tpm.checked && f.memory_mb.value === '4096' && f.disk_size_gb.value === '64'; })()`),
+  check("Windows ISO: detected, UEFI + Secure Boot (windows) + TPM, 4 vCPUs, 8 GB, 64 GB", await js(`(() => { const f = ${F}; return /Windows 11/.test(document.getElementById('newvm-os').textContent)
+    && f.firmware.value === '' && f.secure_boot.checked && f.secure_boot_template.value === 'windows' && f.tpm.checked && f.cpus.value === '4' && f.memory_mb.value === '8192' && f.disk_size_gb.value === '64'; })()`),
     await js(`document.getElementById('newvm-os').textContent`));
   await set({ iso: ISO });
-  check("Ubuntu ISO detected, 2 GB / 32 GB, no Secure Boot", await js(`(() => { const f = ${F}; return /^Ubuntu Server 26\\.04/.test(document.getElementById('newvm-os').textContent)
-    && f.memory_mb.value === '2048' && f.disk_size_gb.value === '32' && !f.secure_boot.checked && !f.tpm.checked; })()`), await js(`document.getElementById('newvm-os').textContent`));
+  check("Ubuntu ISO detected, 4 GB / 32 GB, no Secure Boot", await js(`(() => { const f = ${F}; return /^Ubuntu Server 26\\.04/.test(document.getElementById('newvm-os').textContent)
+    && f.memory_mb.value === '4096' && f.disk_size_gb.value === '32' && !f.secure_boot.checked && !f.tpm.checked; })()`), await js(`document.getElementById('newvm-os').textContent`));
   await shot("wizard-install-media.png");
   await next();
   check("Firmware step", (await step()) === 2);

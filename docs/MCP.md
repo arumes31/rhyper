@@ -5,7 +5,7 @@ Regenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.
 
 ## `vm_list`
 
-List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s, and guest IPv4 addresses (ips: from the agent when connected, else DHCP leases of rhyper switches); agent_connected tells whether the guest agent has answered (after the first vm_exec or vm_guest_info).
+List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints. Guest IPv4 addresses: ips (from the agent when connected, else DHCP leases of rhyper switches); agent_connected tells whether the guest agent has answered (after the first vm_exec or vm_guest_info).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -30,6 +30,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `disk_size_gb` | integer |  | Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `folder` | string |  | Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs |
 | `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
 | `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
 | `initrd` | string |  |  |
@@ -55,6 +56,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
 | `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `tags` | array |  | Labels for grouping and filtering (at most 16; letters, digits, - _ .). Can change while the VM runs |
 | `template` | string |  | Clone this stopped VM's disk into the new VM's folder as a fixed VHD (firmware boot, no disk or kernel given); settings are not copied |
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
@@ -201,6 +203,17 @@ Resume a paused VM.
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 
+## `vm_clone`
+
+Copy a stopped VM to a new name. Full (default): its writable disks are copied into the new VM's folder; DVDs and read-only drives are shared. linked: share the source's files instead, only for VMs without writable disks (Linux direct boot), as OpenVMM cannot boot differencing disks. The clone gets no static MAC and no port forwards, and a new VNC port if the source has one.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `linked` | boolean |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `new_name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
 ## `vm_configure`
 
 Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.
@@ -216,6 +229,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `folder` | string |  | Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs |
 | `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
 | `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
@@ -239,6 +253,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
 | `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `tags` | array |  | Labels for grouping and filtering (at most 16; letters, digits, - _ .). Can change while the VM runs |
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
@@ -302,12 +317,15 @@ Run a command inside a running VM through the rhyper guest agent (commands are s
 | `command` | string | yes |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `password` | string |  | SSH password for user; used for this call only, never stored |
 | `shell` | `"powershell"`, `"cmd"` |  | Windows guests only; default powershell |
+| `ssh_port` | integer |  | SSH host port, if not a port_forwards entry to guest port 22 |
 | `timeout_s` | integer |  |  |
+| `user` | string |  | Run over SSH instead (Windows guests: OpenSSH Server, cmd.exe shell) as this user, through the VM's port forward to guest port 22 |
 
 ## `vm_guest_info`
 
-Guest OS name, kernel, hostname, uptime and memory (mem_total_mb, mem_available_mb) of a running VM, through the rhyper guest agent. Windows guests also report ips and logged-on users.
+Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent. Windows guests also report ips and logged-on users.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -400,6 +418,73 @@ Progress of vm_install_windows from the VM's serial log: phase, progress lines, 
 | `lines` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_screenshot`
+
+Screenshot of a running VM's display (needs vnc_port). Returns a PNG image and its resolution.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_type`
+
+Type text on a VM's keyboard (needs vnc_port). ASCII, newline and tab work everywhere; other Latin-1 characters are typed with Alt+Numpad and work in Windows only.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `text` | string | yes |  |
+
+## `vm_keys`
+
+Press key combos in order on a VM's keyboard (needs vnc_port), e.g. ctrl+alt+del, win+r, enter, alt+f4, f12, shift+tab. Modifiers: ctrl, alt, shift, win. Keys: a-z, 0-9, punctuation, enter, esc, tab, space, backspace, delete, insert, home, end, pgup, pgdn, up, down, left, right, f1-f12.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `keys` | array | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_mouse`
+
+Move or click the mouse at x, y in vm_screenshot pixels (needs vnc_port). The pointer is Hyper-V's absolute synthetic mouse: it works in Windows and Linux desktops, not in UEFI/BIOS screens or text consoles.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `action` | `"move"`, `"click"`, `"double"`, `"right"`, `"drag"` |  |  |
+| `button` | `"left"`, `"middle"`, `"right"` |  |  |
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `to_x` | integer |  | drag: end point |
+| `to_y` | integer |  | drag: end point |
+| `x` | integer | yes |  |
+| `y` | integer | yes |  |
+
+## `vm_wait_screen`
+
+Wait until a VM's screen changes (until_changed, default) or stops changing for 3 s, then return a screenshot. On timeout returns the last screenshot and says so.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `timeout_s` | integer |  |  |
+| `until_changed` | boolean |  |  |
+
+## `vm_open_folder`
+
+Open a VM's folder (its vm.json, logs and copied disks) in Explorer on this machine, and return the folder's path. Local only.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `open` | boolean |  | false: only return the path |
 
 ## `node_info`
 

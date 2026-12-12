@@ -83,7 +83,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -190,6 +190,7 @@ fn guest_agent_exec_over_mcp() {
     assert!(!g["os"].as_str().unwrap().is_empty() && g["kernel"].as_str().unwrap().contains('.') && !g["hostname"].as_str().unwrap().is_empty() && g["uptime_s"].as_f64().unwrap() > 0.0, "{t}");
     let (total, avail) = (g["mem_total_mb"].as_u64().unwrap_or(0), g["mem_available_mb"].as_u64().unwrap_or(0));
     assert!(total > 300 && total <= 512 && avail > 0 && avail <= total, "{t}");
+    assert!(g.get("ipv4").is_some_and(|v| v.is_null() || v.as_str().is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())), "{t}");
 
     let (t, _) = m.tool("vm_exec", json!({ "name": "ag", "command": "echo oops >&2; exit 7" }));
     let r: Value = serde_json::from_str(&t).unwrap();
@@ -279,6 +280,8 @@ fn manage_vms_on_another_node_over_tls() {
     let (t, err) = m.tool("vm_exec", n(json!({ "command": "echo from-node" })));
     assert!(!err && t.contains("from-node"), "{t}");
     assert!(m.tool("vm_serial", n(json!({ "lines": 400 }))).0.contains("Linux version"));
+    // screen tools forward too (a direct-boot VM has no display)
+    assert!(m.tool("vm_screenshot", n(json!({}))).0.contains("no vnc_port"));
     let l: Value = serde_json::from_str(&m.tool("vm_list", json!({ "node": "n1" })).0).unwrap();
     assert_eq!(l[0]["running"], true);
 
@@ -919,17 +922,19 @@ fn windows_install_media() {
     let vm = &l[0]["vm"];
     assert!(!vm.to_string().contains("Secr3t") && !vm.to_string().contains("Bob-pw"), "no secrets in the config");
     assert_eq!(vm["port_forwards"][0], "tcp::2299-:22");
-    assert!(vm["secure_boot"] == true && vm["tpm"] == true && vm["secure_boot_template"] == "windows");
+    assert!(vm["agent"] == true && vm["secure_boot"] == true && vm["tpm"] == true && vm["secure_boot_template"] == "windows");
     let media = vm["drives"][1]["path"].as_str().unwrap().to_string();
     assert!(media.ends_with("answers.iso"), "{media}");
     let check = "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $a = (Get-Acl $env:M).Access; \
         if ($a.Count -ne 1 -or $a[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $sid) { throw 'acl' }; \
         $d = (Mount-DiskImage -ImagePath $env:M -PassThru -StorageType ISO | Get-Volume).DriveLetter; \
-        try { $x = Get-Content \"${d}:\\autounattend.xml\" -Raw; if ($x -notmatch 'bob' -or -not (Test-Path \"${d}:\\rhyper-setup.ps1\")) { throw 'content' } } finally { Dismount-DiskImage -ImagePath $env:M | Out-Null }";
+        try { $x = Get-Content \"${d}:\\autounattend.xml\" -Raw; if ($x -notmatch 'bob' -or -not (Test-Path \"${d}:\\rhyper-setup.ps1\") -or -not (Test-Path \"${d}:\\rhyper-agent\\rhyper-agent.exe\")) { throw 'content' } } finally { Dismount-DiskImage -ImagePath $env:M | Out-Null }";
     let o = Command::new("powershell.exe").args(["-NoProfile", "-Command", check]).env("M", &media).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!m.tool("vm_delete", json!({ "name": "w" })).1);
     assert!(!Path::new(&media).exists(), "the media goes with the VM");
+}
+
 /// A disk-installed (UEFI-booted) Linux guest: an Ubuntu cloud image (RHYPER_TEST_LINUX_DISK, e.g.
 /// noble-server-cloudimg-amd64.img) with a cloud-init seed; vm_agent_install over SSH, then vm_exec over COM2.
 #[test]
@@ -970,4 +975,213 @@ fn agent_install_in_disk_linux_guest() {
     // the serial console stays on COM1
     assert!(m.tool("vm_serial", json!({ "name": "dl", "lines": 400 })).0.contains("Ubuntu"));
     assert!(!m.tool("vm_stop", json!({ "name": "dl" })).1);
+}
+
+#[test]
+fn tags_folder_cpu_clone_open_folder() {
+    if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-inv-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (k, i) = (format!(r"{PKG}\vmlinux"), format!(r"{PKG}\initrd"));
+    let disk = home.join("d.vhd").display().to_string();
+    assert!(!m.tool("disk_create", json!({ "path": disk, "size_gb": 1 })).1);
+    let (t, err) = m.tool("vm_create", json!({ "name": "inv", "memory_mb": 256, "kernel": k, "initrd": i, "disk": disk, "tags": ["prod", "web"], "folder": "Production/Web", "vnc_port": null }));
+    assert!(!err, "{t}");
+    let entry = |m: &mut Mcp, n: &str| { let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap(); l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == n).cloned().unwrap() };
+    let e = entry(&mut m, "inv");
+    assert_eq!((e["vm"]["tags"].clone(), e["vm"]["folder"].as_str(), e["checkpoints"].as_u64()), (json!(["prod", "web"]), Some("Production/Web"), Some(0)), "{e}");
+    for bad in [json!({ "tags": ["has space"] }), json!({ "tags": ["a", "a"] }), json!({ "folder": "/lead" }), json!({ "folder": "a//b" })] {
+        let mut a = bad.clone(); a["name"] = json!("inv");
+        assert!(m.tool("vm_configure", a).1, "{bad} accepted");
+    }
+    assert!(!m.tool("vm_checkpoint", json!({ "name": "inv", "op": "create", "checkpoint": "c1" })).1);
+    assert_eq!(entry(&mut m, "inv")["checkpoints"], 1);
+
+    // tags and folder change while the VM runs; nothing else does
+    let (t, err) = m.tool("vm_start", json!({ "name": "inv", "force": true }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_configure", json!({ "name": "inv", "folder": "Archive", "tags": ["dev"] }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_configure", json!({ "name": "inv", "cpus": 3 }));
+    assert!(err && t.contains("running"), "{t}");
+    let e = entry(&mut m, "inv");
+    assert_eq!((e["vm"]["folder"].as_str(), e["vm"]["tags"].clone()), (Some("Archive"), json!(["dev"])));
+    assert!(e.get("cpu_percent").is_some(), "{e}");
+    std::thread::sleep(Duration::from_secs(2));
+    let p = entry(&mut m, "inv")["cpu_percent"].as_f64();
+    assert!(p.is_some_and(|p| (0.0..=100.0).contains(&p)), "cpu_percent {p:?}");
+    assert!(m.tool("vm_clone", json!({ "name": "inv", "new_name": "inv2" })).1, "clone while running must fail");
+    assert!(!m.tool("vm_stop", json!({ "name": "inv" })).1);
+    assert!(entry(&mut m, "inv")["cpu_percent"].is_null());
+
+    // clones: full copies the disk; linked refuses writable disks; Linux direct boot without disks links
+    assert!(m.tool("vm_clone", json!({ "name": "inv", "new_name": "inv", })).1);
+    assert!(m.tool("vm_clone", json!({ "name": "inv", "new_name": "../x" })).1);
+    let (t, err) = m.tool("vm_clone", json!({ "name": "inv", "new_name": "inv-l", "linked": true }));
+    assert!(err && t.contains("full copy"), "{t}");
+    assert!(!home.join("vms").join("inv-l").exists());
+    let (t, err) = m.tool("vm_clone", json!({ "name": "inv", "new_name": "inv-f" }));
+    assert!(!err, "{t}");
+    let c = entry(&mut m, "inv-f");
+    let cd = c["vm"]["disk"].as_str().unwrap().to_string();
+    assert!(Path::new(&cd).starts_with(home.join("vms").join("inv-f")) && Path::new(&cd).is_file(), "{c}");
+    assert_eq!((c["vm"]["folder"].as_str(), c["checkpoints"].as_u64()), (Some("Archive"), Some(0)));
+    let (t, err) = m.tool("vm_create", json!({ "name": "lx", "memory_mb": 256, "kernel": k, "initrd": i }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_clone", json!({ "name": "lx", "new_name": "lx2", "linked": true }));
+    assert!(!err, "{t}");
+    assert_eq!(entry(&mut m, "lx2")["vm"]["kernel"].as_str(), Some(k.as_str()));
+    let (t, err) = m.tool("vm_start", json!({ "name": "inv-f", "force": true }));
+    assert!(!err, "the full clone boots: {t}");
+    assert!(!m.tool("vm_stop", json!({ "name": "inv-f" })).1);
+
+    // open folder: the VM's folder, local only
+    let (t, err) = m.tool("vm_open_folder", json!({ "name": "inv-f", "open": false }));
+    assert!(!err && Path::new(&t) == home.join("vms").join("inv-f"), "{t}");
+    assert!(m.tool("vm_open_folder", json!({ "name": "ghost", "open": false })).1);
+    let tools = m.rpc("tools/list", json!({}));
+    let of = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "vm_open_folder").unwrap().clone();
+    assert!(of["inputSchema"]["properties"].get("node").is_none(), "not forwarded to nodes");
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+}
+
+/// vm_screenshot as decoded RGB pixels; saves the PNG under RHYPER_SHOTS when set.
+fn screenshot(m: &mut Mcp, vm: &str, save: &str) -> (u32, u32, Vec<u8>) {
+    use base64::Engine;
+    let r = m.rpc("tools/call", json!({ "name": "vm_screenshot", "arguments": { "name": vm } }));
+    let c = &r["result"]["content"];
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert!(c[0]["text"].as_str().unwrap().starts_with("screen "), "{r}");
+    assert_eq!((c[1]["type"].as_str(), c[1]["mimeType"].as_str()), (Some("image"), Some("image/png")));
+    let png = base64::engine::general_purpose::STANDARD.decode(c[1]["data"].as_str().unwrap()).unwrap();
+    if let Some(d) = std::env::var_os("RHYPER_SHOTS") { std::fs::write(Path::new(&d).join(format!("{save}.png")), &png).unwrap(); }
+    let mut rd = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+    let mut buf = vec![0; rd.output_buffer_size()];
+    let info = rd.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
+
+/// Waits up to `secs` for a screenshot with at least `min` non-black pixels.
+fn until_drawn(m: &mut Mcp, vm: &str, min: usize, secs: u64) -> Vec<u8> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let (_, _, px) = screenshot(m, vm, "wait");
+        let lit = px.chunks(3).filter(|p| p.iter().any(|&v| v > 16)).count();
+        if lit >= min { return px; }
+        assert!(Instant::now() < end, "screen stayed black ({lit} lit pixels)");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+const UBUNTU_ISO: &str = r"C:\Users\Daniel\Downloads\ubuntu-26.04.1-live-server-amd64.iso";
+
+#[test]
+fn screen_keyboard_mouse_over_mcp() {
+    if !Path::new(r"D:\BUILD\openvmm\target\debug\openvmm.exe").exists() { eprintln!("skipped: openvmm not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-screen-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    std::fs::create_dir_all(&home).unwrap();
+    let disk = |n: &str| home.join(n).display().to_string();
+    let mut m = Mcp::start(&home);
+    let port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+    // BIOS, blank disk: "no boot device" text
+    assert!(!m.tool("disk_create", json!({ "path": disk("b.vhd"), "size_gb": 1, "format": "vhd" })).1);
+    let vnc = port();
+    let (t, err) = m.tool("vm_create", json!({ "name": "bs", "memory_mb": 256, "disk": disk("b.vhd"), "firmware": "bios", "vnc_port": vnc }));
+    assert!(!err, "{t}");
+    assert!(m.tool("vm_screenshot", json!({ "name": "bs" })).0.contains("not running"));
+    assert!(m.tool("vm_keys", json!({ "name": "bs", "keys": ["hyper+q"] })).1, "unknown key");
+    assert!(!m.tool("vm_start", json!({ "name": "bs" })).1);
+
+    // another viewer (like the app's console) connected first stays connected
+    let end = Instant::now() + Duration::from_secs(15);
+    let mut viewer = loop {
+        if let Ok(c) = std::net::TcpStream::connect(("127.0.0.1", vnc)) { break c; }
+        assert!(Instant::now() < end, "VNC never answered");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    {
+        use std::io::{Read, Write};
+        viewer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut b = [0u8; 12];
+        viewer.read_exact(&mut b).unwrap();
+        viewer.write_all(b"RFB 003.008\n").unwrap();
+        let mut n = [0u8; 1]; viewer.read_exact(&mut n).unwrap();
+        let mut t = vec![0u8; n[0] as usize]; viewer.read_exact(&mut t).unwrap();
+        viewer.write_all(&[1]).unwrap();
+        let mut r = [0u8; 4]; viewer.read_exact(&mut r).unwrap();
+        viewer.write_all(&[1]).unwrap();
+        let mut si = [0u8; 24]; viewer.read_exact(&mut si).unwrap();
+        let mut name = vec![0u8; u32::from_be_bytes([si[20], si[21], si[22], si[23]]) as usize]; viewer.read_exact(&mut name).unwrap();
+    }
+
+    let px = until_drawn(&mut m, "bs", 1500, 60);
+    let (w, h, _) = screenshot(&mut m, "bs", "bios");
+    assert!(w >= 640 && h >= 400 && px.len() == (w * h * 3) as usize, "{w}x{h}");
+    let (t, err) = m.tool("vm_mouse", json!({ "name": "bs", "x": 10, "y": 10, "action": "double" }));
+    assert!(!err, "{t}");
+    assert!(m.tool("vm_mouse", json!({ "name": "bs", "x": 10, "y": 10, "action": "drag" })).1, "drag needs to_x/to_y");
+    let (t, err) = m.tool("vm_type", json!({ "name": "bs", "text": "ok\n" }));
+    assert!(!err, "{t}");
+    assert!(m.tool("vm_type", json!({ "name": "bs", "text": "\u{263a}" })).1, "beyond Latin-1");
+    let (t, err) = m.tool("vm_wait_screen", json!({ "name": "bs", "timeout_s": 2 }));
+    assert!(!err && t.starts_with("screen ") && t.ends_with(')'), "{t}");
+    {
+        use std::io::{Read, Write};
+        viewer.write_all(&[3, 1, 0, 0, 0, 0, 0, 16, 0, 16]).unwrap();
+        let mut b = [0u8; 1];
+        assert!(viewer.read_exact(&mut b).is_ok(), "the first viewer was disconnected");
+    }
+    let (t, err) = m.tool("vm_keys", json!({ "name": "bs", "keys": ["ctrl+alt+del"] }));
+    assert!(!err && t.contains("ctrl+alt+del"), "{t}");
+    // the guest reboots and the VM keeps running (it is not mistaken for a power-off)
+    std::thread::sleep(Duration::from_secs(3));
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l[0]["running"], true, "{}", std::fs::read_to_string(home.join("vms").join("bs").join("openvmm.log")).unwrap_or_default());
+    until_drawn(&mut m, "bs", 1500, 60);
+    assert!(!m.tool("vm_stop", json!({ "name": "bs" })).1);
+
+    // UEFI booting the Ubuntu server ISO: GRUB menu
+    if !Path::new(UBUNTU_ISO).exists() { eprintln!("skipped GRUB part: {UBUNTU_ISO} missing"); return; }
+    assert!(!m.tool("disk_create", json!({ "path": disk("u.vhd"), "size_gb": 4, "format": "vhd" })).1);
+    let (t, err) = m.tool("vm_create", json!({ "name": "ub", "memory_mb": 2048, "disk": disk("u.vhd"), "vnc_port": port(), "drives": [{ "path": UBUNTU_ISO, "dvd": true }] }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_start", json!({ "name": "ub", "force": true })); // host memory checks are not under test
+    assert!(!err, "{t}");
+    until_drawn(&mut m, "ub", 5000, 120);
+    std::thread::sleep(Duration::from_secs(5)); // GRUB draws its menu
+    // the first key stops GRUB's countdown, so later screens only change by our keys
+    assert!(!m.tool("vm_keys", json!({ "name": "ub", "keys": ["up"] })).1);
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, _, a) = screenshot(&mut m, "ub", "grub-a");
+    assert!(!m.tool("vm_keys", json!({ "name": "ub", "keys": ["down"] })).1);
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, _, b) = screenshot(&mut m, "ub", "grub-b");
+    assert!(a != b, "down did not move the GRUB selection");
+    assert!(!m.tool("vm_keys", json!({ "name": "ub", "keys": ["up"] })).1);
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, _, c) = screenshot(&mut m, "ub", "grub-c");
+    assert!(a == c, "up did not move the selection back");
+    assert!(!m.tool("vm_type", json!({ "name": "ub", "text": "e" })).1);
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, _, e) = screenshot(&mut m, "ub", "grub-edit");
+    assert!(e != c, "e did not open the GRUB editor");
+    assert!(!m.tool("vm_keys", json!({ "name": "ub", "keys": ["shift+a", "shift+1", "z"] })).1);
+    std::thread::sleep(Duration::from_secs(1));
+    screenshot(&mut m, "ub", "grub-shift");
+    let (t, _) = m.tool("vm_wait_screen", json!({ "name": "ub", "until_changed": false, "timeout_s": 20 }));
+    assert!(t.ends_with("(settled)"), "{t}");
+    let (t, _) = m.tool("vm_wait_screen", json!({ "name": "ub", "timeout_s": 3 }));
+    assert!(t.ends_with("(timed out)"), "{t}");
+    assert!(!m.tool("vm_keys", json!({ "name": "ub", "keys": ["esc", "down", "down", "enter"] })).1);
+    std::thread::sleep(Duration::from_secs(8));
+    screenshot(&mut m, "ub", "frontpage");
+    assert!(!m.tool("vm_mouse", json!({ "name": "ub", "x": 448, "y": 505 })).1, "click Restart now");
+    // UEFI has no pointer: OpenVMM's mouse is the VMBus synthetic one, which the firmware does not drive
+    let (t, _) = m.tool("vm_wait_screen", json!({ "name": "ub", "timeout_s": 10 }));
+    assert!(t.ends_with("(timed out)"), "the UEFI front page reacted to the mouse: update the docs ({t})");
+    assert!(!m.tool("vm_stop", json!({ "name": "ub" })).1);
 }

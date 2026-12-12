@@ -8,6 +8,7 @@ fn tools() -> Value {
     let name = json!({ "type": "string", "description": "VM name: letters, digits, '-' or '_'" });
     let mut list = vm_tools(&name);
     list.as_array_mut().unwrap().extend(crate::windows::tools().as_array().unwrap().iter().cloned());
+    list.as_array_mut().unwrap().extend(crate::screen::tools(&name).as_array().unwrap().iter().cloned());
     // vm_create takes every setting too
     let extra = settings_schema(&name);
     for t in list.as_array_mut().unwrap().iter_mut().filter(|t| t["name"] == "vm_create") {
@@ -19,6 +20,8 @@ fn tools() -> Value {
     }
     let s = json!({ "type": "string" });
     list.as_array_mut().unwrap().extend(json!([
+        { "name": "vm_open_folder", "description": "Open a VM's folder (its vm.json, logs and copied disks) in Explorer on this machine, and return the folder's path. Local only.",
+          "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "open": { "type": "boolean", "default": true, "description": "false: only return the path" } } } },
         { "name": "node_info", "description": "This machine's node identity for pairing: TLS certificate fingerprint and remote token (secret). Remote access is on only when the daemon runs with --listen.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "node_add", "description": "Add another rhyper node. Connects over TLS, checks the certificate fingerprint and the token, then saves it.",
           "inputSchema": { "type": "object", "required": ["name", "address", "fingerprint", "token"], "properties": { "name": name, "address": { "type": "string", "description": "host:port" }, "fingerprint": s, "token": s } } },
@@ -72,14 +75,16 @@ fn settings_schema(name: &Value) -> Value {
         "uefi_console": { "type": "string", "enum": ["default", "com1", "com2", "none"], "description": "UEFI console mode" },
         "start_order": { "type": "integer", "minimum": 0, "description": "Auto-start VMs start in ascending order (then by name)" },
         "auto_start_delay_s": { "type": "integer", "minimum": 0, "maximum": 3600, "description": "Seconds to wait before this VM auto-starts" },
-        "auto_stop_action": { "type": "string", "enum": ["turn_off", "shut_down"], "description": "When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk" }
+        "auto_stop_action": { "type": "string", "enum": ["turn_off", "shut_down"], "description": "When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk" },
+        "tags": { "type": "array", "items": s, "description": "Labels for grouping and filtering (at most 16; letters, digits, - _ .). Can change while the VM runs" },
+        "folder": { "type": "string", "description": "Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs" }
     })
 }
 
 fn vm_tools(name: &Value) -> Value {
     let fmt = json!({ "type": "string", "enum": crate::disk::FORMATS.map(|(n, _)| n), "default": "vhd" });
     json!([
-        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s, and guest IPv4 addresses (ips: from the agent when connected, else DHCP leases of rhyper switches); agent_connected tells whether the guest agent has answered (after the first vm_exec or vm_guest_info).", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints. Guest IPv4 addresses: ips (from the agent when connected, else DHCP leases of rhyper switches); agent_connected tells whether the guest agent has answered (after the first vm_exec or vm_guest_info).", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_create", "description": "Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
@@ -107,6 +112,8 @@ fn vm_tools(name: &Value) -> Value {
             "new_name": { "type": "string", "description": "rename: the new checkpoint name" }, "notes": { "type": "string", "description": "notes, or create: the checkpoint's description" } } } },
         { "name": "vm_pause", "description": "Pause a running VM (its processors stop; memory is kept).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_resume", "description": "Resume a paused VM.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_clone", "description": "Copy a stopped VM to a new name. Full (default): its writable disks are copied into the new VM's folder; DVDs and read-only drives are shared. linked: share the source's files instead, only for VMs without writable disks (Linux direct boot), as OpenVMM cannot boot differencing disks. The clone gets no static MAC and no port forwards, and a new VNC port if the source has one.",
+          "inputSchema": { "type": "object", "required": ["name", "new_name"], "properties": { "name": name, "new_name": name, "linked": { "type": "boolean", "default": false } } } },
         { "name": "vm_configure", "description": "Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": settings_schema(name) } },
         { "name": "switch_create", "description": "Create a virtual switch like Hyper-V's: private (VMs only), internal (VMs and this host), nat (DHCP, DNS and NAT, like the Default Switch) or external (bridged to a physical adapter; the host's connection on it is shared). Attach VMs with the switch setting.",
@@ -118,8 +125,11 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_exec", "description": "Run a command inside a running VM through the rhyper guest agent (commands are signed with the VM's agent key). Linux guests run it with /bin/sh, Windows guests with PowerShell (or cmd with shell: cmd). Returns exit code, stdout and stderr.",
           "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 },
-            "shell": { "type": "string", "enum": ["powershell", "cmd"], "description": "Windows guests only; default powershell" } } } },
-        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname, uptime and memory (mem_total_mb, mem_available_mb) of a running VM, through the rhyper guest agent. Windows guests also report ips and logged-on users.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+            "shell": { "type": "string", "enum": ["powershell", "cmd"], "description": "Windows guests only; default powershell" },
+            "user": { "type": "string", "description": "Run over SSH instead (Windows guests: OpenSSH Server, cmd.exe shell) as this user, through the VM's port forward to guest port 22" },
+            "password": { "type": "string", "description": "SSH password for user; used for this call only, never stored" },
+            "ssh_port": { "type": "integer", "description": "SSH host port, if not a port_forwards entry to guest port 22" } } } },
+        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent. Windows guests also report ips and logged-on users.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_agent_install", "description": "Install the rhyper guest agent in a disk-booted Windows or Linux guest and set agent: true (COM2 becomes the agent channel; COM1 stays the console). media: build an ISO with the agent, the VM's public key and install.ps1 / install.sh, and attach it as a read-only DVD to the stopped VM; run the installer in the guest. ssh: copy and install over SSH through the VM's NAT port forward to guest port 22 (the VM must run; an administrator or a sudo-capable user). Credentials are used once and never stored.",
           "inputSchema": { "type": "object", "required": ["name", "os", "method"], "properties": { "name": name, "os": { "type": "string", "enum": ["windows", "linux"] }, "method": { "type": "string", "enum": ["media", "ssh"] },
             "ssh_user": { "type": "string" }, "ssh_password": { "type": "string", "description": "Secret; not stored" }, "ssh_key": { "type": "string", "description": "Path of a private key file on this host" },
@@ -144,12 +154,14 @@ fn logged(vm: &str, what: &str, r: Result<String, String>) -> Result<String, Str
 }
 
 fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
+    if let Some(r) = crate::screen::call(store, tool, a) { return r; }
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     let name = || s("name").ok_or_else(|| "missing argument: name".to_string());
     match tool {
         "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| {
-            let st = if r { crate::vm::process_stats(&vm.name) } else { None };
-            json!({ "agent_connected": r && vm.agent && Store::agent_connected(&vm.name), "paused": r && crate::vm::paused(&vm.name), "ips": if r { store.guest_ips(&vm) } else { vec![] }, "vm": vm, "running": r, "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1) })
+            let st = if r { crate::vm::process_stats(&vm.name, vm.cpus) } else { None };
+            json!({ "agent_connected": r && vm.agent && Store::agent_connected(&vm.name), "paused": r && crate::vm::paused(&vm.name), "ips": if r { store.guest_ips(&vm) } else { vec![] }, "checkpoints": store.checkpoint_count(&vm.name), "vm": vm, "running": r,
+                "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1), "cpu_percent": st.and_then(|x| x.2) })
         }).collect::<Vec<_>>()).unwrap()),
         "vm_create" => {
             let vm = VmConfig {
@@ -265,7 +277,22 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             crate::switch::delete(&n, users).map(|_| format!("deleted switch {n}"))
         }
         "vm_delete" => store.delete(&name()?).map(|_| "deleted".into()),
+        "vm_clone" => {
+            let (n, new) = (name()?, s("new_name").ok_or("missing argument: new_name")?);
+            store.clone_vm(&n, &new, a.get("linked").and_then(Value::as_bool).unwrap_or(false)).map(|_| format!("cloned {n} to {new}"))
+        }
+        "vm_open_folder" => {
+            let n = name()?;
+            store.load(&n)?;
+            let dir = store.vm_dir(&n);
+            if a.get("open").and_then(Value::as_bool).unwrap_or(true) {
+                // a folder, never a file path (Explorer would run a file)
+                std::process::Command::new("explorer.exe").arg(&dir).spawn().map_err(|e| e.to_string())?;
+            }
+            Ok(dir.display().to_string())
+        }
         "vm_exec" => {
+            if a.get("user").is_some() { return crate::screen::ssh_exec(store, a, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))); }
             let cmd = s("command").ok_or("missing argument: command")?;
             let t = a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600);
             let shell = match s("shell").as_deref() { None | Some("powershell") => "", Some("cmd") => "cmd", Some(x) => return Err(format!("shell must be powershell or cmd, not {x}")) };
@@ -283,12 +310,12 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 Err(e) if !e.contains("unknown op") => return Err(e),
                 Err(_) => {}
             }
-            let sh = "([ -r /etc/os-release ] && . /etc/os-release; echo \"${PRETTY_NAME:-$(uname -s)}\"); uname -r; cat /proc/sys/kernel/hostname; cut -d' ' -f1 /proc/uptime; while read k v u; do case $k in MemTotal:|MemAvailable:) echo $v;; esac; done < /proc/meminfo";
+            let sh = "([ -r /etc/os-release ] && . /etc/os-release; echo \"${PRETTY_NAME:-$(uname -s)}\"); uname -r; cat /proc/sys/kernel/hostname; cut -d' ' -f1 /proc/uptime; while read k v u; do case $k in MemTotal:|MemAvailable:) echo $v;; esac; done < /proc/meminfo; ip -4 -o addr show scope global 2>/dev/null | while read i d f a r; do echo ${a%/*}; done";
             let (code, out, err) = store.exec(&name()?, sh, std::time::Duration::from_secs(30))?;
             let l: Vec<&str> = out.lines().collect();
             if code != 0 || l.len() < 4 { return Err(format!("guest info failed ({code}): {err}{out}")); }
             let mb = |i: usize| l.get(i).and_then(|v| v.trim().parse::<u64>().ok()).map(|kb| kb / 1024);
-            Ok(serde_json::to_string_pretty(&json!({ "os": l[0], "kernel": l[1], "hostname": l[2], "uptime_s": l[3].parse::<f64>().unwrap_or(0.0), "mem_total_mb": mb(4), "mem_available_mb": mb(5) })).unwrap())
+            Ok(serde_json::to_string_pretty(&json!({ "os": l[0], "kernel": l[1], "hostname": l[2], "uptime_s": l[3].parse::<f64>().unwrap_or(0.0), "mem_total_mb": mb(4), "mem_available_mb": mb(5), "ipv4": l.get(6).map(|s| s.trim()).filter(|s| !s.is_empty()) })).unwrap())
         }
         "vm_serial" => store.serial(&name()?, a.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize),
         _ => Err(format!("unknown tool: {tool}")),
@@ -311,7 +338,7 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             // node and WSL tools act on this machine only and are never forwarded or served remotely
-            let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_");
+            let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_") || tool == "vm_open_folder";
             let result = match (local, args.get("node").and_then(Value::as_str)) {
                 (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
                 (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
@@ -321,7 +348,10 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
                 (false, None) => crate::windows::call(store, tool, &args).unwrap_or_else(|| call(store, tool, &args)),
             };
             let (text, err) = match result { Ok(t) => (t, false), Err(e) => (e, true) };
-            json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }], "isError": err })
+            match text.strip_prefix(crate::screen::IMAGE).and_then(|t| t.split_once('\n')) {
+                Some((png, text)) => json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }, { "type": "image", "data": png, "mimeType": "image/png" }], "isError": err }),
+                None => json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }], "isError": err }),
+            }
         }
         m => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {m}") } })),
     };
@@ -393,7 +423,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_valid_and_handled() {
         // shortcut: checks call()'s match arms in the source instead of calling each tool, which would touch HNS and keys
-        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs"), include_str!("windows.rs")); // node_*, host_* and wsl_* tools are handled there
+        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs"), include_str!("windows.rs"), include_str!("screen.rs")); // node_*, host_* and wsl_* tools are handled there
         let mut seen = std::collections::HashSet::new();
         for t in tools().as_array().unwrap() {
             let name = t["name"].as_str().filter(|n| !n.is_empty()).expect("tool name");

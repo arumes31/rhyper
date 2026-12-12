@@ -8,10 +8,12 @@
   <link rel="stylesheet" href="dialogs.css">
   <link rel="stylesheet" href="views.css">
   <link rel="stylesheet" href="shell.css">
+  <link rel="stylesheet" href="machines.css">
   <script src="vendor/xterm/xterm.js" defer></script>
   <script src="vendor/xterm/addon-fit.js" defer></script>
   <script type="module" src="console.js"></script>
   <script src="app.js" defer></script>
+  <script src="machines.js" defer></script>
   <script src="dialogs.js" defer></script>
   <script src="views.js" defer></script>
   <script src="shell.js" defer></script>
@@ -64,7 +66,7 @@
   <div class="tabs" role="tablist">
     <button role="tab" class="tab active" data-ribbon="home" aria-selected="true">HOME</button>
     <button role="tab" class="tab" data-ribbon="view" aria-selected="false">VIEW</button>
-    <button role="tab" class="tab ctx" id="ctx-tab" aria-selected="false" hidden>MACHINE</button>
+    <button role="tab" class="tab ctx" id="ctx-tab" data-ribbon="ctx" aria-selected="false" hidden>MACHINE</button>
   </div>
 
   <div class="ribbon" id="ribbon-view" hidden>
@@ -84,6 +86,7 @@
     </div>
   </div>
 
+  <div class="ribbon" id="ribbon-ctx" hidden></div>
   <div class="ribbon" id="ribbon-home">
     <div class="group">
       <div class="buttons">

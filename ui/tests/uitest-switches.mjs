@@ -48,11 +48,13 @@ try {
     await js(`document.getElementById('convdisk-form').source.value = ${JSON.stringify(vhd)}; document.getElementById('convdisk-inspect').click()`);
     check("Inspect shows disk_info", await until(`!document.getElementById('convdisk-info').hidden && /vpc|vhd/i.test(document.getElementById('convdisk-info').textContent)`, 15000), await js(`document.getElementById('convdisk-info').textContent`));
     await setForm("convdisk-form", { dest: qcow, format: "qcow2" });
-    check("Convert writes the QCOW2 and closes", await until(async () => !(await open("convdisk-dlg")), 60000) && existsSync(qcow), await err("convdisk"));
+    // Convert closes at once and runs as a background task; the result reaches the notifications
+    const notes = () => js(`rhyperUI.notifications().map(n => n.level + ':' + n.text)`);
+    check("Convert closes at once", await until(async () => !(await open("convdisk-dlg")), 5000), await err("convdisk"));
+    check("Convert writes the QCOW2 (task done)", await until(async () => (await notes()).some((n) => n.startsWith("success:Convert") && n.includes("qcow2")), 60000) && existsSync(qcow), await notes());
     await js(`document.getElementById('convdisk').click()`);
     await setForm("convdisk-form", { source: join(dir, "missing.vmdk"), dest: join(dir, "x.vhd"), format: "vhd" });
-    check("Convert error shown in the dialog", await until(async () => (await err("convdisk")) !== "", 15000) && await open("convdisk-dlg"));
-    await js(`document.getElementById('convdisk-cancel').click()`);
+    check("Convert error reaches the user as an error notification", await until(async () => (await notes()).some((n) => n.startsWith("error:Convert") && n.includes("missing.vmdk")), 15000), await notes());
   }
 
   // Switches view

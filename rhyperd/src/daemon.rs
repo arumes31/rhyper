@@ -213,7 +213,9 @@ impl Client {
     /// Calls an MCP tool; a tool error becomes Err with its message.
     pub fn tool(&mut self, name: &str, args: Value) -> Result<String, String> {
         let r = self.request("tools/call", json!({ "name": name, "arguments": args }))?;
-        let text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+        let mut text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+        // keep a remote node's screenshot: mcp.rs makes image content of it again
+        if let Some(png) = r["content"][1]["data"].as_str() { text = format!("{}{png}\n{text}", crate::screen::IMAGE); }
         if r["isError"].as_bool().unwrap_or(false) { Err(text) } else { Ok(text) }
     }
 }

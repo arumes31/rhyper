@@ -86,12 +86,16 @@ await js(`document.getElementById('toggle-status').click()`);
 await js(`document.querySelector('.tab[data-ribbon=home]').click()`);
 
 // Title-bar search: palette hook, else the grid search
+// machines.js always provides the palette: the real one opens, then the fallback runs without it
 await js(`document.getElementById('gsearch').click()`);
+check("search opens the machines palette", await until(`typeof rhyperUI.openPalette === 'function' && document.activeElement?.closest('[role=dialog], dialog, .palette, #palette') && document.activeElement !== document.getElementById('search')`, 3000));
+await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+await js(`window.__realPal = rhyperUI.openPalette; delete rhyperUI.openPalette; document.getElementById('gsearch').click()`);
 check("search without a palette focuses the grid search", await js(`document.activeElement === document.getElementById('search')`));
 await js(`window.__pal = 0; rhyperUI.openPalette = () => { window.__pal++; }`);
 await js(`document.getElementById('gsearch').click(); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }))`);
 check("search and Ctrl+K open the palette when it exists", await js(`window.__pal === 2`));
-await js(`delete rhyperUI.openPalette`);
+await js(`rhyperUI.openPalette = window.__realPal`);
 
 // Notifications API, toast with action, center
 const n0 = (await notes()).length;

@@ -29,14 +29,15 @@ const VIEWS = {
       return [
         ...wsl.map((v) => ({
           ...v, id: v.name, state: v.running ? "Running" : "Stopped", kindLabel: v.kind.toUpperCase(), nodeLabel: "This computer",
-          defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected), cpus: "", memory: "", usage: "",
+          defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected), cpus: "", memory: "", usage: "", tags: [], folder: "",
         })),
-        ...[...rh, ...remote.flat()].map(({ vm, running, paused, node, memory_bytes, uptime_s }) => ({
+        ...[...rh, ...remote.flat()].map(({ vm, running, paused, node, memory_bytes, uptime_s, cpu_percent, checkpoints }) => ({
           id: vmId(vm.name, node), name: vm.name, node, nodeLabel: node || "This computer",
           kind: "rhyper", running, paused, state: paused ? "Paused" : running ? "Running" : "Stopped", kindLabel: "RHYPER",
           version: vm.kernel ? "Linux" : vm.firmware === "bios" ? "BIOS" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
           cpus: vm.cpus, memory: `${vm.memory_mb} MB`, agent: vm.agent, disk: vm.disk, cfg: vm,
           usage: memory_bytes == null ? "" : `${Math.round(memory_bytes / 1048576)} MB`, uptime_s,
+          cpu_percent, checkpoints: checkpoints ?? 0, tags: vm.tags || [], folder: vm.folder || "", // older nodes lack these
         })),
       ];
     },
@@ -173,7 +174,7 @@ function el(tag, props = {}, children = []) {
 
 const V = () => VIEWS[view];
 const treeNodes = () => (typeof V().tree === "function" ? V().tree(rows) : V().tree);
-const currentNode = () => treeNodes().find((t) => t.label === node) || treeNodes()[0];
+const currentNode = () => treeNodes().find((t) => !t.header && (t.key ?? t.label) === node) || treeNodes()[0];
 const current = () => rows.find((r) => r.id === selected);
 const det = { tab: "summary", guest: null, cps: null, guestBusy: false }; // details pane state
 let busy = false; // an action is running: no second action may interleave with it (e.g. Stop inside a Restart)
@@ -189,14 +190,16 @@ const enabled = (act) => {
 function renderTree() {
   const cur = currentNode();
   const items = treeNodes().map((t) => {
+    if (t.header) return el("li", { className: "tree-head", role: "presentation", textContent: t.label });
     const count = t.filter ? rows.filter(t.filter).length : rows.length;
     const row = el("div", { className: t === cur ? "sel" : "", tabIndex: 0 });
     row.innerHTML = svg(t.icon);
     row.append(el("span", { textContent: t.label }), el("span", { className: "count", textContent: `(${count})` }));
-    row.onclick = () => { node = t.label; selected = null; render(); };
+    row.onclick = () => { node = t.key ?? t.label; selected = null; render(); };
     row.onkeydown = (e) => { if (e.key === "Enter") row.onclick(); };
     const li = el("li", { role: "treeitem" }, [row]);
     if (t.indent) li.style.paddingLeft = "16px";
+    t.decorate?.(row, li); // machines.js: health dots, drop targets
     return li;
   });
   $("tree").replaceChildren(...items);
@@ -215,7 +218,7 @@ function renderHead() {
 function visibleRows() {
   const q = $("search").value.trim().toLowerCase();
   const f = currentNode()?.filter;
-  let out = rows.filter((r) => (!f || f(r)) && r.name.toLowerCase().includes(q));
+  let out = rows.filter((r) => (!f || f(r)) && (!V().keep || V().keep(r)) && r.name.toLowerCase().includes(q));
   const cmp = (k, a, b) => String(a[k] ?? "").localeCompare(String(b[k] ?? ""), undefined, { numeric: true });
   const g = V().groupBy;
   if (!V().noSort) out = out.sort((a, b) => (g ? cmp(g, a, b) : 0) || cmp(sort.key, a, b) * sort.dir);
@@ -229,6 +232,7 @@ function renderRows() {
     $("rows").replaceChildren(el("tr", { className: "empty" }, [el("td", { colSpan: cols.length, textContent: "Nothing to show." })]));
     return;
   }
+  if (V().renderGroups) return $("rows").replaceChildren(...V().renderGroups(list, cols)); // machines.js: collapsible groups
   const g = V().groupBy;
   const out = [];
   list.forEach((r, i) => {
@@ -247,15 +251,28 @@ function rowEl(r, cols) {
       const td = el("td");
       if (i === 0) td.innerHTML = svg(V().icon);
       if (key === "state" && r.running !== undefined) td.append(el("span", { className: "dot" + (r.running ? " on" : "") }));
-      td.append(String(r[key] ?? "")); // text nodes: values come from the system, never HTML
+      if (!V().cell?.(key, r, td)) td.append(String(r[key] ?? "")); // text nodes: values come from the system, never HTML
       return td;
     });
     const tr = el("tr", { className: r.id === selected ? "sel" : "", tabIndex: 0 }, cells);
     tr.dataset.id = r.id;
     tr.onclick = () => select(r.id);
     tr.ondblclick = () => { select(r.id); run("terminal"); };
-    tr.onkeydown = (e) => { if (e.key === "Enter") run("terminal"); if (e.key === "Delete") run("delete"); };
-    tr.oncontextmenu = (e) => { e.preventDefault(); select(r.id); openMenu(e.clientX, e.clientY); };
+    tr.onkeydown = (e) => {
+      if (e.key === "Enter") run("terminal");
+      if (e.key === "Delete") run("delete");
+      if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+        e.preventDefault();
+        const b = tr.getBoundingClientRect();
+        tr.oncontextmenu({ preventDefault() {}, clientX: b.left + 40, clientY: b.bottom });
+      }
+    };
+    tr.oncontextmenu = (e) => {
+      e.preventDefault();
+      select(r.id);
+      if (V().menu?.(r, e.clientX, e.clientY)) return; // machines.js: rhyper VM menu
+      openMenu(e.clientX, e.clientY);
+    };
     return tr;
   }
 }
@@ -263,6 +280,8 @@ function rowEl(r, cols) {
 function renderSelection() {
   const has = !!current() && !!V().act;
   $("ctx-tab").hidden = $("ctx-label").hidden = !has;
+  if (!has && $("ctx-tab").classList.contains("active")) switchRibbon("home");
+  else if (has && !$("ribbon-ctx").hidden) buildCtxRibbon();
   const kind = { docker: "CONTAINER", switches: "SWITCH" }[view] || "MACHINE";
   $("ctx-tab").textContent = kind;
   $("ctx-label").textContent = `${kind} TOOLS`;
@@ -284,6 +303,7 @@ function render() {
   renderDetails();
   $("status").textContent = V().status(rows);
   window.rhyperUI?.onRender?.();
+  window.rhyperUI?.afterRender?.();
 }
 
 function select(id) { selected = id; render(); }
@@ -604,6 +624,21 @@ function switchRibbon(name) {
   });
   $("ribbon-home").hidden = name !== "home";
   $("ribbon-view").hidden = name !== "view";
+  $("ribbon-ctx").hidden = name !== "ctx";
+  if (name === "ctx") buildCtxRibbon();
+}
+// the contextual tab: the HOME groups reduced to the actions that apply to the selection
+function buildCtxRibbon() {
+  const groups = [...$("ribbon-home").querySelectorAll(".group")].map((g) => {
+    const bs = [...g.querySelectorAll(".rb[data-act]")].filter((b) => enabled(b.dataset.act) && b.dataset.act !== "new");
+    if (!bs.length) return null;
+    const ng = g.cloneNode(false), nb = el("div", { className: "buttons" });
+    bs.forEach((b) => { const c = b.cloneNode(true); c.disabled = false; c.addEventListener("click", () => run(b.dataset.act)); nb.append(c); });
+    ng.append(nb);
+    const lbl = g.querySelector(".label, .glabel, .group-label"); if (lbl) ng.append(lbl.cloneNode(true));
+    return ng;
+  }).filter(Boolean);
+  $("ribbon-ctx").replaceChildren(...groups);
 }
 
 function toggle(btn, apply) {
@@ -614,7 +649,6 @@ function toggle(btn, apply) {
 
 document.querySelectorAll(".section").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
 document.querySelectorAll(".tab[data-ribbon]").forEach((t) => t.addEventListener("click", () => switchRibbon(t.dataset.ribbon)));
-$("ctx-tab").addEventListener("click", () => switchRibbon("home"));
 $("toggle-pane").addEventListener("click", (e) => toggle(e.currentTarget, (on) => document.body.classList.toggle("no-pane", !on)));
 $("toggle-status").addEventListener("click", (e) => toggle(e.currentTarget, (on) => document.body.classList.toggle("no-status", !on)));
 $("toggle-auto").addEventListener("click", (e) => toggle(e.currentTarget, (on) => { auto = on; }));
@@ -650,7 +684,7 @@ $("win-close").addEventListener("click", () => appWindow.close());
 
 render();
 refresh();
-setInterval(() => { if (auto) refresh(); }, 5000);
+setInterval(() => { if (auto && !window.rhyperUI?.dragging) refresh(); }, 5000);
 
 // Add node dialog
 function openAddNode() {
@@ -821,7 +855,7 @@ function renderDetails() {
     body = el("div", {}, [
       !c.disk ? el("p", { className: "hint", textContent: "This VM has no disk, so it has no checkpoints." })
       : !list.length ? el("p", { className: "hint", textContent: det.cps ? "No checkpoints yet. Create one with Checkpoint in the ribbon while the VM is stopped." : "Loading…" })
-      : el("table", {}, [el("thead", {}, [el("tr", {}, ["NAME", "CREATED", "NOTES", ""].map((h) => el("th", { textContent: h })))]),
+      : el("table", { className: "timeline" }, [el("thead", {}, [el("tr", {}, ["NAME", "CREATED", "NOTES", ""].map((h) => el("th", { textContent: h })))]),
         el("tbody", {}, list.map((cp) => el("tr", {}, [
           el("td", { textContent: cp.name }), el("td", { textContent: cp.created ? new Date(cp.created * 1000).toLocaleString() : "" }),
           el("td", { className: "notes", textContent: cp.notes }),
@@ -831,7 +865,7 @@ function renderDetails() {
             act("Notes", () => { const n = prompt(`Notes for checkpoint ${cp.name}:`, cp.notes); if (n !== null) detCp(r, { op: "notes", checkpoint: cp.name, notes: n }); }),
             act("Delete", () => confirm(`Delete checkpoint ${cp.name}?`) && detCp(r, { op: "delete", checkpoint: cp.name }), r.running),
           ]),
-        ])))]),
+        ]))), el("tfoot", {}, [el("tr", {}, [el("td", { colSpan: 4, textContent: r.running ? "Now (running)" : "Now" })])])]),
       c.disk ? el("p", { className: "hint", textContent: "Checkpoints are full copies of the disk, without a parent chain. Apply and Delete need the VM stopped." }) : "",
     ]);
   }
