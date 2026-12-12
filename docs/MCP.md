@@ -19,12 +19,18 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 |---|---|---|---|
 | `agent` | boolean |  | Inject the rhyper guest agent so vm_exec works (needs kernel + initrd) |
 | `auto_start` | boolean |  | Start when the rhyper daemon starts |
+| `auto_start_delay_s` | integer |  | Seconds to wait before this VM auto-starts |
+| `auto_stop_action` | `"turn_off"`, `"shut_down"` |  | When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk |
 | `boot_order` | array |  | BIOS boot order |
 | `cmdline` | string |  |  |
 | `cpus` | integer |  |  |
+| `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
+| `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `disk` | string |  |  |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
+| `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
 | `initrd` | string |  |  |
 | `kernel` | string |  |  |
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
@@ -34,7 +40,10 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `notes` | string |  |  |
+| `on_guest_crash` | `"reset"`, `"halt"` |  | When the guest triple-faults; default halt (the VM turns off) |
 | `on_guest_reset` | `"reset"`, `"halt"` |  |  |
+| `on_guest_shutdown` | `"reset"`, `"halt"` |  | When the guest powers off; default halt (the VM turns off) |
+| `on_guest_watchdog` | `"reset"`, `"halt"` |  | When the watchdog fires (needs guest_watchdog); default reset. halt turns the VM off |
 | `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
 | `secure_boot` | boolean |  |  |
 | `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
@@ -42,9 +51,14 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `smbios_product` | string |  | SMBIOS product name |
 | `smbios_serial` | string |  | SMBIOS serial number |
 | `smbios_uuid` | string |  | SMBIOS system UUID: a GUID or "random" |
+| `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
+| `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
 | `tpm` | boolean |  |  |
+| `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
+| `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
 | `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
+| `vps_per_socket` | [integer,null] |  | Virtual processors per socket (sockets = cpus / this); null = one socket |
 
 ## `vm_start`
 
@@ -152,10 +166,16 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `auto_start` | boolean |  | Start when the rhyper daemon starts |
+| `auto_start_delay_s` | integer |  | Seconds to wait before this VM auto-starts |
+| `auto_stop_action` | `"turn_off"`, `"shut_down"` |  | When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk |
 | `boot_order` | array |  | BIOS boot order |
 | `cpus` | integer |  |  |
+| `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
+| `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
+| `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
@@ -163,7 +183,10 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `notes` | string |  |  |
+| `on_guest_crash` | `"reset"`, `"halt"` |  | When the guest triple-faults; default halt (the VM turns off) |
 | `on_guest_reset` | `"reset"`, `"halt"` |  |  |
+| `on_guest_shutdown` | `"reset"`, `"halt"` |  | When the guest powers off; default halt (the VM turns off) |
+| `on_guest_watchdog` | `"reset"`, `"halt"` |  | When the watchdog fires (needs guest_watchdog); default reset. halt turns the VM off |
 | `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
 | `secure_boot` | boolean |  |  |
 | `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
@@ -171,9 +194,14 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `smbios_product` | string |  | SMBIOS product name |
 | `smbios_serial` | string |  | SMBIOS serial number |
 | `smbios_uuid` | string |  | SMBIOS system UUID: a GUID or "random" |
+| `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
+| `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
 | `tpm` | boolean |  |  |
+| `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
+| `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
 | `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
+| `vps_per_socket` | [integer,null] |  | Virtual processors per socket (sockets = cpus / this); null = one socket |
 
 ## `switch_create`
 
