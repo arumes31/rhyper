@@ -101,7 +101,7 @@ await click(`#ribbon-ctx .rb[data-act="start"]`);
 check("Start: distro running", await until(() => wslList()[T]?.state === "Running"));
 check("WSL ctx ribbon rebuilds: Stop instead of Start", await until(async () => { await reload(); const a = await ctxActs(); return a.includes("stop") && !a.includes("start"); }, 15000), await ctxActs());
 await js(`select(null)`);
-check("selecting nothing returns to HOME", await until(`document.getElementById('ctx-tab').hidden && !document.getElementById('ribbon-home').hidden && document.getElementById('ribbon-ctx').hidden`, 5000));
+check("selecting nothing returns to HOME", await until(() => js(`document.getElementById('ctx-tab').hidden && !document.getElementById('ribbon-home').hidden && document.getElementById('ribbon-ctx').hidden`), 5000));
 await selectRow(T);
 await sleep(20000);
 check("Start: still running after 20s (keep-alive)", wslList()[T]?.state === "Running");
