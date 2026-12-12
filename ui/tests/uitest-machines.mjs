@@ -136,7 +136,7 @@ try {
   await js(`${menuItem("Clone")}.click()`);
   await until(`!!document.querySelector('#vmmenu .sub li[role=menuitem]')`, 5000);
   const sub = await js(`[...document.querySelectorAll('#vmmenu .sub li[role=menuitem]')].map(l => l.textContent + (l.getAttribute('aria-disabled') === 'true' ? '(off)' : '')).join()`);
-  check("Clone submenu: linked off for a disk VM, full copy on", sub === "Clone (linked)(off),Clone (full copy)", sub);
+  check("Clone submenu: linked off for a disk VM, full copy on", sub === "Clone (linked)(off),Clone (full copy),Clone to node(off)", sub);
   await js(`window.prompt = () => 'uitm-db2'`);
   await js(`[...document.querySelectorAll('#vmmenu .sub li[role=menuitem]')][1].click()`);
   check("full clone listed and selected", await until(`!!${row("uitm-db2")} && selected === 'rhyper:uitm-db2'`, 30000), await js(`document.getElementById('error').textContent`));

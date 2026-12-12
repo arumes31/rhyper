@@ -278,6 +278,7 @@
       const dir = (await rhyper("vm_open_folder", { name: r.name, open: false })).toLowerCase();
       const files = [r.cfg.disk, ...(r.cfg.drives || []).map((d) => d.path)].filter(Boolean);
       if (files.some((f) => f.toLowerCase().startsWith(dir + "\\"))) throw new Error(`${r.name} keeps a disk in its own folder; clone it to the node or use shared storage`);
+      if (r.checkpoints) throw new Error(`${r.name} has checkpoints in its folder, which a move would delete; delete them first or clone instead`);
       await rhyper("vm_create", { ...fullArgs(r), name: r.name, node });
       await rhyper("vm_delete", { name: r.name });
       selected = vmId(r.name, node);
@@ -326,7 +327,7 @@
         sub: async () => [
           { label: "Clone (linked)", disabled: writable, run: () => cloneTo(r, true) },
           { label: "Clone (full copy)", run: () => cloneTo(r, false) },
-          ...online.map((n) => ({ label: `Clone to node ${n.name}`, run: () => cloneTo(r, false, n.name) })),
+          ...(online.length ? online.map((n) => ({ label: `Clone to node ${n.name}`, run: () => cloneTo(r, false, n.name) })) : [{ label: "Clone to node", disabled: true }]),
           ...(writable ? [{ note: "Linked clones need a VM without writable disks" }] : []),
           ...(online.length ? [{ note: "To a node: its files must be at the same paths there" }] : []),
         ],
@@ -506,7 +507,7 @@
   pal.addEventListener("mousedown", (e) => { if (e.target === pal) palClose(); });
   document.addEventListener("keydown", (e) => {
     // Ctrl+K inside a terminal or the VM console belongs to the guest
-    if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "k" && !e.target.closest?.("#term, #vnc")) {
+    if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "k" && !e.target.closest?.("#term, #vnc") && !document.querySelector("dialog[open]")) {
       e.preventDefault();
       pal.hidden ? UI.openPalette() : palClose();
     }
