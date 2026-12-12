@@ -45,7 +45,7 @@ function renderRows() {
     const state = el("td", {}, [el("span", { className: "dot" + (v.running ? " on" : "") }), v.running ? "Running" : "Stopped"]);
     const tr = el("tr", { className: v.name === selected ? "sel" : "", tabIndex: 0 }, [
       name, state, el("td", { textContent: v.kind.toUpperCase() }), el("td", { textContent: v.version }),
-      el("td", { textContent: v.default ? "Yes" : "" }), el("td", { textContent: v.protected ? "Docker Desktop" : "No" }),
+      el("td", { textContent: v.default ? "Yes" : "" }), el("td", { textContent: v.protected ? "Yes" : "No" }),
     ]);
     tr.onclick = () => select(v.name);
     tr.ondblclick = () => run("terminal");
@@ -75,7 +75,7 @@ async function run(act) {
   const v = vms.find((x) => x.name === selected);
   if (!v || !actionEnabled(act)) return;
   if (CONFIRM[act] && !confirm(CONFIRM[act](v.name))) return;
-  if (v.protected && (act === "stop" || act === "restart") && !confirm(`${v.name} runs Docker Desktop's engine. Stop it anyway?`)) return;
+  if (v.name.startsWith("docker-desktop") && (act === "stop" || act === "restart") && !confirm(`${v.name} runs Docker Desktop's engine. Stop it anyway?`)) return;
   $("status").textContent = `${act} ${v.name}…`;
   try {
     if (act === "restart") {

@@ -14,7 +14,7 @@ struct Vm {
     running: bool,
     version: u8,
     default: bool,
-    /// Owned by Docker Desktop: rhyper never deletes it.
+    /// WSL distros are protected: rhyper never deletes them.
     protected: bool,
 }
 
@@ -55,7 +55,7 @@ fn parse_list(s: &str) -> Vec<Vm> {
                 running: state == "Running",
                 version: version.parse().ok()?,
                 default,
-                protected: name.starts_with("docker-desktop"),
+                protected: true,
             })
         })
         .collect()
@@ -98,8 +98,7 @@ async fn wsl_action(name: String, action: String) -> Result<(), String> {
             .map(drop)
             .map_err(|e| format!("wsl.exe: {e}")),
         "default" => wsl(&["--set-default", &vm.name]).map(drop),
-        "delete" if vm.protected => Err(format!("{} belongs to Docker Desktop and cannot be deleted here", vm.name)),
-        "delete" => wsl(&["--unregister", &vm.name]).map(drop),
+        "delete" => Err(format!("{} is a protected WSL distribution and cannot be deleted here", vm.name)),
         _ => Err(format!("unknown action: {action}")),
     }
 }
@@ -125,9 +124,10 @@ mod tests {
         let out = "  NAME              STATE           VERSION\r\n* Ubuntu            Running         2\r\n  docker-desktop    Stopped         2\r\n  Legacy            Stopped         1\r\n";
         let vms = parse_list(out);
         assert_eq!(vms.len(), 3);
-        assert!(vms[0].default && vms[0].running && !vms[0].protected);
+        assert!(vms[0].default && vms[0].running);
+        assert!(vms.iter().all(|v| v.protected));
         assert_eq!(vms[0].name, "Ubuntu");
-        assert!(vms[1].protected && !vms[1].running && !vms[1].default);
+        assert!(!vms[1].running && !vms[1].default);
         assert_eq!(vms[2].version, 1);
     }
 }
