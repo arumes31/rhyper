@@ -38,7 +38,7 @@ const nodeErr = () => js(`document.getElementById('addnode').open && !document.g
 const treeHas = (label) => js(`[...document.querySelectorAll('#tree div span:first-of-type')].some(s => s.textContent === ${JSON.stringify(label)})`);
 
 // the node: a second daemon with its own store and identity, TLS on 127.0.0.1
-const RHYPERD = String.raw`D:\BUILD\rhyper\rhyperd\target\debug\rhyperd.exe`;
+const RHYPERD = process.env.RHYPERD_EXE || String.raw`D:\BUILD\rhyper\rhyperd\target\debug\rhyperd.exe`;
 const nodeHome = mkdtempSync(join(tmpdir(), "rhyper-uinode-"));
 const env = { ...process.env, RHYPER_HOME: join(nodeHome, "vms"), RHYPER_RUNTIME: join(nodeHome, "run") };
 const port = 17000 + Math.floor(Math.random() * 2000);
