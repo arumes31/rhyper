@@ -25,7 +25,8 @@ pub fn tools() -> Value {
             "users": { "type": "array", "description": "more local accounts", "items": { "type": "object", "required": ["name", "password"], "properties": { "name": s, "password": s, "admin": { "type": "boolean" }, "full_name": s } } },
             "domain": { "type": "object", "description": "optional unattended domain join (needs a reachable domain controller)", "required": ["name", "join_user", "join_password"], "properties": { "name": s, "join_user": s, "join_password": s, "ou": s } },
             "domain_users": { "type": "array", "items": s, "description": "DOMAIN\\user accounts added to local Administrators" },
-            "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget package ids; Hyper-V, WSL, Sandbox and Docker Desktop turn on nested_virt" },
+            "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget package ids" },
+            "nested_virt": { "type": "boolean", "default": false, "description": "expose virtualization extensions. OpenVMM on WHP cannot combine it with VMBus (synic), which the network and disks need, so such a VM does not start; Hyper-V, WSL 2, Sandbox and Docker Desktop install but do not run without it" },
             "features": { "type": "array", "items": s, "description": "Windows features before the apps: friendly names (windows_catalog) or raw optional-feature / server-feature names" },
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
@@ -77,7 +78,7 @@ pub const FEATURES: &[(&str, &str, &str)] = &[
     ("iis", "IIS-WebServerRole", "Web-Server"), ("containers", "Containers", "Containers"), ("netfx3", "NetFx3", "NET-Framework-Core"),
     ("sandbox", "Containers-DisposableClientVM", ""), ("openssh-server", "", ""),
 ];
-/// Apps and features that need nested virtualization in the guest.
+/// Apps and features that need nested virtualization in the guest to run (listed by windows_catalog).
 const NESTED: &[&str] = &["docker-desktop", "Docker.DockerDesktop", "hyper-v", "wsl", "sandbox", "Microsoft-Hyper-V-All", "Hyper-V", "VirtualMachinePlatform", "Containers-DisposableClientVM"];
 
 /// Catalog names to winget ids / scripts; a raw id (with a '.') passes through.
@@ -101,8 +102,6 @@ pub fn resolve_features(f: &[String]) -> Result<Vec<(String, String)>, String> {
         Ok((x.clone(), x.clone()))
     }).collect()
 }
-
-pub fn needs_nested(apps: &[String], features: &[String]) -> bool { apps.iter().chain(features).any(|x| NESTED.iter().any(|n| n.eq_ignore_ascii_case(x))) }
 
 pub fn catalog() -> Value {
     json!({ "apps": APPS.iter().map(|(n, ids)| json!({ "name": n, "installs": ids })).collect::<Vec<_>>(),
@@ -129,7 +128,6 @@ pub struct Opts {
     pub features: Vec<(String, String)>,
 }
 
-fn strs_of(a: &Value, k: &str) -> Vec<String> { a.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default() }
 
 fn opts(a: &Value, vm: &str) -> Result<Opts, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
@@ -565,7 +563,8 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             drives: vec![dvd(&iso), dvd(&media)],
             port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
             notes: "unattended Windows install (vm_install_windows)".into(),
-            nested_virt: needs_nested(&strs_of(a, "apps"), &strs_of(a, "features")),
+            // not derived from the apps: OpenVMM on WHP refuses VMBus with nested virtualization, so the VM would not start
+            nested_virt: a.get("nested_virt").and_then(Value::as_bool).unwrap_or(false),
             ..Default::default()
         };
         store.create(VmConfig { name: name.clone(), agent: true, cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 8192) as u32, disk: Some(disk), settings, ..Default::default() })
@@ -680,7 +679,6 @@ mod tests {
         assert!(o2.apps.contains(&"Microsoft.VCRedist.2015+.x86".into()) && o2.apps.contains(&"script:claude-cli".into()));
         let s = setup_ps1(&o2, "setup");
         assert!(s.contains("$Features = @('TelnetClient|Telnet-Client','Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform|Microsoft-Windows-Subsystem-Linux','Foo-Bar|Foo-Bar')"), "{}", &s[..600]);
-        assert!(needs_nested(&["docker-desktop".into()], &[]) && needs_nested(&[], &["Hyper-V".into()]) && !needs_nested(&["7zip".into()], &["telnet".into()]));
     }
     #[test]
     fn script_parses() {
