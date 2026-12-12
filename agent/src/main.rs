@@ -1,8 +1,11 @@
-//! rhyper guest agent: runs inside a VM, executes commands signed with the host key.
-//! Transport: a serial port (default /dev/ttyS1), one JSON object per line.
+//! rhyper guest agent: runs inside a VM, executes commands signed with the VM's host key.
+//! Transport: a serial port (default /dev/ttyS1 on Linux, COM2 on Windows), one JSON object per line.
+//! `tcp:HOST:PORT` instead of a port connects out over TCP (for tests on the host).
 //! Request:  {"msg": "<json text>", "sig": "<hex ed25519 signature of msg>"}
-//!   msg:    {"n": <counter, strictly increasing>, "op": "ping" | "exec", "sh": "<shell command>"}
+//!   msg:    {"n": <counter, strictly increasing>, "op": "ping" | "exec" | "info", "sh": "<command>",
+//!            "shell": "cmd" (Windows only, optional; default PowerShell)}
 //! Response: {"n": <counter>, "ok": bool, "code": <exit code>, "out": "...", "err": "..."}
+//! `info` (Windows only) returns guest details as JSON text in `out`.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::Deserialize;
@@ -21,7 +24,13 @@ struct Msg {
     op: String,
     #[serde(default)]
     sh: String,
+    #[serde(default)]
+    #[cfg_attr(unix, allow(dead_code))] // Windows only
+    shell: String,
 }
+
+#[cfg(windows)]
+mod windows;
 
 fn hex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
@@ -50,21 +59,93 @@ fn claimed_n(line: &str) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
+fn command(msg: &Msg) -> std::process::Command {
+    let mut c = std::process::Command::new("/bin/sh");
+    c.args(["-c", &msg.sh]);
+    c
+}
+#[cfg(windows)]
+use windows::command;
+
+fn output(n: u64, c: std::io::Result<std::process::Output>) -> Value {
+    match c {
+        Ok(o) => json!({
+            "n": n, "ok": true, "code": o.status.code().unwrap_or(-1),
+            "out": String::from_utf8_lossy(&o.stdout), "err": String::from_utf8_lossy(&o.stderr),
+        }),
+        Err(e) => json!({ "n": n, "ok": false, "code": -1, "out": "", "err": e.to_string() }),
+    }
+}
+
 fn run(msg: &Msg) -> Value {
     match msg.op.as_str() {
-        "ping" => json!({ "n": msg.n, "ok": true, "code": 0, "out": concat!("rhyper-agent ", env!("CARGO_PKG_VERSION")), "err": "" }),
-        "exec" => match std::process::Command::new("/bin/sh").args(["-c", &msg.sh]).output() {
-            Ok(o) => json!({
-                "n": msg.n, "ok": true, "code": o.status.code().unwrap_or(-1),
-                "out": String::from_utf8_lossy(&o.stdout), "err": String::from_utf8_lossy(&o.stderr),
-            }),
-            Err(e) => json!({ "n": msg.n, "ok": false, "code": -1, "out": "", "err": e.to_string() }),
-        },
+        "ping" => json!({ "n": msg.n, "ok": true, "code": 0, "out": format!("rhyper-agent {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS), "err": "" }),
+        "exec" => output(msg.n, command(msg).output()),
+        #[cfg(windows)]
+        "info" => output(msg.n, windows::info().output()),
         op => json!({ "n": msg.n, "ok": false, "code": -1, "out": "", "err": format!("unknown op {op}") }),
     }
 }
 
+/// Answers requests until the port closes.
+fn serve(input: impl BufRead, mut out: impl Write, key: &VerifyingKey) {
+    let mut last = 0u64;
+    for line in input.lines().map_while(Result::ok) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let reply = match check(line, key, last) {
+            Ok(msg) => {
+                last = msg.n;
+                run(&msg)
+            }
+            Err(e) => {
+                log(&format!("refused request: {e}"));
+                json!({ "n": claimed_n(line), "ok": false, "code": -1, "out": "", "err": e })
+            }
+        };
+        let _ = writeln!(out, "{reply}");
+        let _ = out.flush();
+    }
+}
+
+fn load_key(path: &str) -> Result<VerifyingKey, String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .and_then(|b| VerifyingKey::from_bytes(&b).ok())
+        .ok_or_else(|| format!("no valid host key at {path}"))
+}
+
+/// Opens the port (retrying until it exists) and serves it; returns when it closes.
+fn agent(dev: &str, key: &VerifyingKey) {
+    if let Some(addr) = dev.strip_prefix("tcp:") {
+        let s = std::net::TcpStream::connect(addr).unwrap_or_else(|e| {
+            log(&format!("{addr}: {e}"));
+            std::process::exit(1)
+        });
+        let out = s.try_clone().expect("clone socket");
+        return serve(BufReader::new(s), out, key);
+    }
+    // the device appears once /dev is mounted by the distro's init
+    let port = loop {
+        match std::fs::OpenOptions::new().read(true).write(true).open(dev) {
+            Ok(f) => break f,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+    };
+    make_raw(&port);
+    log(&format!("{} listening on {dev}", env!("CARGO_PKG_VERSION")));
+    let out = port.try_clone().expect("clone serial handle");
+    #[cfg(windows)]
+    let port = windows::Waiting(port);
+    serve(BufReader::new(port), out, key);
+}
+
 /// Raw mode: no echo, no CR/LF translation, so the line protocol passes through unchanged.
+#[cfg(unix)]
 fn make_raw(f: &std::fs::File) {
     use std::os::unix::io::AsRawFd;
     unsafe {
@@ -78,53 +159,36 @@ fn make_raw(f: &std::fs::File) {
     }
 }
 
+#[cfg(windows)]
+use windows::{log, make_raw};
+
 /// Status goes to the kernel log, which the host sees on the VM's serial console.
+#[cfg(unix)]
 fn log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
         let _ = f.write_all(format!("rhyper-agent: {msg}\n").as_bytes()); // one write = one kernel log record
     }
 }
 
+#[cfg(unix)]
+const DEFAULTS: (&str, &str) = ("/dev/ttyS1", "/rhyper/host.pub");
+#[cfg(windows)]
+const DEFAULTS: (&str, &str) = (windows::PORT, windows::KEY);
+
 fn main() {
-    let dev = std::env::args().nth(1).unwrap_or_else(|| "/dev/ttyS1".into());
-    let key_path = std::env::args().nth(2).unwrap_or_else(|| "/rhyper/host.pub".into());
-    let key = std::fs::read(&key_path)
-        .ok()
-        .and_then(|b| <[u8; 32]>::try_from(b).ok())
-        .and_then(|b| VerifyingKey::from_bytes(&b).ok())
-        .unwrap_or_else(|| {
-            eprintln!("rhyper-agent: no valid host key at {key_path}");
-            std::process::exit(1)
-        });
-    // the device appears once /dev is mounted by the distro's init
-    let port = loop {
-        match std::fs::OpenOptions::new().read(true).write(true).open(&dev) {
-            Ok(f) => break f,
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
-        }
-    };
-    make_raw(&port);
-    log(&format!("{} listening on {dev}", env!("CARGO_PKG_VERSION")));
-    let mut out = port.try_clone().expect("clone serial handle");
-    let mut last = 0u64;
-    for line in BufReader::new(port).lines().map_while(Result::ok) {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let reply = match check(line, &key, last) {
-            Ok(msg) => {
-                last = msg.n;
-                run(&msg)
-            }
-            Err(e) => {
-                log(&format!("refused request: {e}"));
-                json!({ "n": claimed_n(line), "ok": false, "code": -1, "out": "", "err": e })
-            }
-        };
-        let _ = writeln!(out, "{reply}");
-        let _ = out.flush();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "service") {
+        return windows::service();
     }
+    args.resize(2, String::new());
+    let dev = if args[0].is_empty() { DEFAULTS.0 } else { &args[0] };
+    let key_path = if args[1].is_empty() { DEFAULTS.1 } else { &args[1] };
+    let key = load_key(key_path).unwrap_or_else(|e| {
+        eprintln!("rhyper-agent: {e}");
+        std::process::exit(1)
+    });
+    agent(dev, &key);
 }
 
 #[cfg(test)]
@@ -156,8 +220,33 @@ mod tests {
     }
 
     #[test]
+    fn serve_answers_signed_requests_and_refuses_replays() {
+        let host = SigningKey::from_bytes(&[7; 32]);
+        let input = [signed(&host, r#"{"n":3,"op":"ping"}"#), signed(&host, r#"{"n":3,"op":"ping"}"#), signed(&host, r#"{"n":4,"op":"bogus"}"#)].join("\n");
+        let mut out = Vec::new();
+        serve(input.as_bytes(), &mut out, &host.verifying_key());
+        let r: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(r.len(), 3);
+        assert!(r[0]["ok"] == true && r[0]["out"].as_str().unwrap().starts_with("rhyper-agent ") && r[0]["n"] == 3);
+        assert!(r[1]["ok"] == false && r[1]["err"].as_str().unwrap().contains("replayed"));
+        assert!(r[2]["ok"] == false && r[2]["err"].as_str().unwrap().contains("unknown op"));
+    }
+
+    #[test]
+    fn install_files_match_the_agent() {
+        let (ps, sh, unit) = (include_str!("../install/install.ps1"), include_str!("../install/install.sh"), include_str!("../install/rhyper-agent.service"));
+        #[cfg(windows)]
+        assert!(ps.contains(&format!("-Name {} -DisplayName '{}'", windows::SERVICE_NAME, windows::DISPLAY_NAME)) && ps.contains(windows::KEY.rsplit('\\').next().unwrap()));
+        assert!(ps.contains("-StartupType Automatic") && ps.contains("'\"{0}\" service'") && !ps.contains("-Credential"), "LocalSystem, automatic, service mode");
+        assert!(sh.starts_with("#!/bin/sh") && sh.contains("set -e") && sh.contains("systemctl enable --now rhyper-agent.service"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/rhyper-agent /dev/ttyS1 /etc/rhyper/agent.pub") && unit.contains("WantedBy=multi-user.target"));
+        for f in [ps, sh] { assert!(f.contains("agent.pub") && !f.to_lowercase().contains("private")); }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn exec_reports_output_and_exit_code() {
-        let r = run(&Msg { n: 1, op: "exec".into(), sh: "echo out; echo err >&2; exit 3".into() });
+        let r = run(&Msg { n: 1, op: "exec".into(), sh: "echo out; echo err >&2; exit 3".into(), shell: String::new() });
         assert_eq!((r["out"].as_str(), r["err"].as_str(), r["code"].as_i64()), (Some("out\n"), Some("err\n"), Some(3)));
     }
 }

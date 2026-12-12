@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# static CRT: Windows Server has no VC++ runtime (vcruntime140.dll) for the agent service
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -59,13 +59,23 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   and other clients: `vm_list`, `vm_create`, `vm_start`, `vm_stop`, `vm_delete`, `vm_serial`; it
   relays to the daemon and starts it if needed, so VMs outlive any client. The desktop app uses the
   same daemon. VMs stop when the daemon stops (until rhyperd uses OpenVMM's RPC control).
-- **Guest agent** (`agent/`): a static Linux binary. `vm_create` with `agent: true` appends it, the
-  host public key and a `/dev/null` node to the VM's initrd and boots `rdinit=/rhyper/init`, which
-  starts the agent and then the distro's own init. The agent listens on the VM's second serial port
-  (OpenVMM `--com2`, on a 127.0.0.1 port) and runs only commands signed with the per-user host
-  Ed25519 key (`%LOCALAPPDATA%\rhyper\host_key`), with a strictly increasing counter against replay.
-  MCP `vm_exec` runs a shell command in the guest and returns exit code, stdout and stderr.
-  Build: `docker run --rm -v "<repo>/agent:/src" -w /src rust:1-alpine sh -c "apk add musl-dev && cargo build --release"`.
+- **Guest agent** (`agent/`): a static Linux binary and a Windows service from the same crate. It
+  listens on the VM's second serial port (OpenVMM `--com2`, on a 127.0.0.1 port; COM1 stays the
+  console) and runs only commands signed with the VM's Ed25519 key (`<vm dir>\agent.key`,
+  DPAPI-protected; only the public half goes into the guest), with a strictly increasing counter
+  against replay. VMs created before per-VM keys keep using the per-user host key
+  (`%LOCALAPPDATA%\rhyper\host_key`). MCP `vm_exec` runs a command in the guest (`/bin/sh` on Linux,
+  PowerShell or `cmd` on Windows) and returns exit code, stdout and stderr.
+  - Linux direct boot: `vm_create` with `agent: true` appends the agent, the public key and a
+    `/dev/null` node to the VM's initrd and boots `rdinit=/rhyper/init`, which starts the agent and
+    then the distro's own init.
+  - Disk-installed Windows and Linux guests: `vm_agent_install` with method `media` attaches an ISO
+    (agent, `agent.pub`, `install.ps1` or `install.sh` + `rhyper-agent.service`) as a read-only DVD,
+    or with method `ssh` copies and installs it through the VM's port forward to guest port 22. The
+    Windows agent runs as the service "rhyper Guest Agent" (`rhyper-agent`, automatic, LocalSystem)
+    and reads `C:\ProgramData\rhyper\agent.pub`; the Linux one as `rhyper-agent.service` with
+    `/etc/rhyper/agent.pub`. Both key folders are writable by administrators/root only.
+  Build: see `CONTRIBUTING.md`.
   Windows guests: `vm_exec` with `user` and `password` runs the command over SSH (OpenSSH Server in
   the guest, reached through a `port_forwards` entry to guest port 22; the password is used for that
   call only, passed to the host's `ssh.exe` through `SSH_ASKPASS`, never stored).
@@ -93,7 +103,8 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
 cd rhyperd; cargo test          # MCP end-to-end: create, boot Linux to a shell, VM survives the
                                 # MCP client, wrong token rejected, stop, delete; guest agent exec;
                                 # a second daemon as TLS node (impostor cert and wrong token refused)
-cd agent; cargo test            # (in rust:1-alpine) signature, tamper and replay checks
+cd agent; cargo test            # (in rust:1-alpine, and with --target x86_64-pc-windows-msvc)
+                                # signature, tamper and replay checks; PowerShell/cmd exec, info
 cd ui/src-tauri; cargo test     # parsers, UTF-8 terminal stream splitting
 ```
 
@@ -172,6 +183,28 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   on) and `host_diagnostics` (a support zip with secrets left out or redacted). The daemon logs to
   `daemon.log` in its runtime folder; logs rotate at 10 MB and keep 3 old files. VM events go to the
   Windows Application log under source "rhyper". Tokens and keys at rest are protected with DPAPI.
+- **Unattended Windows:** `vm_install_windows` creates and starts a Windows 11 VM (UEFI, Secure Boot
+  with the windows template, TPM, NAT, VNC) that installs from an ISO with a generated
+  `autounattend.xml`: GPT layout, edition picked from the ISO's `install.wim`, local admin and
+  `users`, optional domain join (needs a reachable domain controller). `C:\rhyper\setup.ps1` then
+  enables OpenSSH Server (port 22, optional `ssh_port_forward`), installs winget `apps`, runs
+  `tailscale up` with `tailscale_authkey`, runs Windows Update until none are left (resuming after
+  reboots), prints `RHYPER-SETUP-DONE` or `RHYPER-SETUP-FAILED: <reason>` on COM1 and shuts down.
+  `vm_install_status` reports the phase from the serial log. `apps` take catalog names
+  (`windows_catalog`: 7zip, vscode, vcredist-all, docker-desktop, claude-cli, codex-cli, ...) or
+  winget ids; without winget (Server 2019/2022 when the bootstrap fails) ids install from their
+  winget-pkgs manifest; FortiClient VPN (not in winget) comes from Fortinet's signed
+  installer, claude-cli and codex-cli from their official install scripts. `features` (telnet, hyper-v, wsl, iis, containers, netfx3, sandbox, or raw
+  names) are enabled first, with `Enable-WindowsOptionalFeature` on clients and
+  `Install-WindowsFeature` on Server; Hyper-V, WSL, Sandbox and Docker Desktop turn on
+  `nested_virt`. `vm_install_apps` runs the same installer on a running VM over SSH. Server ISOs
+  default to Standard (Desktop Experience); `tpm: false` for Server 2019. The guest agent is installed from the answer media, so `vm_exec`
+  and `vm_guest_info` work once setup reaches its SSH phase. Measured on this host: Server
+  2019/2022/2025 eval ISOs install in 7-35 min and finish all updates in 84-105 min. Security: the answer media (an ISO
+  built with Windows' IMAPI2FS) holds the passwords and Tailscale key, so it stays in
+  `<vm>\install\` with an ACL for the current user only, and is deleted once setup is done
+  (`vm_install_status`) or with the VM; passwords are never written to `vm.json` or logs. Inside the
+  guest, autologon (and its stored password) is turned off when setup ends.
 - **WSL over MCP:** `wsl_list`, `wsl_action` (start, stop, set_default, shutdown), `wsl_online`,
   `wsl_install`. Distros are never deleted, and Docker Desktop's distros are never stopped.
   Local only.

@@ -2,6 +2,7 @@
 //! `rhyperd mcp` and the desktop app talk to it.
 
 pub mod agent;
+pub mod agent_media;
 pub mod daemon;
 pub mod dhcp;
 pub mod disk;
@@ -12,6 +13,7 @@ pub mod screen;
 pub mod secret;
 pub mod switch;
 pub mod vm;
+pub mod windows;
 pub mod wsl;
 
 use std::path::PathBuf;

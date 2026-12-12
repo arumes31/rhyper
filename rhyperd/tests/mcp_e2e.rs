@@ -83,7 +83,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -165,6 +165,12 @@ fn guest_agent_exec_over_mcp() {
     let (t, err) = m.tool("vm_create", json!({ "name": "ag", "memory_mb": 512, "kernel": k, "initrd": i, "agent": true }));
     assert!(!err, "{t}");
     assert!(home.join("vms").join("ag").join("initrd.rhyper").exists());
+    assert!(home.join("vms").join("ag").join("agent.key").exists(), "per-VM agent key");
+    // disk-booted VMs take the agent on COM2 (installed in the guest), so COM2 cannot be the UEFI console
+    let (t, err) = m.tool("vm_create", json!({ "name": "fw", "disk_size_gb": 1, "agent": true }));
+    assert!(!err && home.join("vms").join("fw").join("agent.key").exists(), "{t}");
+    assert!(m.tool("vm_create", json!({ "name": "fw2", "disk_size_gb": 1, "agent": true, "uefi_console": "com2" })).0.contains("COM2"));
+    assert!(m.tool("vm_agent_install", json!({ "name": "ag", "os": "linux", "method": "media" })).0.contains("vm_create agent: true"));
     assert!(!m.tool("vm_create", json!({ "name": "plain", "memory_mb": 512, "kernel": k, "initrd": i })).1);
 
     assert!(m.tool("vm_exec", json!({ "name": "ag", "command": "true" })).0.contains("not running"));
@@ -892,6 +898,85 @@ fn host_settings_memory_check_and_vm_dir() {
     assert!(!m.tool("vm_delete", json!({ "name": "big" })).1);
     assert!(!alt.join("big").exists());
     assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+}
+
+/// A Windows ISO: RHYPER_WIN_ISO, else Win11*.iso / *windows_11*.iso in Downloads.
+fn windows_iso() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("RHYPER_WIN_ISO") { return Some(p.into()); }
+    let dl = Path::new(&std::env::var_os("USERPROFILE")?).join("Downloads");
+    std::fs::read_dir(dl).ok()?.flatten().map(|e| e.path()).find(|p| {
+        let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+        n.ends_with(".iso") && (n.starts_with("win11") || n.contains("windows_11"))
+    })
+}
+
+/// vm_install_windows without starting: the answer media holds autounattend.xml and is readable by this user only.
+#[test]
+fn windows_install_media() {
+    let Some(iso) = windows_iso() else { eprintln!("skipped: no Windows ISO"); return; };
+    let home = std::env::temp_dir().join(format!("rhyperd-win-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (t, err) = m.tool("vm_install_windows", json!({ "name": "w", "iso": iso, "admin_user": "admin", "admin_password": "Secr3t-pw!", "disk_size_gb": 1,
+        "users": [{ "name": "bob", "password": "Bob-pw-1" }], "apps": ["Tailscale.Tailscale"], "ssh_port_forward": 2299, "start": false }));
+    assert!(!err, "{t}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    let vm = &l[0]["vm"];
+    assert!(!vm.to_string().contains("Secr3t") && !vm.to_string().contains("Bob-pw"), "no secrets in the config");
+    assert_eq!(vm["port_forwards"][0], "tcp::2299-:22");
+    assert!(vm["agent"] == true && vm["secure_boot"] == true && vm["tpm"] == true && vm["secure_boot_template"] == "windows");
+    let media = vm["drives"][1]["path"].as_str().unwrap().to_string();
+    assert!(media.ends_with("answers.iso"), "{media}");
+    let check = "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $a = (Get-Acl $env:M).Access; \
+        if ($a.Count -ne 1 -or $a[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $sid) { throw 'acl' }; \
+        $d = (Mount-DiskImage -ImagePath $env:M -PassThru -StorageType ISO | Get-Volume).DriveLetter; \
+        try { $x = Get-Content \"${d}:\\autounattend.xml\" -Raw; if ($x -notmatch 'bob' -or -not (Test-Path \"${d}:\\rhyper-setup.ps1\") -or -not (Test-Path \"${d}:\\rhyper-agent\\rhyper-agent.exe\")) { throw 'content' } } finally { Dismount-DiskImage -ImagePath $env:M | Out-Null }";
+    let o = Command::new("powershell.exe").args(["-NoProfile", "-Command", check]).env("M", &media).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!m.tool("vm_delete", json!({ "name": "w" })).1);
+    assert!(!Path::new(&media).exists(), "the media goes with the VM");
+}
+
+/// A disk-installed (UEFI-booted) Linux guest: an Ubuntu cloud image (RHYPER_TEST_LINUX_DISK, e.g.
+/// noble-server-cloudimg-amd64.img) with a cloud-init seed; vm_agent_install over SSH, then vm_exec over COM2.
+#[test]
+fn agent_install_in_disk_linux_guest() {
+    let Ok(img) = std::env::var("RHYPER_TEST_LINUX_DISK") else { eprintln!("skipped: set RHYPER_TEST_LINUX_DISK"); return };
+    if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-diskagent-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    std::fs::create_dir_all(&home).unwrap();
+    let seed = home.join("seed.iso");
+    let user_data = "#cloud-config\npassword: rhyper-test\nchpasswd: { expire: false }\nssh_pwauth: true\n";
+    rhyperd::agent_media::build_iso(&[("user-data".into(), user_data.into()), ("meta-data".into(), b"instance-id: rhyper-dl\n".to_vec())], &seed, "cidata").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut m = Mcp::start(&home);
+    let (t, err) = m.tool("vm_create", json!({ "name": "dl", "cpus": 2, "memory_mb": 4096, "disk": img, "agent": true, "network": true,
+        "port_forwards": [format!("tcp::{port}-:22")], "drives": [{ "path": seed, "dvd": true, "read_only": true }] }));
+    assert!(!err, "{t}");
+    assert!(home.join("vms").join("dl").join("agent.key").exists(), "per-VM key");
+    let (t, err) = m.tool("vm_start", json!({ "name": "dl", "force": true }));
+    assert!(!err, "{t}");
+    // cloud-init sets the password on first boot; retry until SSH takes it
+    let end = Instant::now() + Duration::from_secs(600);
+    let (t, err) = loop {
+        let r = m.tool("vm_agent_install", json!({ "name": "dl", "os": "linux", "method": "ssh", "ssh_user": "ubuntu", "ssh_password": "rhyper-test" }));
+        if !r.1 || Instant::now() > end { break r; }
+        std::thread::sleep(Duration::from_secs(10));
+    };
+    assert!(!err && t.contains("it answers"), "{t}\n{}", m.tool("vm_serial", json!({ "name": "dl", "lines": 40 })).0);
+    assert!(!std::fs::read_to_string(home.join("vms").join("dl").join("vm.json")).unwrap().contains("rhyper-test"), "password not stored");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "dl", "command": "cat /proc/cmdline; id -u; systemctl is-active rhyper-agent" }));
+    let r: Value = serde_json::from_str(&t).unwrap_or_else(|_| panic!("{t}"));
+    let out = r["stdout"].as_str().unwrap();
+    assert!(!err && !out.contains("rdinit=/rhyper/init") && out.contains("\n0\nactive"), "{out}");
+    let (t, err) = m.tool("vm_guest_info", json!({ "name": "dl" }));
+    assert!(!err && t.contains("Ubuntu"), "{t}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == "dl").unwrap()["agent_connected"], true);
+    // the serial console stays on COM1
+    assert!(m.tool("vm_serial", json!({ "name": "dl", "lines": 400 })).0.contains("Ubuntu"));
+    assert!(!m.tool("vm_stop", json!({ "name": "dl" })).1);
 }
 
 #[test]
