@@ -95,6 +95,9 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   **New disk** and **Convert disk**, with **Inspect source**.
 - **Switches:** `switch_rename` (the VMs on the switch must be stopped). In the app: a **Virtual
   switches** section with New switch and Delete, and a switch select in VM **Settings**.
+- **Switch DHCP:** `nat` and `internal` switches get a DHCP server in `rhyperd` (`.100`-`.199`, gateway
+  and DNS at `.1`, a static MAC keeps its address). `vm_list` returns each running VM's IPv4 `ips`, from
+  the agent or the leases. Duplicate static MACs and port forwards to busy host ports are refused.
 - **VM identity:** `smbios_manufacturer`, `smbios_product`, `smbios_serial` and `smbios_uuid` (a GUID or
   `random`); BIOS VMs take only serial and UUID. `vm_guest_info` returns the guest's OS, kernel,
   hostname and uptime through the agent.

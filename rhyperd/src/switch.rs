@@ -200,6 +200,7 @@ pub fn create(name: &str, kind: &str, subnet: Option<String>, adapter: Option<St
     }
     all.push(s.clone());
     save(&all)?;
+    crate::dhcp::ensure(&s);
     Ok(s)
 }
 
@@ -208,6 +209,7 @@ pub fn delete(name: &str, in_use_by: Vec<String>) -> Result<(), String> {
     if !in_use_by.is_empty() { return Err(format!("switch {name} is used by {}", in_use_by.join(", "))); }
     if s.kind == "nat" { nat_down(&s); }
     if hns_ids()?.contains(&s.id) { hns_delete(&s.id)?; }
+    crate::dhcp::forget(&s.id);
     save(&list().into_iter().filter(|x| x.name != name).collect::<Vec<_>>())
 }
 
@@ -231,6 +233,7 @@ pub fn ensure_all() {
     for s in list() {
         if !ids.contains(&s.id) { let _ = hns_create(&s); }
         if s.kind == "nat" { let _ = nat_up(&s); }
+        crate::dhcp::ensure(&s);
     }
 }
 

@@ -143,7 +143,7 @@ fn create_boot_stop_delete_over_mcp() {
 
 #[test]
 fn guest_agent_exec_over_mcp() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = std::env::var_os("RHYPER_AGENT").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"));
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-agent-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -331,7 +331,7 @@ fn wsl_tools() {
 /// Disks in other formats: a VMDK made from a raw image is converted at vm_create and its bytes reach the guest.
 #[test]
 fn foreign_disk_formats() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = std::env::var_os("RHYPER_AGENT").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"));
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-disk-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -411,7 +411,7 @@ fn sig_file(path: &Path, sig: &[u8; 16]) {
 /// Hyper-V-style settings: validation, OpenVMM mapping (checked in running guests), auto-start.
 #[test]
 fn vm_settings() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = std::env::var_os("RHYPER_AGENT").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"));
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-settings-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -526,7 +526,7 @@ impl Drop for SwitchGuard {
 /// Hyper-V-style virtual switches on HNS: private, internal and NAT, with real traffic between guests and host.
 #[test]
 fn virtual_switches() {
-    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    let agent = std::env::var_os("RHYPER_AGENT").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent"));
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-switch-{}", std::process::id()));
     let _guard = DaemonGuard(home.clone());
@@ -571,6 +571,8 @@ fn virtual_switches() {
     };
     assert!(m.tool("vm_create", json!({ "name": "bad", "kernel": k, "switch": "nope" })).0.contains("unknown switch"));
     vm(&mut m, "va", &p, "00-15-5D-77-00-02");
+    let (t, err) = m.tool("vm_create", json!({ "name": "vdup", "kernel": k, "switch": p, "mac": "00-15-5d-77-00-02" }));
+    assert!(err && t.contains("already used by VM va"), "duplicate MAC is refused: {t}");
     vm(&mut m, "vb", &p, "00-15-5D-77-00-03");
     vm(&mut m, "vi", &i, "00-15-5D-77-01-0A");
     let exec = |m: &mut Mcp, name: &str, cmd: &str| {
@@ -616,12 +618,42 @@ fn virtual_switches() {
     // nat: the VM reaches its gateway (the host) and through WinNAT the internet
     mk(&mut m, &n, "nat", Some("192.168.232.0/24"));
     vm(&mut m, "vn", &n, "00-15-5D-77-02-0B");
-    let (err, out, code) = exec(&mut m, "vn", &format!("{}ip route add default via 192.168.232.1; ping -c 2 -W 2 192.168.232.1 && ping -c 2 -W 3 1.1.1.1", up("192.168.232.10")));
-    assert!(!err && code == 0, "nat switch: gateway and internet: {out}");
+    // a lease from rhyperd's DHCP server (.100-.199, gateway .1), then the gateway and through WinNAT the internet
+    let dhcp = "for i in $(seq 50); do [ -e /sys/class/net/eth0 ] && break; sleep 0.2; done; ip link set eth0 up; mkdir -p /tmp; \
+        printf '#!/bin/sh\\n[ \"$1\" = bound ] && ip addr add $ip/24 dev $interface && ip route add default via 192.168.232.1\\nexit 0\\n' > /tmp/dh.sh; chmod +x /tmp/dh.sh; \
+        udhcpc -i eth0 -n -q -t 10 -s /tmp/dh.sh && ping -c 2 -W 2 192.168.232.1 && ping -c 2 -W 3 1.1.1.1";
+    let (err, out, code) = exec(&mut m, "vn", dhcp);
+    assert!(!err && code == 0, "nat switch: DHCP lease, gateway and internet: {out}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    let ips = l[0]["ips"].as_array().unwrap();
+    assert!(ips.iter().any(|ip| ip.as_str().unwrap().strip_prefix("192.168.232.").and_then(|h| h.parse::<u8>().ok()).is_some_and(|h| (100..200).contains(&h))), "vm_list shows the leased IP: {l}");
     assert!(!m.tool("vm_stop", json!({ "name": "vn" })).1);
     assert!(!m.tool("vm_delete", json!({ "name": "vn" })).1);
     let (t, err) = m.tool("switch_delete", json!({ "name": n }));
     assert!(!err, "{t}");
+}
+
+#[test]
+fn port_forward_conflicts() {
+    if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: test kernel not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-ports-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let k = format!(r"{PKG}\vmlinux");
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let (t, err) = m.tool("vm_create", json!({ "name": "pf", "kernel": k, "network": true, "port_forwards": [format!("tcp::{port}-:22")] }));
+    assert!(err && t.contains("already in use"), "create refuses a bound port: {t}");
+    drop(busy);
+    let (t, err) = m.tool("vm_create", json!({ "name": "pf", "kernel": k, "network": true, "port_forwards": [format!("tcp::{port}-:22")] }));
+    assert!(!err, "{t}");
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (t, err) = m.tool("vm_start", json!({ "name": "pf" }));
+    assert!(err && t.contains("already in use"), "start refuses a bound port: {t}");
+    let (t, err) = m.tool("vm_configure", json!({ "name": "pf", "network": true, "port_forwards": [format!("tcp::{port}-:22")] }));
+    assert!(err && t.contains("already in use"), "configure refuses a bound port: {t}");
+    drop(busy);
+    assert!(!m.tool("vm_delete", json!({ "name": "pf" })).1);
 }
 
 #[test]

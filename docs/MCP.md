@@ -5,7 +5,7 @@ Regenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.
 
 ## `vm_list`
 
-List rhyper VMs with their configuration and running state.
+List rhyper VMs with their configuration, running state and guest IPv4 addresses (ips: from the agent when connected, else DHCP leases of rhyper switches).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|

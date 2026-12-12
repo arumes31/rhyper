@@ -61,7 +61,7 @@ fn settings_schema(name: &Value) -> Value {
 fn vm_tools(name: &Value) -> Value {
     let fmt = json!({ "type": "string", "enum": crate::disk::FORMATS.map(|(n, _)| n), "default": "vhd" });
     json!([
-        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "vm_list", "description": "List rhyper VMs with their configuration, running state and guest IPv4 addresses (ips: from the agent when connected, else DHCP leases of rhyper switches).", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_create", "description": "Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
@@ -115,7 +115,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     let name = || s("name").ok_or_else(|| "missing argument: name".to_string());
     match tool {
-        "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| json!({ "paused": r && crate::vm::paused(&vm.name), "vm": vm, "running": r })).collect::<Vec<_>>()).unwrap()),
+        "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| json!({ "paused": r && crate::vm::paused(&vm.name), "ips": if r { store.guest_ips(&vm) } else { vec![] }, "vm": vm, "running": r })).collect::<Vec<_>>()).unwrap()),
         "vm_create" => {
             let vm = VmConfig {
                 name: name()?,

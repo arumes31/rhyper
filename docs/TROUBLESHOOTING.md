@@ -52,9 +52,15 @@ set `RHYPER_QEMU_IMG` to its full path.
 
 - Only one `internal` or `nat` switch per host for now: HNS layers them on one vmswitch, so
   `switch_create` refuses a second one ("only one internal or nat switch per host for now").
-- `nat` switches have no DHCP for rhyper VMs (HNS's DHCP serves only HNS endpoints, not the raw
-  switch ports OpenVMM uses). Give the guest a static IP in the switch subnet with the gateway at
-  `.1` of that subnet, and a DNS server.
+- `nat` and `internal` switches get a DHCP server from `rhyperd` (HNS's own DHCP serves only HNS
+  endpoints): it binds UDP 67 on the host vNIC (`.1`), hands out `.100`-`.199` with gateway and DNS
+  at `.1`, and keeps a VM's static MAC on the same address. Leases are in `dhcp-<switch id>.json` in
+  the runtime folder. If guests get no lease, a host firewall is dropping the DISCOVER (source
+  `0.0.0.0`): Tailscale's WFP rule "Block inbound all (IPv4)" does, even with Windows Firewall off
+  (`pktmon` shows "INET: receive inspection"). Then give the guest a static IP in the subnet with the
+  gateway at `.1`.
+- `vm_create` and `vm_configure` refuse a static `mac` another VM already uses, and `port_forwards` to a
+  host port that is already bound (`vm_start` checks again).
 - `private` and `external` switches have no such limit; per-VM NAT (`network: true` with
   `port_forwards`) needs no switch.
 
