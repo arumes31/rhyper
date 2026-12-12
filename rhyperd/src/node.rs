@@ -24,16 +24,16 @@ pub fn fingerprint(der: &[u8]) -> String {
 
 fn read_or_create(name: &str, make: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
     let p = runtime_dir().join(name);
-    std::fs::read(&p).unwrap_or_else(|_| {
+    crate::secret::read(&p).unwrap_or_else(|_| {
         let v = make();
         std::fs::create_dir_all(runtime_dir()).expect("create runtime dir");
-        std::fs::write(&p, &v).expect("write identity file");
+        crate::secret::write(&p, &v).expect("write identity file");
         v
     })
 }
 
 /// This node's TLS certificate and key (DER) and remote token, created on first use.
-// shortcut: the private key and token are protected only by the per-user profile ACL; use DPAPI when rhyperd runs as a service.
+// The key and token are DPAPI-protected for the daemon's user: a daemon running as another user (a service) creates its own.
 pub fn identity() -> (Vec<u8>, Vec<u8>, String) {
     let pair = || {
         let c = rcgen::generate_simple_self_signed(vec!["rhyper".to_string()]).expect("generate certificate");
@@ -43,7 +43,7 @@ pub fn identity() -> (Vec<u8>, Vec<u8>, String) {
     if !cert_path.exists() {
         let (c, k) = pair();
         std::fs::create_dir_all(runtime_dir()).expect("create runtime dir");
-        std::fs::write(runtime_dir().join("tls_key.der"), k).expect("write key");
+        crate::secret::write(&runtime_dir().join("tls_key.der"), &k).expect("write key");
         std::fs::write(&cert_path, c).expect("write cert");
     }
     let token = read_or_create("remote_token", || {
@@ -51,7 +51,7 @@ pub fn identity() -> (Vec<u8>, Vec<u8>, String) {
         getrandom::fill(&mut b).expect("OS random generator");
         b.iter().map(|x| format!("{x:02x}")).collect::<String>().into_bytes()
     });
-    (std::fs::read(cert_path).unwrap(), std::fs::read(runtime_dir().join("tls_key.der")).unwrap(), String::from_utf8(token).unwrap())
+    (std::fs::read(cert_path).unwrap(), crate::secret::read(&runtime_dir().join("tls_key.der")).expect("read TLS key"), String::from_utf8(token).unwrap())
 }
 
 pub fn server_config() -> Arc<rustls::ServerConfig> {

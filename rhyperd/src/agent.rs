@@ -7,17 +7,17 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The host key: 32-byte Ed25519 seed in the per-user runtime dir, created on first use.
+/// The host key: 32-byte Ed25519 seed in the per-user runtime dir (DPAPI-protected), created on first use.
 pub fn host_key() -> Result<SigningKey, String> {
     let path = crate::daemon::runtime_dir().join("host_key");
-    if let Ok(b) = std::fs::read(&path) {
+    if let Ok(b) = crate::secret::read(&path) {
         let seed: [u8; 32] = b.try_into().map_err(|_| format!("{} is corrupt", path.display()))?;
         return Ok(SigningKey::from_bytes(&seed));
     }
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(crate::daemon::runtime_dir()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, seed).map_err(|e| e.to_string())?;
+    crate::secret::write(&path, &seed)?;
     Ok(SigningKey::from_bytes(&seed))
 }
 

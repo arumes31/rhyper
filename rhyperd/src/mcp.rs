@@ -22,7 +22,9 @@ fn tools() -> Value {
         { "name": "node_add", "description": "Add another rhyper node. Connects over TLS, checks the certificate fingerprint and the token, then saves it.",
           "inputSchema": { "type": "object", "required": ["name", "address", "fingerprint", "token"], "properties": { "name": name, "address": { "type": "string", "description": "host:port" }, "fingerprint": s, "token": s } } },
         { "name": "node_list", "description": "List added nodes and whether each is reachable.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "node_remove", "description": "Forget a node.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } }
+        { "name": "node_remove", "description": "Forget a node.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "host_health", "description": "Daemon version and uptime, VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "host_diagnostics", "description": "Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.", "inputSchema": { "type": "object", "properties": {} } }
     ]).as_array().unwrap().iter().cloned());
     list
 }
@@ -92,6 +94,12 @@ fn settings_arg(a: &Value, base: Settings) -> Result<Settings, String> {
     serde_json::from_value(v).map_err(|e| format!("invalid settings: {e}"))
 }
 
+/// Records a VM start or stop and its outcome in the daemon log and the Event Log.
+fn logged(vm: &str, what: &str, r: Result<String, String>) -> Result<String, String> {
+    match &r { Ok(t) => crate::host::event(false, &format!("VM {vm}: {t}")), Err(e) => crate::host::event(true, &format!("VM {vm}: {what} failed: {e}")) }
+    r
+}
+
 fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     let name = || s("name").ok_or_else(|| "missing argument: name".to_string());
@@ -109,8 +117,8 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             let n = vm.name.clone();
             store.create(vm).map(|_| format!("created {n}"))
         }
-        "vm_start" => store.start(&name()?).map(|pid| format!("started (openvmm pid {pid})")),
-        "vm_stop" => store.stop(&name()?).map(|_| "stopped".into()),
+        "vm_start" => { let n = name()?; logged(&n, "start", store.start(&n).map(|pid| format!("started (openvmm pid {pid})"))) }
+        "vm_stop" => { let n = name()?; logged(&n, "stop", store.stop(&n).map(|_| "stopped".into())) }
         "vm_shutdown" => store.shutdown(&name()?, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))).map(|_| "shut down".into()),
         "disk_create" => {
             let p = s("path").ok_or("missing argument: path")?;
@@ -172,10 +180,10 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let result = match (local, args.get("node").and_then(Value::as_str)) {
-                (true, Some(node)) if !tool.starts_with("node_") => crate::node::forward(node, tool, &args),
+                (true, Some(node)) if !tool.starts_with("node_") && !tool.starts_with("host_") => crate::node::forward(node, tool, &args),
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
-                (true, _) => crate::node::call(tool, &args).unwrap_or_else(|| call(store, tool, &args)),
-                (false, None) if tool.starts_with("node_") => Err(format!("{tool} is only available locally")),
+                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool)).unwrap_or_else(|| call(store, tool, &args)),
+                (false, None) if tool.starts_with("node_") || tool.starts_with("host_") => Err(format!("{tool} is only available locally")),
                 (false, None) => call(store, tool, &args),
             };
             let (text, err) = match result { Ok(t) => (t, false), Err(e) => (e, true) };
