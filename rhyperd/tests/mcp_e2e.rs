@@ -1185,7 +1185,7 @@ fn until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
 /// `cargo test --test mcp_e2e docker_lab -- --ignored --nocapture`.
 /// RHYPER_LAB_IMAGE: the cloud image (default %TEMP%\rhyper-linux-guest\noble.img; skipped without it).
 /// RHYPER_LAB_HOME, RHYPER_LAB_RUNTIME, RHYPER_LAB_VM_DIR: where the daemon keeps things (default: a temp folder).
-/// RHYPER_LAB_KEEP=1 leaves the daemon and the VMs running. RHYPER_LAB_PASSWORD: Portainer and NPM admin password
+/// RHYPER_LAB_FORCE=1 starts the VMs without rhyperd's host memory check. RHYPER_LAB_KEEP=1 leaves the daemon and the VMs running. RHYPER_LAB_PASSWORD: Portainer and NPM admin password
 /// (default: random, printed once; give it when re-running against a kept lab).
 #[test]
 #[ignore]
@@ -1209,6 +1209,8 @@ fn docker_lab() {
         p
     });
     let net = "192.168.123";
+    // RHYPER_LAB_FORCE=1 skips rhyperd's memory check, which counts .wslconfig's memory limit as used while WSL runs
+    let force = env("RHYPER_LAB_FORCE").is_some();
     let sw: Value = serde_json::from_str(&m.tool("switch_list", json!({})).0).unwrap();
     if !sw.to_string().contains("\"lab\"") {
         let (t, err) = m.tool("switch_create", json!({ "name": "lab", "type": "nat", "subnet": format!("{net}.0/24") }));
@@ -1217,8 +1219,11 @@ fn docker_lab() {
     let vms = [("lnx-docker1", 11), ("lnx-docker2", 12), ("lnx-docker3", 13)];
     for (vm, host) in vms {
         let l = m.tool("vm_list", json!({})).0;
-        if l.contains(&format!("\"name\": \"{vm}\"")) { continue; } // kept from an earlier run
-        let mut a = json!({ "name": vm, "image": img, "memory_mb": 4096, "cpus": 2, "disk_gb": 30, "switch": "lab", "ip": format!("{net}.{host}/24"), "user": "lab" });
+        if l.contains(&format!("\"name\": \"{vm}\"")) { // kept from an earlier run
+            let _ = m.tool("vm_start", json!({ "name": vm, "force": force }));
+            continue;
+        }
+        let mut a = json!({ "name": vm, "image": img, "memory_mb": 4096, "cpus": 2, "disk_gb": 30, "switch": "lab", "ip": format!("{net}.{host}/24"), "user": "lab", "force": force });
         if vm == "lnx-docker1" {
             a["network"] = json!(true);
             a["port_forwards"] = json!(["tcp::9443-:9443", "tcp::81-:81", "tcp::80-:80"]);
