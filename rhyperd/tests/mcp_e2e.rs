@@ -83,7 +83,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "vm_install_windows", "vm_install_status", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary

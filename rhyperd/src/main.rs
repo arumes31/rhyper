@@ -1,4 +1,6 @@
 fn main() {
+    // ssh runs us as its SSH_ASKPASS helper for vm_install_apps: answer with the password from our environment
+    if let Ok(p) = std::env::var("RHYPER_ASKPASS") { println!("{p}"); return; }
     match std::env::args().nth(1).as_deref() {
         Some("serve") => {
             // --listen ADDR (or RHYPER_LISTEN): accept other rhyper nodes' clients over TLS

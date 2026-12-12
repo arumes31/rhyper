@@ -331,13 +331,14 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 |---|---|---|---|
 | `admin_password` | string | yes |  |
 | `admin_user` | string | yes |  |
-| `apps` | array |  | winget package ids |
+| `apps` | array |  | catalog names (windows_catalog) or winget package ids; Hyper-V, WSL, Sandbox and Docker Desktop turn on nested_virt |
 | `computer_name` | string |  | default: the VM name (15 characters at most) |
 | `cpus` | integer |  |  |
 | `disk_size_gb` | integer |  |  |
 | `domain` | object |  | optional unattended domain join (needs a reachable domain controller) |
 | `domain_users` | array |  | DOMAIN\user accounts added to local Administrators |
 | `edition` | string |  | image name in the ISO's install.wim/esd, exact or a unique part (e.g. "Datacenter (Desktop Experience)"); default: Windows 11 Pro, or Standard (Desktop Experience) on a Server ISO |
+| `features` | array |  | Windows features before the apps: friendly names (windows_catalog) or raw optional-feature / server-feature names |
 | `iso` | string | yes | Windows 10/11 ISO path |
 | `locale` | string |  |  |
 | `memory_mb` | integer |  |  |
@@ -351,6 +352,28 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `users` | array |  | more local accounts |
 | `vnc_port` | integer |  |  |
 | `windows_updates` | boolean |  |  |
+
+## `vm_install_apps`
+
+Install catalog apps and Windows features on a running Windows VM over SSH (OpenSSH Server, as set up by vm_install_windows), with the same installer logic. Returns at once; follow it with vm_install_status. Features that need a reboot are reported, not rebooted.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `apps` | array |  | catalog names (windows_catalog) or winget ids |
+| `features` | array |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `password` | string | yes |  |
+| `ssh_port` | integer |  | host port forwarded to the guest's 22; default: from the VM's port_forwards |
+| `user` | string | yes | a local administrator |
+
+## `windows_catalog`
+
+App names and Windows feature names that vm_install_windows and vm_install_apps accept, with the winget ids or feature names they map to.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 
 ## `vm_install_status`
 

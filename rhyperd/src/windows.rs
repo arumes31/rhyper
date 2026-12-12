@@ -25,13 +25,20 @@ pub fn tools() -> Value {
             "users": { "type": "array", "description": "more local accounts", "items": { "type": "object", "required": ["name", "password"], "properties": { "name": s, "password": s, "admin": { "type": "boolean" }, "full_name": s } } },
             "domain": { "type": "object", "description": "optional unattended domain join (needs a reachable domain controller)", "required": ["name", "join_user", "join_password"], "properties": { "name": s, "join_user": s, "join_password": s, "ou": s } },
             "domain_users": { "type": "array", "items": s, "description": "DOMAIN\\user accounts added to local Administrators" },
-            "apps": { "type": "array", "items": s, "description": "winget package ids" },
+            "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget package ids; Hyper-V, WSL, Sandbox and Docker Desktop turn on nested_virt" },
+            "features": { "type": "array", "items": s, "description": "Windows features before the apps: friendly names (windows_catalog) or raw optional-feature / server-feature names" },
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
             "tpm": { "type": "boolean", "default": true, "description": "virtual TPM (Windows 11 needs it; Server 2019 does not)" },
             "vnc_port": { "type": "integer", "default": 5950 },
             "ssh_port_forward": { "type": "integer", "description": "host port forwarded to the guest's SSH port 22 (tcp::<port>-:22)" },
             "start": { "type": "boolean", "default": true, "description": "false: create only" } } } },
+        { "name": "vm_install_apps", "description": "Install catalog apps and Windows features on a running Windows VM over SSH (OpenSSH Server, as set up by vm_install_windows), with the same installer logic. Returns at once; follow it with vm_install_status. Features that need a reboot are reported, not rebooted.",
+          "inputSchema": { "type": "object", "required": ["name", "user", "password"], "properties": { "name": name,
+            "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget ids" }, "features": { "type": "array", "items": s },
+            "user": { "type": "string", "description": "a local administrator" }, "password": s,
+            "ssh_port": { "type": "integer", "description": "host port forwarded to the guest's 22; default: from the VM's port_forwards" } } } },
+        { "name": "windows_catalog", "description": "App names and Windows feature names that vm_install_windows and vm_install_apps accept, with the winget ids or feature names they map to.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_install_status", "description": "Progress of vm_install_windows from the VM's serial log: phase, progress lines, done or failed. Once done and the VM is off, deletes the answer media.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 20 } } } }
     ])
@@ -41,8 +48,64 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
     match tool {
         "vm_install_windows" => Some(install(store, a)),
         "vm_install_status" => Some(status(store, a)),
+        "vm_install_apps" => Some(install_apps(store, a)),
+        "windows_catalog" => Some(Ok(serde_json::to_string_pretty(&catalog()).unwrap())),
         _ => None,
     }
+}
+
+/// Friendly app names: winget ids, or `script:<name>` for an official install script (see SCRIPTS in setup.ps1).
+/// Without winget (Server 2019/2022 when the bootstrap fails), winget ids install from their winget-pkgs manifest.
+pub const APPS: &[(&str, &[&str])] = &[
+    ("7zip", &["7zip.7zip"]), ("docker-desktop", &["Docker.DockerDesktop"]), ("adobe-reader", &["Adobe.Acrobat.Reader.64-bit"]),
+    ("notepad++", &["Notepad++.Notepad++"]), ("vscode", &["Microsoft.VisualStudioCode"]),
+    ("vcredist-all", &["Microsoft.VCRedist.2005.x86", "Microsoft.VCRedist.2005.x64", "Microsoft.VCRedist.2008.x86", "Microsoft.VCRedist.2008.x64",
+        "Microsoft.VCRedist.2010.x86", "Microsoft.VCRedist.2010.x64", "Microsoft.VCRedist.2012.x86", "Microsoft.VCRedist.2012.x64",
+        "Microsoft.VCRedist.2013.x86", "Microsoft.VCRedist.2013.x64", "Microsoft.VCRedist.2015+.x86", "Microsoft.VCRedist.2015+.x64"]),
+    ("chrome", &["Google.Chrome"]), ("firefox", &["Mozilla.Firefox"]), ("git", &["Git.Git"]), ("python", &["Python.Python.3.13"]),
+    ("nodejs", &["OpenJS.NodeJS.LTS"]), ("powershell7", &["Microsoft.PowerShell"]), ("putty", &["PuTTY.PuTTY"]), ("winscp", &["WinSCP.WinSCP"]),
+    ("vlc", &["VideoLAN.VLC"]), ("tailscale", &["Tailscale.Tailscale"]), ("forticlient-vpn", &["Fortinet.FortiClientVPN"]),
+    // Anthropic's native installer (code.claude.com/docs/en/setup) and OpenAI's standalone installer (github.com/openai/codex)
+    ("claude-cli", &["script:claude-cli"]), ("codex-cli", &["script:codex-cli"]),
+];
+/// Friendly feature names: (name, client optional feature(s), server feature); empty: none on that family.
+pub const FEATURES: &[(&str, &str, &str)] = &[
+    ("telnet", "TelnetClient", "Telnet-Client"), ("hyper-v", "Microsoft-Hyper-V-All", "Hyper-V"),
+    ("wsl", "Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform", "Microsoft-Windows-Subsystem-Linux"),
+    ("iis", "IIS-WebServerRole", "Web-Server"), ("containers", "Containers", "Containers"), ("netfx3", "NetFx3", "NET-Framework-Core"),
+    ("sandbox", "Containers-DisposableClientVM", ""), ("openssh-server", "", ""),
+];
+/// Apps and features that need nested virtualization in the guest.
+const NESTED: &[&str] = &["docker-desktop", "Docker.DockerDesktop", "hyper-v", "wsl", "sandbox", "Microsoft-Hyper-V-All", "Hyper-V", "VirtualMachinePlatform", "Containers-DisposableClientVM"];
+
+/// Catalog names to winget ids / scripts; a raw id (with a '.') passes through.
+pub fn resolve_apps(apps: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in apps {
+        if let Some((_, ids)) = APPS.iter().find(|(n, _)| n.eq_ignore_ascii_case(a)) { out.extend(ids.iter().map(|s| s.to_string())); continue; }
+        if !a.contains('.') || !a.chars().all(|c| c.is_ascii_alphanumeric() || ".-_+".contains(c)) {
+            return Err(format!("unknown app {a:?}: give a winget id or one of {}", APPS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")));
+        }
+        out.push(a.clone());
+    }
+    Ok(out)
+}
+
+/// Feature names to (client, server) names; other names pass through as given on both.
+pub fn resolve_features(f: &[String]) -> Result<Vec<(String, String)>, String> {
+    f.iter().map(|x| {
+        if let Some((_, c, s)) = FEATURES.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(x)) { return Ok((c.to_string(), s.to_string())); }
+        if x.is_empty() || !x.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return Err(format!("invalid feature {x:?}")); }
+        Ok((x.clone(), x.clone()))
+    }).collect()
+}
+
+pub fn needs_nested(apps: &[String], features: &[String]) -> bool { apps.iter().chain(features).any(|x| NESTED.iter().any(|n| n.eq_ignore_ascii_case(x))) }
+
+pub fn catalog() -> Value {
+    json!({ "apps": APPS.iter().map(|(n, ids)| json!({ "name": n, "installs": ids })).collect::<Vec<_>>(),
+            "features": FEATURES.iter().map(|(n, c, s)| json!({ "name": n, "client": c, "server": s })).collect::<Vec<_>>(),
+            "nested_virt": NESTED })
 }
 
 /// XML text and attribute escaping.
@@ -60,7 +123,11 @@ pub struct Opts {
     /// (name, join_user, join_password, ou)
     pub domain: Option<(String, String, String, String)>,
     pub domain_users: Vec<String>, pub apps: Vec<String>, pub windows_updates: bool,
+    /// (client, server) feature names
+    pub features: Vec<(String, String)>,
 }
+
+fn strs_of(a: &Value, k: &str) -> Vec<String> { a.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default() }
 
 fn opts(a: &Value, vm: &str) -> Result<Opts, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
@@ -81,12 +148,11 @@ fn opts(a: &Value, vm: &str) -> Result<Opts, String> {
     };
     let cn = s("computer_name").unwrap_or_else(|| vm.chars().take(15).collect());
     if cn.is_empty() || cn.len() > 15 || !cn.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("computer_name: 1-15 letters, digits or '-'".into()); }
-    for id in strs("apps") { if !id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) { return Err(format!("invalid winget id: {id}")); } }
     Ok(Opts {
         edition: s("edition").unwrap_or_default(), locale: s("locale").unwrap_or("en-US".into()),
         timezone: s("timezone").unwrap_or("UTC".into()), computer_name: cn,
         admin_user: req("admin_user")?, admin_password: req("admin_password")?, users, domain,
-        domain_users: strs("domain_users"), apps: strs("apps"), windows_updates: a.get("windows_updates").and_then(Value::as_bool).unwrap_or(true),
+        domain_users: strs("domain_users"), apps: resolve_apps(&strs("apps"))?, features: resolve_features(&strs("features"))?, windows_updates: a.get("windows_updates").and_then(Value::as_bool).unwrap_or(true),
     })
 }
 
@@ -144,9 +210,11 @@ pub fn unattend_xml(o: &Opts) -> String {
 }
 
 /// The setup script. Holds no secrets: the Tailscale key is read from the answer media at run time.
-pub fn setup_ps1(o: &Opts) -> String {
+/// `mode`: "setup" (first boot, with resume task, updates and shutdown) or "apps" (vm_install_apps over SSH).
+pub fn setup_ps1(o: &Opts, mode: &str) -> String {
     let list = |v: &[String]| format!("@({})", v.iter().map(|s| q(s)).collect::<Vec<_>>().join(","));
-    format!("$Apps = {}\n$DomainUsers = {}\n$Updates = ${}\n$AdminUser = {}\n{}", list(&o.apps), list(&o.domain_users), o.windows_updates, q(&o.admin_user), SETUP_BODY)
+    let feats = list(&o.features.iter().map(|(c, s)| format!("{c}|{s}")).collect::<Vec<_>>());
+    format!("$Apps = {}\n$DomainUsers = {}\n$Updates = ${}\n$AdminUser = {}\n$Features = {feats}\n$Mode = {}\n{}", list(&o.apps), list(&o.domain_users), o.windows_updates, q(&o.admin_user), q(mode), SETUP_BODY)
 }
 
 const SETUP_BODY: &str = r#"$ErrorActionPreference = 'Stop'
@@ -195,13 +263,13 @@ function Install-FromManifest($id) {
 function Media-File($n) { Get-PSDrive -PSProvider FileSystem | ForEach-Object { Join-Path $_.Root $n } | Where-Object { Test-Path $_ } | Select-Object -First 1 }
 try {
     Say 'phase=setup'
-    if (-not (Get-ScheduledTask -TaskName 'rhyper-setup' -ErrorAction SilentlyContinue)) {
+    if ($Mode -eq 'setup' -and -not (Get-ScheduledTask -TaskName 'rhyper-setup' -ErrorAction SilentlyContinue)) {
         # resume after each reboot: autologon, then this task
         $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $Dir\setup.ps1"
         Register-ScheduledTask -TaskName 'rhyper-setup' -Action $a -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $AdminUser) -RunLevel Highest -User $AdminUser | Out-Null
     }
     foreach ($u in $DomainUsers) { try { Add-LocalGroupMember -Group Administrators -Member $u; Say "added $u to Administrators" } catch { Say "domain user ${u}: $_" } }
-    if (-not (Done-State 'ssh')) {
+    if ($Mode -eq 'setup' -and -not (Done-State 'ssh')) {
         Say 'phase=ssh'
         $c = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
         if ($c.State -ne 'Installed') { Add-WindowsCapability -Online -Name $c.Name | Out-Null }
@@ -211,14 +279,39 @@ try {
         Say "sshd $((Get-Service sshd).Status)"
         Mark 'ssh'
     }
+    if ($Features.Count -and -not (Done-State 'features')) {
+        Say 'phase=features'
+        $server = (Get-CimInstance Win32_OperatingSystem).ProductType -ne 1
+        $restart = $false
+        foreach ($fs in $Features) {
+            $f = $fs.Split('|'); $names = if ($server) { $f[1] } else { $f[0] }
+            if (-not $names) { Say "feature ${fs}: not on this OS family, skipped"; continue }
+            foreach ($n in $names.Split(',')) {
+                try {
+                    if ($server) { $r = Install-WindowsFeature -Name $n -IncludeManagementTools; if (-not $r.Success) { throw "not installed ($($r.ExitCode))" }; if ("$($r.RestartNeeded)" -eq 'Yes') { $restart = $true } }
+                    else { $r = Enable-WindowsOptionalFeature -Online -FeatureName $n -All -NoRestart; if ($r.RestartNeeded) { $restart = $true } }
+                    Say "feature $n enabled ($(if ($server) { 'Install-WindowsFeature' } else { 'Enable-WindowsOptionalFeature' }))"
+                } catch { Say "item-failed: feature ${n}: $($_.Exception.Message)" }
+            }
+        }
+        Mark 'features'
+        if ($restart) {
+            if ($Mode -eq 'setup') { Say 'rebooting for features'; Restart-Computer -Force; exit 0 }
+            Say 'features need a reboot'
+        }
+    }
+    $Scripts = @{
+        'claude-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://claude.ai/install.ps1'))); if (-not (Test-Path "$env:USERPROFILE\.local\bin\claude.exe")) { throw 'claude.exe not found after install' } }
+        'codex-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1'))) }
+    }
     if ($Apps.Count -and -not (Done-State 'apps')) {
         Say 'phase=apps'
         $wg = { Get-Command winget.exe -ErrorAction SilentlyContinue }
-        for ($i = 0; -not (& $wg) -and $i -lt 20; $i++) {
+        for ($i = 0; ($Apps | Where-Object { $_ -notlike 'script:*' }) -and -not (& $wg) -and $i -lt 20; $i++) {
             if ($i -eq 0) { try { Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe } catch {} }
             Start-Sleep 30
         }
-        if (-not (& $wg)) {
+        if (($Apps | Where-Object { $_ -notlike 'script:*' }) -and -not (& $wg)) {
             Say 'bootstrapping winget (Microsoft.WinGet.Client: App Installer, VCLibs, UI.Xaml)'
             try {
                 Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
@@ -235,6 +328,8 @@ try {
         if ($UseWinget) { try { & winget.exe --version | Out-Null; if ($LASTEXITCODE) { $UseWinget = $false } } catch { $UseWinget = $false } }
         Say "app installer: $(if ($UseWinget) { 'winget' } else { 'winget-pkgs manifests (winget unavailable)' })"
         foreach ($id in $Apps) {
+          try {
+            if ($id -like 'script:*') { $n = $id.Substring(7); Say "installing $n (official script)"; & $Scripts[$n]; Say "installed $n (script)"; continue }
             if (-not $UseWinget) { Install-FromManifest $id; Say "installed $id (manifest)"; continue }
             $code = 1
             for ($t = 1; $t -le 3 -and $code -ne 0; $t++) {
@@ -243,8 +338,9 @@ try {
                 $code = $LASTEXITCODE
                 if ($code -eq -1978335189) { $code = 0 } # already installed
             }
-            if ($code -ne 0) { throw "winget install $id exited $code" }
-            Say "installed $id"
+            if ($code -ne 0) { throw "winget install exited $code" }
+            Say "installed $id (winget)"
+          } catch { Say "item-failed: ${id}: $($_.Exception.Message)" }
         }
         $k = Media-File 'rhyper-tailscale.key'
         $ts = 'C:\Program Files\Tailscale\tailscale.exe'
@@ -277,12 +373,13 @@ try {
             if ($ok -eq 0) { Say 'updates left that do not install; stopping the update loop'; break }
         }
     }
-    Stop-Autologon
     Say 'phase=done'
+    if ($Mode -ne 'setup') { Emit 'RHYPER-SETUP-DONE'; exit 0 }
+    Stop-Autologon
     Emit 'RHYPER-SETUP-DONE'
     shutdown.exe /s /t 10
 } catch {
-    Stop-Autologon
+    if ($Mode -eq 'setup') { Stop-Autologon }
     Emit "RHYPER-SETUP-FAILED: $($_.Exception.Message)"
 }
 "#;
@@ -422,7 +519,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     let r = (|| {
         let disk = dir.join("disk.vhd").display().to_string();
         crate::disk::create(&disk, num("disk_size_gb", 64), "vhd", None, "fixed")?;
-        let (xml, script) = (unattend_xml(&o), setup_ps1(&o));
+        let (xml, script) = (unattend_xml(&o), setup_ps1(&o, "setup"));
         let key = a.get("tailscale_authkey").and_then(Value::as_str).filter(|k| !k.is_empty());
         let mut files = vec![("autounattend.xml", xml.as_str()), ("rhyper-setup.ps1", script.as_str())];
         if let Some(k) = key { files.push(("rhyper-tailscale.key", k)); }
@@ -433,6 +530,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             drives: vec![dvd(&iso), dvd(&media)],
             port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
             notes: "unattended Windows install (vm_install_windows)".into(),
+            nested_virt: needs_nested(&strs_of(a, "apps"), &strs_of(a, "features")),
             ..Default::default()
         };
         store.create(VmConfig { name: name.clone(), cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 4096) as u32, disk: Some(disk), settings, ..Default::default() })
@@ -448,20 +546,51 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     Ok(msg)
 }
 
+fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
+    let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
+    let vm = store.load(name)?;
+    if !crate::vm::running(name) { return Err(format!("{name} is not running")); }
+    let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string).ok_or(format!("missing argument: {k}"));
+    let (user, pw) = (s("user")?, s("password")?);
+    if !user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return Err("invalid user name".into()); }
+    let port = a.get("ssh_port").and_then(Value::as_u64).map(|p| p as u16)
+        .or_else(|| vm.settings.port_forwards.iter().find_map(|f| f.strip_prefix("tcp::")?.strip_suffix("-:22")?.parse().ok()))
+        .ok_or("no ssh_port given and the VM has no tcp::<port>-:22 port forward")?;
+    let mut o = opts(&json!({ "admin_user": user, "admin_password": "-", "apps": a.get("apps"), "features": a.get("features") }), "x")?;
+    o.windows_updates = false;
+    if o.apps.is_empty() && o.features.is_empty() { return Err("give apps or features".into()); }
+    let script = setup_ps1(&o, "apps");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let log = store.vm_dir(name).join("install-apps.log");
+    let mut child = std::process::Command::new("ssh")
+        .args(["-p", &port.to_string(), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ConnectTimeout=15",
+            &format!("{user}@127.0.0.1"), "powershell -NoProfile -ExecutionPolicy Bypass -Command -"])
+        // ssh asks rhyperd itself for the password (see main): it is only in this child's environment
+        .env("SSH_ASKPASS", &exe).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", &pw)
+        .stdin(std::process::Stdio::piped()).stdout(std::fs::File::create(&log).map_err(|e| e.to_string())?).stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000).spawn().map_err(|e| format!("ssh: {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::spawn(move || { let _ = stdin.write_all(script.as_bytes()); drop(stdin); let _ = child.wait(); });
+    Ok(format!("installing on {name} over SSH (port {port}); progress in vm_install_status and {}", log.display()))
+}
+
 /// Phase, recent progress and outcome from the RHYPER-SETUP lines of the serial log.
 pub fn parse_status(log: &str, lines: usize) -> Value {
     let ours: Vec<&str> = log.lines().filter(|l| l.contains("RHYPER-SETUP")).map(str::trim).collect();
     let phase = ours.iter().rev().find_map(|l| l.split("phase=").nth(1)).map(|p| p.split_whitespace().next().unwrap_or("").to_string());
     let failed = ours.iter().rev().find_map(|l| l.strip_prefix("RHYPER-SETUP-FAILED:").map(str::trim));
     let done = ours.contains(&"RHYPER-SETUP-DONE");
-    json!({ "phase": phase.unwrap_or_else(|| "installing Windows (no setup output yet)".into()), "done": done, "failed": failed,
+    let item_failures: Vec<&str> = ours.iter().filter_map(|l| l.split("item-failed: ").nth(1)).collect();
+    json!({ "phase": phase.unwrap_or_else(|| "installing Windows (no setup output yet)".into()), "done": done, "failed": failed, "item_failures": item_failures,
             "progress": ours[ours.len().saturating_sub(lines)..] })
 }
 
 fn status(store: &Store, a: &Value) -> Result<String, String> {
     let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
     let mut vm = store.load(name)?;
-    let log = std::fs::read(store.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut log = std::fs::read(store.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    // vm_install_apps output (COM1 may be busy or absent)
+    if let Ok(b) = std::fs::read(store.vm_dir(name).join("install-apps.log")) { log += &String::from_utf8_lossy(&b); }
     let mut v = parse_status(&log, a.get("lines").and_then(Value::as_u64).unwrap_or(20) as usize);
     let running = crate::vm::running(name);
     v["running"] = json!(running);
@@ -482,7 +611,7 @@ mod tests {
     fn o() -> Opts {
         Opts { edition: "Windows 11 Pro".into(), locale: "en-US".into(), timezone: "UTC".into(), computer_name: "w11".into(),
             admin_user: "admin".into(), admin_password: "p<&>\"'w".into(), users: vec![("bob".into(), "b&b".into(), false, "Bob <B>".into())],
-            domain: None, domain_users: vec![], apps: vec!["Tailscale.Tailscale".into(), "Fortinet.FortiClientVPN".into()], windows_updates: true }
+            domain: None, domain_users: vec![], apps: vec!["Tailscale.Tailscale".into(), "Fortinet.FortiClientVPN".into()], windows_updates: true, features: vec![] }
     }
     #[test]
     fn xml_escapes_and_sections() {
@@ -501,13 +630,32 @@ mod tests {
     fn script_lists_and_no_secrets() {
         let mut v = o();
         v.domain_users = vec!["CORP\\o'neil".into()];
-        let s = setup_ps1(&v);
+        let s = setup_ps1(&v, "setup");
         assert!(s.starts_with("$Apps = @('Tailscale.Tailscale','Fortinet.FortiClientVPN')\n$DomainUsers = @('CORP\\o''neil')\n$Updates = $true\n"));
         assert!(!s.contains("p<&>") && !s.contains("b&b"), "no passwords in the script");
         assert!(s.contains("RHYPER-SETUP-DONE") && s.contains("OpenSSH.Server") && s.contains("-LocalPort 22"));
         v.apps.clear();
-        assert!(setup_ps1(&v).starts_with("$Apps = @()\n"));
+        assert!(setup_ps1(&v, "apps").starts_with("$Apps = @()\n") && setup_ps1(&v, "apps").contains("$Mode = 'apps'"));
         assert!(opts(&json!({ "admin_user": "a", "admin_password": "b", "apps": ["x; rm"] }), "vm").is_err(), "winget ids are checked");
+        let e = opts(&json!({ "admin_user": "a", "admin_password": "b", "apps": ["notavalidname"] }), "vm").err().unwrap();
+        assert!(e.contains("7zip") && e.contains("claude-cli"), "{e}");
+        let o2 = opts(&json!({ "admin_user": "a", "admin_password": "b", "apps": ["vcredist-all", "Some.Id", "claude-cli"], "features": ["telnet", "wsl", "Foo-Bar"] }), "vm").unwrap();
+        assert_eq!(o2.apps.len(), 14);
+        assert!(o2.apps.contains(&"Microsoft.VCRedist.2015+.x86".into()) && o2.apps.contains(&"script:claude-cli".into()));
+        let s = setup_ps1(&o2, "setup");
+        assert!(s.contains("$Features = @('TelnetClient|Telnet-Client','Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform|Microsoft-Windows-Subsystem-Linux','Foo-Bar|Foo-Bar')"), "{}", &s[..600]);
+        assert!(needs_nested(&["docker-desktop".into()], &[]) && needs_nested(&[], &["Hyper-V".into()]) && !needs_nested(&["7zip".into()], &["telnet".into()]));
+    }
+    #[test]
+    fn script_parses() {
+        let mut v = o();
+        v.features = resolve_features(&["telnet".into(), "hyper-v".into()]).unwrap();
+        v.apps = resolve_apps(&["vcredist-all".into(), "claude-cli".into()]).unwrap();
+        for mode in ["setup", "apps"] {
+            let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", "$e = $null; [void][Management.Automation.Language.Parser]::ParseInput($env:S, [ref]$null, [ref]$e); $e | % Message; exit $e.Count"])
+                .env("S", setup_ps1(&v, mode)).output().unwrap();
+            assert!(out.status.success(), "{mode}: {}", String::from_utf8_lossy(&out.stdout));
+        }
     }
     #[test]
     fn status_lines() {
