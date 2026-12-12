@@ -170,7 +170,7 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   default 2048), `vm_dir` (folder for new VMs; default `RHYPER_HOME`) and `disk_dir` (folder for
   relative `disk_create` paths), stored in `host_settings.json` in the runtime folder. `vm_start`
   refuses when the VM's memory plus the reserve exceeds the host's free RAM (`force: true` overrides);
-  while WSL runs, `.wslconfig`'s `[wsl2] memory=` counts toward the reserve. With `nested_virt`,
+  WSL's current use is already out of the free RAM, so `.wslconfig`'s maximum is not counted. With `nested_virt`,
   `vm_start` warns when WHP refuses nested virtualization on this host.
 - **Dashboard, Storage, Console wall, Network map:** **Dashboard** shows machines, running VMs,
   host CPU (sampled every 10 s while the app is open, charted for the last hour), memory committed

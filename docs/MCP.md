@@ -66,7 +66,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 
 ## `vm_start`
 
-Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb, plus .wslconfig's WSL memory while WSL runs) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.
+Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|

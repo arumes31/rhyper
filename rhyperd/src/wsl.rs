@@ -37,9 +37,6 @@ fn list() -> Vec<Value> {
     wsl(&["-l", "-v"]).map(|s| parse_list(&s)).unwrap_or_default()
 }
 
-/// True while any WSL distro runs (`wsl -l --running` fails when none does).
-pub fn running() -> bool { wsl(&["--list", "--running"]).is_ok() }
-
 /// Docker Desktop's distros are kept running: stopping them breaks Docker.
 fn docker(name: &str) -> bool { name.starts_with("docker-desktop") }
 
