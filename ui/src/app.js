@@ -280,6 +280,8 @@ function rowEl(r, cols) {
 function renderSelection() {
   const has = !!current() && !!V().act;
   $("ctx-tab").hidden = $("ctx-label").hidden = !has;
+  if (!has && $("ctx-tab").classList.contains("active")) switchRibbon("home");
+  else if (has && !$("ribbon-ctx").hidden) buildCtxRibbon();
   const kind = { docker: "CONTAINER", switches: "SWITCH" }[view] || "MACHINE";
   $("ctx-tab").textContent = kind;
   $("ctx-label").textContent = `${kind} TOOLS`;
@@ -622,6 +624,21 @@ function switchRibbon(name) {
   });
   $("ribbon-home").hidden = name !== "home";
   $("ribbon-view").hidden = name !== "view";
+  $("ribbon-ctx").hidden = name !== "ctx";
+  if (name === "ctx") buildCtxRibbon();
+}
+// the contextual tab: the HOME groups reduced to the actions that apply to the selection
+function buildCtxRibbon() {
+  const groups = [...$("ribbon-home").querySelectorAll(".group")].map((g) => {
+    const bs = [...g.querySelectorAll(".rb[data-act]")].filter((b) => enabled(b.dataset.act) && b.dataset.act !== "new");
+    if (!bs.length) return null;
+    const ng = g.cloneNode(false), nb = el("div", { className: "buttons" });
+    bs.forEach((b) => { const c = b.cloneNode(true); c.disabled = false; c.addEventListener("click", () => run(b.dataset.act)); nb.append(c); });
+    ng.append(nb);
+    const lbl = g.querySelector(".label, .glabel, .group-label"); if (lbl) ng.append(lbl.cloneNode(true));
+    return ng;
+  }).filter(Boolean);
+  $("ribbon-ctx").replaceChildren(...groups);
 }
 
 function toggle(btn, apply) {
@@ -632,7 +649,6 @@ function toggle(btn, apply) {
 
 document.querySelectorAll(".section").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
 document.querySelectorAll(".tab[data-ribbon]").forEach((t) => t.addEventListener("click", () => switchRibbon(t.dataset.ribbon)));
-$("ctx-tab").addEventListener("click", () => switchRibbon("home"));
 $("toggle-pane").addEventListener("click", (e) => toggle(e.currentTarget, (on) => document.body.classList.toggle("no-pane", !on)));
 $("toggle-status").addEventListener("click", (e) => toggle(e.currentTarget, (on) => document.body.classList.toggle("no-status", !on)));
 $("toggle-auto").addEventListener("click", (e) => toggle(e.currentTarget, (on) => { auto = on; }));
