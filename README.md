@@ -27,7 +27,9 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
 
 ## Roadmap
 
-1. Spike: build OpenVMM, boot a Linux VHDX on WHP next to WSL.
+1. ~~Spike: build OpenVMM, boot Linux on WHP next to WSL.~~ Passed 2026-12-12: OpenVMM
+   (commit 962422c) booted Linux 6.18 (2 vCPU, 1 GB) to a shell in ~1.6 s in this
+   nested VM, with WSL and Docker Desktop running.
 2. `rhyperd`: lifecycle, disks, NAT, gRPC/MCP.
 3. Docker host VM template + docker context.
 4. Tauri desktop UI.
@@ -39,7 +41,8 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 
 **Console**
 - [x] Inventory tree, searchable/sortable machine grid, ribbon, context menu, status bar
-- [x] WSL distros listed read-only (protected)
+- [x] WSL distros: list (state, version, default), start, stop, restart, terminal,
+      set default, delete (refused for Docker Desktop's distros), shut down WSL
 - [ ] VM details pane (summary, memory, networking, checkpoints tree)
 - [ ] VM console window (video + keyboard/mouse, enhanced session: clipboard, resolution)
 - [ ] Connect to remote rhyper hosts

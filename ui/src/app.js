@@ -35,7 +35,7 @@ function renderRows() {
     .filter((v) => (!filterKind || v.kind === filterKind) && v.name.toLowerCase().includes(q))
     .sort((a, b) => String(a[sort.key]).localeCompare(String(b[sort.key])) * sort.dir);
   if (!rows.length) {
-    $("rows").replaceChildren(el("tr", { className: "empty" }, [el("td", { colSpan: 4, textContent: "No machines to show." })]));
+    $("rows").replaceChildren(el("tr", { className: "empty" }, [el("td", { colSpan: 6, textContent: "No machines to show." })]));
     return;
   }
   $("rows").replaceChildren(...rows.map((v) => {
@@ -44,17 +44,56 @@ function renderRows() {
     name.append(el("span", { textContent: v.name })); // textContent: names come from the system
     const state = el("td", {}, [el("span", { className: "dot" + (v.running ? " on" : "") }), v.running ? "Running" : "Stopped"]);
     const tr = el("tr", { className: v.name === selected ? "sel" : "", tabIndex: 0 }, [
-      name, state, el("td", { textContent: v.kind.toUpperCase() }), el("td", { textContent: v.protected ? "Yes" : "No" }),
+      name, state, el("td", { textContent: v.kind.toUpperCase() }), el("td", { textContent: v.version }),
+      el("td", { textContent: v.default ? "Yes" : "" }), el("td", { textContent: v.protected ? "Docker Desktop" : "No" }),
     ]);
     tr.onclick = () => select(v.name);
+    tr.ondblclick = () => run("terminal");
+    tr.onkeydown = (e) => { if (e.key === "Enter") run("terminal"); if (e.key === "Delete") run("delete"); };
     tr.oncontextmenu = (e) => { e.preventDefault(); select(v.name); openMenu(e.clientX, e.clientY); };
     return tr;
   }));
 }
 
-// shortcut: no VM actions exist until rhyperd runs, so every action stays disabled.
+// rhyper VM actions need rhyperd; until then only WSL distros have actions.
 function actionEnabled(act) {
-  return false;
+  const v = vms.find((x) => x.name === selected);
+  if (!v || v.kind !== "wsl") return false;
+  return {
+    start: !v.running, stop: v.running, restart: v.running, terminal: true,
+    default: !v.default, delete: !v.protected,
+  }[act] ?? false;
+}
+
+const CONFIRM = {
+  stop: (n) => `Stop ${n}? Programs running in it will be closed.`,
+  restart: (n) => `Restart ${n}? Programs running in it will be closed.`,
+  delete: (n) => `Delete ${n}? This unregisters the distribution and permanently erases its files.`,
+};
+
+async function run(act) {
+  const v = vms.find((x) => x.name === selected);
+  if (!v || !actionEnabled(act)) return;
+  if (CONFIRM[act] && !confirm(CONFIRM[act](v.name))) return;
+  if (v.protected && (act === "stop" || act === "restart") && !confirm(`${v.name} runs Docker Desktop's engine. Stop it anyway?`)) return;
+  $("status").textContent = `${act} ${v.name}…`;
+  try {
+    if (act === "restart") {
+      await invoke("wsl_action", { name: v.name, action: "stop" });
+      await invoke("wsl_action", { name: v.name, action: "start" });
+    } else {
+      await invoke("wsl_action", { name: v.name, action: act });
+    }
+    if (act === "delete") selected = null;
+  } catch (e) {
+    showError(e);
+  }
+  await refresh();
+}
+
+function showError(e) {
+  $("error").textContent = String(e);
+  $("error").hidden = false;
 }
 
 function renderSelection() {
@@ -85,12 +124,10 @@ function openMenu(x, y) {
 }
 
 async function refresh() {
-  $("error").hidden = true;
   try {
     vms = await invoke("list_vms");
   } catch (e) {
-    $("error").textContent = String(e);
-    $("error").hidden = false;
+    showError(e);
   }
   render();
 }
@@ -100,7 +137,14 @@ document.querySelectorAll(".grid th").forEach((th) => th.addEventListener("click
   render();
 }));
 $("search").addEventListener("input", renderRows);
-$("refresh").addEventListener("click", refresh);
+$("refresh").addEventListener("click", () => { $("error").hidden = true; refresh(); });
+document.querySelectorAll(".rb[data-act]").forEach((b) => b.addEventListener("click", () => run(b.dataset.act)));
+$("ctxmenu").addEventListener("click", (e) => { const a = e.target.dataset.act; if (a) run(a); });
+$("wsl-shutdown").addEventListener("click", async () => {
+  if (!confirm("Shut down WSL? Every distribution stops, including Docker Desktop's engine.")) return;
+  try { await invoke("wsl_shutdown"); } catch (e) { showError(e); }
+  await refresh();
+});
 document.addEventListener("click", () => { $("ctxmenu").hidden = true; });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("ctxmenu").hidden = true; });
 refresh();

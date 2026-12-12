@@ -14,6 +14,9 @@
     <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5"/></symbol>
     <symbol id="i-checkpoint" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-delete" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M7 9l3 3-3 3M12 15h5"/></symbol>
+    <symbol id="i-default" viewBox="0 0 24 24"><path d="M12 3l2.6 5.6 6 .7-4.5 4.1 1.2 6-5.3-3-5.3 3 1.2-6L3.4 9.3l6-.7z"/></symbol>
+    <symbol id="i-shutdown" viewBox="0 0 24 24"><path d="M12 3v8M6.3 6.3a8 8 0 1 0 11.4 0"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5"/></symbol>
     <symbol id="i-vm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 21h8M12 17v4"/></symbol>
     <symbol id="i-host" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="1"/><rect x="4" y="14" width="16" height="7" rx="1"/><path d="M8 6.5h.01M8 17.5h.01"/></symbol>
@@ -21,14 +24,14 @@
 
   <header class="titlebar">
     <span class="menu">&#9776;</span>
-    <span class="ctx-label" id="ctx-label" hidden>VM TOOLS</span>
+    <span class="ctx-label" id="ctx-label" hidden>MACHINE TOOLS</span>
     <span class="app">RHYPER</span>
   </header>
 
   <div class="tabs" role="tablist">
     <button role="tab" class="tab active" aria-selected="true">HOME</button>
     <button role="tab" class="tab" aria-selected="false" disabled>VIEW</button>
-    <button role="tab" class="tab ctx" id="ctx-tab" aria-selected="false" hidden>VIRTUAL MACHINE</button>
+    <button role="tab" class="tab ctx" id="ctx-tab" aria-selected="false" hidden>MACHINE</button>
   </div>
 
   <div class="ribbon">
@@ -48,10 +51,18 @@
     </div>
     <div class="group">
       <div class="buttons">
+        <button class="rb" data-act="terminal" disabled><svg><use href="#i-terminal"/></svg>Terminal</button>
+        <button class="rb" data-act="default" disabled><svg><use href="#i-default"/></svg>Set<br>default</button>
         <button class="rb" data-act="checkpoint" disabled><svg><use href="#i-checkpoint"/></svg>Check-<br>point</button>
         <button class="rb" data-act="delete" disabled><svg><use href="#i-delete"/></svg>Delete</button>
       </div>
       <div class="glabel">Manage</div>
+    </div>
+    <div class="group">
+      <div class="buttons">
+        <button class="rb" id="wsl-shutdown"><svg><use href="#i-shutdown"/></svg>Shut down<br>WSL</button>
+      </div>
+      <div class="glabel">WSL</div>
     </div>
     <div class="group">
       <div class="buttons">
@@ -83,6 +94,8 @@
           <th data-sort="name" aria-sort="ascending">NAME</th>
           <th data-sort="state">STATE</th>
           <th data-sort="kind">TYPE</th>
+          <th data-sort="version">VERSION</th>
+          <th data-sort="default">DEFAULT</th>
           <th data-sort="protected">PROTECTED</th>
         </tr></thead>
         <tbody id="rows"></tbody>
@@ -95,6 +108,8 @@
     <li role="menuitem" data-act="stop">Stop</li>
     <li role="menuitem" data-act="restart">Restart</li>
     <li class="sep"></li>
+    <li role="menuitem" data-act="terminal">Open terminal</li>
+    <li role="menuitem" data-act="default">Set as default</li>
     <li role="menuitem" data-act="checkpoint">Checkpoint</li>
     <li role="menuitem" data-act="delete">Delete</li>
   </ul>
