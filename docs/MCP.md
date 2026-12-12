@@ -337,7 +337,7 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `disk_size_gb` | integer |  |  |
 | `domain` | object |  | optional unattended domain join (needs a reachable domain controller) |
 | `domain_users` | array |  | DOMAIN\user accounts added to local Administrators |
-| `edition` | string |  | image name in the ISO's install.wim/esd |
+| `edition` | string |  | image name in the ISO's install.wim/esd, exact or a unique part (e.g. "Datacenter (Desktop Experience)"); default: Windows 11 Pro, or Standard (Desktop Experience) on a Server ISO |
 | `iso` | string | yes | Windows 10/11 ISO path |
 | `locale` | string |  |  |
 | `memory_mb` | integer |  |  |
@@ -347,6 +347,7 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `start` | boolean |  | false: create only |
 | `tailscale_authkey` | string |  | tailscale up --authkey after the apps (install Tailscale.Tailscale in apps) |
 | `timezone` | string |  | Windows time zone id, e.g. W. Europe Standard Time |
+| `tpm` | boolean |  | virtual TPM (Windows 11 needs it; Server 2019 does not) |
 | `users` | array |  | more local accounts |
 | `vnc_port` | integer |  |  |
 | `windows_updates` | boolean |  |  |

@@ -300,7 +300,7 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
                 (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).or_else(|| crate::windows::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
                 (false, None) if local_only => Err(format!("{tool} is only available locally")),
-                (false, None) => call(store, tool, &args),
+                (false, None) => crate::windows::call(store, tool, &args).unwrap_or_else(|| call(store, tool, &args)),
             };
             let (text, err) = match result { Ok(t) => (t, false), Err(e) => (e, true) };
             json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }], "isError": err })

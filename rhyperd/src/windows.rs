@@ -18,7 +18,7 @@ pub fn tools() -> Value {
           "inputSchema": { "type": "object", "required": ["name", "iso", "admin_user", "admin_password"], "properties": {
             "name": name, "iso": { "type": "string", "description": "Windows 10/11 ISO path" },
             "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 4096 }, "disk_size_gb": { "type": "integer", "default": 64 },
-            "edition": { "type": "string", "default": "Windows 11 Pro", "description": "image name in the ISO's install.wim/esd" },
+            "edition": { "type": "string", "description": "image name in the ISO's install.wim/esd, exact or a unique part (e.g. \"Datacenter (Desktop Experience)\"); default: Windows 11 Pro, or Standard (Desktop Experience) on a Server ISO" },
             "locale": { "type": "string", "default": "en-US" }, "timezone": { "type": "string", "default": "UTC", "description": "Windows time zone id, e.g. W. Europe Standard Time" },
             "computer_name": { "type": "string", "description": "default: the VM name (15 characters at most)" },
             "admin_user": s, "admin_password": s,
@@ -28,6 +28,7 @@ pub fn tools() -> Value {
             "apps": { "type": "array", "items": s, "description": "winget package ids" },
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
+            "tpm": { "type": "boolean", "default": true, "description": "virtual TPM (Windows 11 needs it; Server 2019 does not)" },
             "vnc_port": { "type": "integer", "default": 5950 },
             "ssh_port_forward": { "type": "integer", "description": "host port forwarded to the guest's SSH port 22 (tcp::<port>-:22)" },
             "start": { "type": "boolean", "default": true, "description": "false: create only" } } } },
@@ -82,7 +83,7 @@ fn opts(a: &Value, vm: &str) -> Result<Opts, String> {
     if cn.is_empty() || cn.len() > 15 || !cn.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("computer_name: 1-15 letters, digits or '-'".into()); }
     for id in strs("apps") { if !id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) { return Err(format!("invalid winget id: {id}")); } }
     Ok(Opts {
-        edition: s("edition").unwrap_or("Windows 11 Pro".into()), locale: s("locale").unwrap_or("en-US".into()),
+        edition: s("edition").unwrap_or_default(), locale: s("locale").unwrap_or("en-US".into()),
         timezone: s("timezone").unwrap_or("UTC".into()), computer_name: cn,
         admin_user: req("admin_user")?, admin_password: req("admin_password")?, users, domain,
         domain_users: strs("domain_users"), apps: strs("apps"), windows_updates: a.get("windows_updates").and_then(Value::as_bool).unwrap_or(true),
@@ -102,7 +103,7 @@ pub fn unattend_xml(o: &Opts) -> String {
     let pw = |p: &str| format!("<Password><Value>{}</Value><PlainText>true</PlainText></Password>", x(p));
     let l = x(&o.locale);
     let intl = format!("      <InputLocale>{l}</InputLocale><SystemLocale>{l}</SystemLocale><UILanguage>{l}</UILanguage><UserLocale>{l}</UserLocale>\n");
-    let com1 = |phase: &str, n: u32| format!("<RunSynchronousCommand wcm:action=\"add\"><Order>{n}</Order><Path>cmd /c echo RHYPER-SETUP: phase={phase}&gt;COM1</Path></RunSynchronousCommand>");
+    let com1 = |phase: &str, n: u32| format!("<RunSynchronousCommand wcm:action=\"add\"><Order>{n}</Order><Path>cmd /c echo RHYPER-SETUP: phase={phase}&gt;COM1 &amp; exit /b 0</Path></RunSynchronousCommand>");
     let key = generic_key(&o.edition).map(|k| format!("<ProductKey><Key>{k}</Key><WillShowUI>OnError</WillShowUI></ProductKey>")).unwrap_or_default();
     let pe = comp("windowsPE", "Microsoft-Windows-International-Core-WinPE", &format!("      <SetupUILanguage><UILanguage>{l}</UILanguage></SetupUILanguage>\n{intl}"))
         + &comp("windowsPE", "Microsoft-Windows-Setup", &format!(concat!(
@@ -149,6 +150,8 @@ pub fn setup_ps1(o: &Opts) -> String {
 }
 
 const SETUP_BODY: &str = r#"$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
 $Dir = 'C:\rhyper'; $Log = "$Dir\setup.log"
 New-Item -ItemType Directory -Force $Dir | Out-Null
 function Emit($l) {
@@ -162,6 +165,32 @@ function Stop-Autologon {
     $w = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
     Set-ItemProperty $w AutoAdminLogon '0'; Remove-ItemProperty $w DefaultPassword -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName 'rhyper-setup' -Confirm:$false -ErrorAction SilentlyContinue
+}
+# Without winget: the newest manifest of the id in microsoft/winget-pkgs, its x64 (or neutral) installer, silently.
+function Install-FromManifest($id) {
+    $parts = $id.Split('.')
+    $path = "manifests/$($id.Substring(0,1).ToLower())/$($parts -join '/')"
+    $h = @{ 'User-Agent' = 'rhyper-setup' }
+    $vers = Invoke-RestMethod "https://api.github.com/repos/microsoft/winget-pkgs/contents/$path" -Headers $h | Where-Object type -eq 'dir' | ForEach-Object name
+    $ver = $vers | Sort-Object { try { [version]($_ -replace '[^0-9.]', '') } catch { [version]'0.0' } } | Select-Object -Last 1
+    $y = (Invoke-WebRequest "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/$path/$ver/$id.installer.yaml" -UseBasicParsing -Headers $h).Content
+    $blocks = $y -split '(?m)^- '
+    $b = ($blocks | Where-Object { $_ -match 'Architecture:\s*x64' -and $_ -notmatch 'Scope:\s*user' } | Select-Object -First 1)
+    if (-not $b) { $b = $blocks | Where-Object { $_ -match 'InstallerUrl' } | Select-Object -First 1 }
+    $get = { param($k) foreach ($t in @($b, $y)) { if ($t -match "(?m)^\s*${k}:\s*'?([^'\r\n]+)'?") { return $Matches[1].Trim() } } }
+    $url = & $get 'InstallerUrl'; $type = & $get 'InstallerType'; $silent = & $get 'Silent'
+    if (-not $url) { throw "no installer for $id in winget-pkgs" }
+    $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } else { 'exe' }
+    $f = "$env:TEMP\$id.$ext"
+    Say "downloading $id $ver ($type) from $url"
+    Invoke-WebRequest $url -OutFile $f -UseBasicParsing
+    if ($ext -eq 'msi') { $p = Start-Process msiexec.exe -ArgumentList "/i `"$f`" /qn /norestart" -Wait -PassThru }
+    else {
+        if (-not $silent) { $silent = @{ inno = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; nullsoft = '/S'; burn = '/quiet /norestart' }[$type] }
+        if (-not $silent) { $silent = '/quiet /norestart' }
+        $p = Start-Process $f -ArgumentList $silent -Wait -PassThru
+    }
+    if ($p.ExitCode -notin 0, 3010, 1641) { throw "$id installer exited $($p.ExitCode)" }
 }
 function Media-File($n) { Get-PSDrive -PSProvider FileSystem | ForEach-Object { Join-Path $_.Root $n } | Where-Object { Test-Path $_ } | Select-Object -First 1 }
 try {
@@ -190,15 +219,23 @@ try {
             Start-Sleep 30
         }
         if (-not (& $wg)) {
-            Say 'bootstrapping winget'
-            Install-PackageProvider -Name NuGet -Force | Out-Null
-            Set-PSRepository PSGallery -InstallationPolicy Trusted
-            Install-Module Microsoft.WinGet.Client -Force -Scope AllUsers
-            Repair-WinGetPackageManager -AllUsers -Latest
+            Say 'bootstrapping winget (Microsoft.WinGet.Client: App Installer, VCLibs, UI.Xaml)'
+            try {
+                Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
+                Set-PSRepository PSGallery -InstallationPolicy Trusted
+                Install-Module Microsoft.WinGet.Client -Force -Scope AllUsers
+                Repair-WinGetPackageManager -AllUsers -Latest -Force
+            } catch { Say "winget bootstrap failed: $($_.Exception.Message)" }
             $env:Path += ";$env:LOCALAPPDATA\Microsoft\WindowsApps"
+            # Server: App Installer may install without the alias; call it by path
+            $p = Get-ChildItem "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if ($p -and -not (& $wg)) { $env:Path += ";$($p.DirectoryName)" }
         }
-        if (-not (& $wg)) { throw 'winget is not available' }
+        $UseWinget = [bool](& $wg)
+        if ($UseWinget) { try { & winget.exe --version | Out-Null; if ($LASTEXITCODE) { $UseWinget = $false } } catch { $UseWinget = $false } }
+        Say "app installer: $(if ($UseWinget) { 'winget' } else { 'winget-pkgs manifests (winget unavailable)' })"
         foreach ($id in $Apps) {
+            if (-not $UseWinget) { Install-FromManifest $id; Say "installed $id (manifest)"; continue }
             $code = 1
             for ($t = 1; $t -le 3 -and $code -ne 0; $t++) {
                 Say "installing $id (try $t)"
@@ -212,7 +249,8 @@ try {
         $k = Media-File 'rhyper-tailscale.key'
         $ts = 'C:\Program Files\Tailscale\tailscale.exe'
         if ($k -and (Test-Path $ts)) {
-            & $ts up --authkey=((Get-Content $k -Raw).Trim()) --unattended | Out-Null
+            $ka = '--authkey=' + (Get-Content $k -Raw).Trim()
+            & $ts up $ka --unattended | Out-Null
             Say "tailscale up exited $LASTEXITCODE"
         }
         Mark 'apps'
@@ -229,10 +267,14 @@ try {
             if ($r.Updates.Count -eq 0) { Say 'no updates left'; break }
             $c = New-Object -ComObject Microsoft.Update.UpdateColl
             foreach ($u in $r.Updates) { if (-not $u.EulaAccepted) { $u.AcceptEula() }; [void]$c.Add($u); Say "update: $($u.Title)" }
-            $d = $s.CreateUpdateDownloader(); $d.Updates = $c; [void]$d.Download()
-            $n = $s.CreateUpdateInstaller(); $n.Updates = $c; $res = $n.Install()
-            Say "round $round installed $($c.Count) updates, result $($res.ResultCode), reboot $($res.RebootRequired)"
+            try {
+                $d = $s.CreateUpdateDownloader(); $d.Updates = $c; [void]$d.Download()
+                $n = $s.CreateUpdateInstaller(); $n.Updates = $c; $res = $n.Install()
+            } catch { Say "update round $round failed: $($_.Exception.Message)"; Start-Sleep 60; continue }
+            $ok = 0; for ($i = 0; $i -lt $c.Count; $i++) { if ($res.GetUpdateResult($i).ResultCode -eq 2) { $ok++ } }
+            Say "round $round installed $ok of $($c.Count) updates, result $($res.ResultCode), reboot $($res.RebootRequired)"
             if ($res.RebootRequired) { Say 'rebooting'; Restart-Computer -Force; exit 0 }
+            if ($ok -eq 0) { Say 'updates left that do not install; stopping the update loop'; break }
         }
     }
     Stop-Autologon
@@ -274,6 +316,23 @@ pub fn editions(iso: &Path) -> Result<Vec<String>, String> {
     })();
     let _ = ps("Dismount-DiskImage -ImagePath $env:RHYPER_ISO | Out-Null", &[("RHYPER_ISO", iso)]);
     r
+}
+
+/// The image to install: an exact name, else the one name containing `want`. Default: Windows 11 Pro, or on a
+/// Server ISO the Standard edition with Desktop Experience.
+pub fn pick_edition(names: &[String], want: &str) -> Result<String, String> {
+    let server = names.iter().any(|n| n.contains("Server"));
+    let want = if !want.is_empty() { want } else if server { "Standard (Desktop Experience)" } else { "Windows 11 Pro" };
+    let lw = want.to_lowercase();
+    if let Some(n) = names.iter().find(|n| n.to_lowercase() == lw) { return Ok(n.clone()); }
+    let mut m: Vec<&String> = names.iter().filter(|n| n.to_lowercase().contains(&lw)).collect();
+    // "Standard (Desktop Experience)" also matches nothing when names read "...Standard Evaluation (Desktop Experience)"
+    if m.is_empty() { m = names.iter().filter(|n| lw.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| n.to_lowercase().contains(w))).collect(); }
+    match m.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!("edition {want:?} is not in the ISO; it has: {}", names.join(", "))),
+        _ => Err(format!("edition {want:?} matches several images: {}", m.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))),
+    }
 }
 
 /// `<IMAGE><NAME>` values from the UTF-16LE WIM XML.
@@ -355,8 +414,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     if !iso.is_file() { return Err(format!("file not found: {}", iso.display())); }
     let mut o = opts(a, &name)?;
     let names = editions(&iso)?;
-    o.edition = names.iter().find(|n| n.eq_ignore_ascii_case(&o.edition)).cloned()
-        .ok_or_else(|| format!("edition {:?} is not in the ISO; it has: {}", o.edition, names.join(", ")))?;
+    o.edition = pick_edition(&names, &o.edition)?;
     let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
     let vnc = num("vnc_port", 5950) as u16;
     let dir = store.vm_dir(&name);
@@ -371,7 +429,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
         let media = build_media(&media_dir(store, &name), &files)?;
         let dvd = |p: &Path| Drive { path: p.display().to_string(), dvd: true, read_only: true, ..Default::default() };
         let settings = Settings {
-            firmware: "uefi".into(), secure_boot: true, secure_boot_template: "windows".into(), tpm: true, network: true, vnc_port: Some(vnc),
+            firmware: "uefi".into(), secure_boot: true, secure_boot_template: "windows".into(), tpm: a.get("tpm").and_then(Value::as_bool).unwrap_or(true), network: true, vnc_port: Some(vnc),
             drives: vec![dvd(&iso), dvd(&media)],
             port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
             notes: "unattended Windows install (vm_install_windows)".into(),
@@ -382,7 +440,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
     if a.get("start").and_then(Value::as_bool).unwrap_or(true) {
-        let pid = store.start(&name, false)?;
+        let pid = store.start(&name, false).inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
         tap_keys(vnc);
         msg += &format!("; started (openvmm pid {pid}), VNC on 127.0.0.1:{vnc}; follow it with vm_install_status");
     }
@@ -461,6 +519,18 @@ mod tests {
         let v = parse_status(&format!("{log}RHYPER-SETUP-FAILED: winget is not available\n"), 10);
         assert_eq!(v["failed"], "winget is not available");
         assert_eq!(parse_status("RHYPER-SETUP-DONE\r\n", 5)["done"], true);
+    }
+    #[test]
+    fn editions_pick() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let w = v(&["Windows 11 Home", "Windows 11 Pro", "Windows 11 Pro N"]);
+        assert_eq!(pick_edition(&w, "").unwrap(), "Windows 11 Pro");
+        assert_eq!(pick_edition(&w, "windows 11 home").unwrap(), "Windows 11 Home");
+        assert!(pick_edition(&w, "Education").is_err());
+        let s = v(&["Windows Server 2022 Standard Evaluation", "Windows Server 2022 Standard Evaluation (Desktop Experience)", "Windows Server 2022 Datacenter Evaluation", "Windows Server 2022 Datacenter Evaluation (Desktop Experience)"]);
+        assert_eq!(pick_edition(&s, "").unwrap(), "Windows Server 2022 Standard Evaluation (Desktop Experience)");
+        assert_eq!(pick_edition(&s, "Datacenter (Desktop Experience)").unwrap(), "Windows Server 2022 Datacenter Evaluation (Desktop Experience)");
+        assert!(pick_edition(&s, "Standard").is_err(), "ambiguous");
     }
     #[test]
     fn wim_xml_names() {
