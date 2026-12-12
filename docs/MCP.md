@@ -295,14 +295,17 @@ Delete a stopped VM's definition and logs. Disk files given at create time are k
 
 ## `vm_exec`
 
-Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key). Returns exit code, stdout and stderr.
+Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key), or with user and password over SSH (Windows guests). Returns exit code, stdout and stderr.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `command` | string | yes |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `password` | string |  | SSH password for user; used for this call only, never stored |
+| `ssh_port` | integer |  | SSH host port, if not a port_forwards entry to guest port 22 |
 | `timeout_s` | integer |  |  |
+| `user` | string |  | Run over SSH instead (Windows guests: OpenSSH Server, cmd.exe shell) as this user, through the VM's port forward to guest port 22 |
 
 ## `vm_guest_info`
 
@@ -322,6 +325,64 @@ Read the last lines of a VM's serial console.
 | `lines` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_screenshot`
+
+Screenshot of a running VM's display (needs vnc_port). Returns a PNG image and its resolution.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_type`
+
+Type text on a VM's keyboard (needs vnc_port). ASCII, newline and tab work everywhere; other Latin-1 characters are typed with Alt+Numpad and work in Windows only.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `text` | string | yes |  |
+
+## `vm_keys`
+
+Press key combos in order on a VM's keyboard (needs vnc_port), e.g. ctrl+alt+del, win+r, enter, alt+f4, f12, shift+tab. Modifiers: ctrl, alt, shift, win. Keys: a-z, 0-9, punctuation, enter, esc, tab, space, backspace, delete, insert, home, end, pgup, pgdn, up, down, left, right, f1-f12.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `keys` | array | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_mouse`
+
+Move or click the mouse at x, y in vm_screenshot pixels (needs vnc_port). The pointer is Hyper-V's absolute synthetic mouse: it works in Windows and Linux desktops, not in UEFI/BIOS screens or text consoles.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `action` | `"move"`, `"click"`, `"double"`, `"right"`, `"drag"` |  |  |
+| `button` | `"left"`, `"middle"`, `"right"` |  |  |
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `to_x` | integer |  | drag: end point |
+| `to_y` | integer |  | drag: end point |
+| `x` | integer | yes |  |
+| `y` | integer | yes |  |
+
+## `vm_wait_screen`
+
+Wait until a VM's screen changes (until_changed, default) or stops changing for 3 s, then return a screenshot. On timeout returns the last screenshot and says so.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `timeout_s` | integer |  |  |
+| `until_changed` | boolean |  |  |
 
 ## `node_info`
 

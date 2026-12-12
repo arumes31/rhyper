@@ -66,7 +66,15 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   Ed25519 key (`%LOCALAPPDATA%\rhyper\host_key`), with a strictly increasing counter against replay.
   MCP `vm_exec` runs a shell command in the guest and returns exit code, stdout and stderr.
   Build: `docker run --rm -v "<repo>/agent:/src" -w /src rust:1-alpine sh -c "apk add musl-dev && cargo build --release"`.
-  Windows guests: not yet.
+  Windows guests: `vm_exec` with `user` and `password` runs the command over SSH (OpenSSH Server in
+  the guest, reached through a `port_forwards` entry to guest port 22; the password is used for that
+  call only, passed to the host's `ssh.exe` through `SSH_ASKPASS`, never stored).
+- **Screen control over MCP** (VMs with a `vnc_port`): `vm_screenshot` (PNG image content, downscaled
+  to `max_width`, default 1280), `vm_type`, `vm_keys` (combos like `ctrl+alt+del`, `win+r`, `alt+f4`),
+  `vm_mouse` (move, click, double, right, drag in screenshot pixels) and `vm_wait_screen` (until the
+  screen changes or settles). They connect to OpenVMM's VNC server as a shared client, so the app's
+  console stays connected. The mouse is Hyper-V's absolute synthetic mouse: it works in Windows and
+  Linux desktops, not in UEFI/BIOS screens or text consoles (OpenVMM has no PS/2 mouse).
 - **Disks**: `disk_create`, `disk_convert`, `disk_info` (needs `qemu-img`: `choco install qemu-img`,
   or `RHYPER_QEMU_IMG`). OpenVMM reads raw and fixed VHD; `vm_create` converts any other disk into the
   VM's folder. A Linux direct-boot VM can also get a disk (VMBus SCSI, with `--hv`).
