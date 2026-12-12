@@ -68,6 +68,26 @@ pub fn hns_ids() -> Result<Vec<String>, String> {
     Ok(v.into_iter().map(|s| s.to_lowercase()).collect())
 }
 
+/// (name, type) of an HNS network.
+fn hns_props(id: &str) -> Option<(String, String)> {
+    let g = parse_guid(id).ok()?;
+    let (mut h, mut err): (*mut core::ffi::c_void, PWSTR) = (std::ptr::null_mut(), std::ptr::null_mut());
+    hr(unsafe { HcnOpenNetwork(&g, &mut h, &mut err) }, err, "opening a network").ok()?;
+    let (mut out, mut err): (PWSTR, PWSTR) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let q = wide("{}");
+    let r = hr(unsafe { HcnQueryNetworkProperties(h, q.as_ptr(), &mut out, &mut err) }, err, "querying a network");
+    unsafe { HcnCloseNetwork(h) };
+    r.ok()?;
+    let v: Value = serde_json::from_str(&take(out)).ok()?;
+    Some((v["Name"].as_str()?.to_string(), v["Type"].as_str()?.to_string()))
+}
+
+/// An rhyper internal/nat switch on this host, from any rhyper store (HNS allows one that takes ports).
+fn host_attached_rhyper_switch() -> Option<String> {
+    hns_ids().ok()?.iter().filter_map(|id| hns_props(id))
+        .find(|(n, t)| n.starts_with("rhyper-") && t.eq_ignore_ascii_case("Internal")).map(|(n, _)| n)
+}
+
 fn hns_create(s: &Switch) -> Result<(), String> {
     let mut cfg = json!({ "SchemaVersion": { "Major": 2, "Minor": 0 }, "Name": format!("rhyper-{}", s.name) });
     let ipam = |subnet: &str| {
@@ -163,6 +183,9 @@ pub fn create(name: &str, kind: &str, subnet: Option<String>, adapter: Option<St
     if matches!(kind, "internal" | "nat") {
         if let Some(o) = all.iter().find(|o| matches!(o.kind.as_str(), "internal" | "nat")) {
             return Err(format!("only one internal or nat switch per host for now; {} already is one", o.name));
+        }
+        if let Some(n) = host_attached_rhyper_switch() {
+            return Err(format!("only one internal or nat switch per host for now; HNS network {n} already is one"));
         }
     }
     let adapter = if kind == "external" {

@@ -504,6 +504,14 @@ fn virtual_switches() {
     assert!(m.tool("switch_create", json!({ "name": "x3", "type": "external", "adapter": "no such adapter" })).0.contains("no physical network adapter"));
     mk(&mut m, &i, "internal", Some("192.168.231.0/24"));
     assert!(m.tool("switch_create", json!({ "name": n, "type": "nat" })).0.contains("only one internal or nat"));
+    {
+        // the limit holds across rhyper stores: HNS is per host
+        let home2 = std::env::temp_dir().join(format!("rhyperd-switch2-{}", std::process::id()));
+        let _g2 = DaemonGuard(home2.clone());
+        let mut m2 = Mcp::start(&home2);
+        let (t, err) = m2.tool("switch_create", json!({ "name": n, "type": "nat" }));
+        assert!(err && t.contains("already is one"), "{t}");
+    }
     let l: Value = serde_json::from_str(&m.tool("switch_list", json!({})).0).unwrap();
     assert_eq!(l["switches"].as_array().unwrap().iter().filter(|s| s["active"] == true).count(), 2);
 

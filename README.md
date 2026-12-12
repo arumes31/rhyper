@@ -130,7 +130,7 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 - [x] Private, internal, NAT and external switches (`switch_create`/`switch_list`/`switch_delete`)
       as HNS networks on Windows' vmswitch; VMs attach with the `switch` setting. NAT = internal
       switch + WinNAT; external = HNS Transparent on a physical adapter. Recreated after reboot.
-      Limit for now: one internal or nat switch per host (HNS layers them on one vmswitch).
+      Limit for now: one internal or nat switch per host, across all rhyper stores (HNS layers them on one vmswitch).
 - [ ] Switch manager in the UI, DHCP on NAT switches, VLAN
 
 **Host settings**
