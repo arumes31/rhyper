@@ -55,6 +55,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
 | `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `template` | string |  | Clone this stopped VM's disk into the new VM's folder as a fixed VHD (firmware boot, no disk or kernel given); settings are not copied |
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |

@@ -90,6 +90,7 @@ fn create_boot_stop_delete_over_mcp() {
     assert!(m.tool("vm_create", json!({ "name": "../evil", "kernel": format!(r"{PKG}\vmlinux") })).1);
     assert!(m.tool("vm_create", json!({ "name": "nofile", "kernel": r"C:\nope\vmlinux" })).1);
     assert!(m.tool("vm_create", json!({ "name": "neither" })).1);
+    assert!(m.tool("vm_create", json!({ "name": "tm", "template": "nope" })).1, "template must exist");
     assert!(m.tool("vm_start", json!({ "name": "ghost" })).1);
 
     let (t, err) = m.tool("vm_create", json!({ "name": "e2e", "cpus": 2, "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd") }));
@@ -360,6 +361,14 @@ fn new_vm_with_new_disk() {
     let (t, err) = m.tool("vm_create", json!({ "name": "bad", "disk_size_gb": 1, "cpus": 99 }));
     assert!(err, "{t}");
     assert!(!Path::new(&disk).parent().unwrap().parent().unwrap().join("bad").exists(), "a failed create removes the new disk");
+    // template: a stopped VM's disk is cloned into the new VM's folder
+    let (t, err) = m.tool("vm_create", json!({ "name": "clone", "template": "inst", "firmware": "bios" }));
+    assert!(!err, "{t}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    let cd = l.as_array().unwrap().iter().find(|x| x["vm"]["name"] == "clone").unwrap()["vm"]["disk"].as_str().unwrap().to_string();
+    assert!(cd != disk && Path::new(&cd).is_file() && rhyperd::disk::openvmm_native(&cd).unwrap(), "{cd}");
+    assert!(m.tool("vm_create", json!({ "name": "c2", "template": "inst", "disk_size_gb": 1 })).1, "template with disk_size_gb is refused");
+    assert!(!m.tool("vm_delete", json!({ "name": "clone" })).1);
     let (t, err) = m.tool("vm_start", json!({ "name": "inst" }));
     assert!(!err, "{t}");
     assert!(!m.tool("vm_stop", json!({ "name": "inst" })).1);

@@ -5,10 +5,12 @@
   <title>rhyper</title>
   <link rel="stylesheet" href="vendor/xterm/xterm.css">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="dialogs.css">
   <script src="vendor/xterm/xterm.js" defer></script>
   <script src="vendor/xterm/addon-fit.js" defer></script>
   <script type="module" src="console.js"></script>
   <script src="app.js" defer></script>
+  <script src="dialogs.js" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -199,90 +201,6 @@
     <li role="menuitem" data-act="delete">Delete</li>
   </ul>
 
-  <dialog id="newvm" aria-labelledby="newvm-title">
-    <form id="newvm-form" method="dialog">
-      <h2 id="newvm-title">New virtual machine</h2>
-      <label>Name <input name="name" required pattern="[A-Za-z0-9_-]{1,64}" title="1-64 letters, digits, - or _"></label>
-      <label>Create on <select name="node"></select></label>
-      <div class="row">
-        <label>Processors <input name="cpus" type="number" min="1" max="64" value="2" required></label>
-        <label>Memory (MB) <input name="memory_mb" type="number" min="128" step="128" value="1024" required></label>
-      </div>
-      <fieldset>
-        <legend>Boot</legend>
-        <label class="inline"><input type="radio" name="boot" value="kernel" checked> Linux kernel</label>
-        <label class="inline"><input type="radio" name="boot" value="iso"> Install from ISO</label>
-        <label class="inline"><input type="radio" name="boot" value="disk"> Existing disk</label>
-      </fieldset>
-      <div data-boot="kernel">
-        <label>Kernel <input name="kernel" placeholder="C:\path\vmlinux"></label>
-        <label>Initrd (optional) <input name="initrd" placeholder="C:\path\initrd"></label>
-        <label>Kernel command line (optional) <input name="cmdline"></label>
-        <label class="inline"><input type="checkbox" name="agent"> Install the rhyper guest agent (needs an initrd; lets MCP run commands in the VM)</label>
-      </div>
-      <div data-boot="iso" hidden>
-        <label>ISO image <input name="iso" placeholder="C:\path\installer.iso"></label>
-        <label>New disk size (GB) <input name="disk_size_gb" type="number" min="1" max="65536" value="32"></label>
-        <label class="inline"><input type="checkbox" name="network" checked> Network adapter (NAT, internet access)</label>
-        <p class="hint">The ISO is attached as a DVD drive next to a new empty disk, and the console opens after start so you can follow the installer.</p>
-      </div>
-      <div data-boot="iso disk" hidden>
-        <label>Firmware <select name="firmware"><option value="">UEFI (Generation 2)</option><option value="bios">BIOS (Generation 1)</option></select></label>
-        <p class="hint" id="newvm-fw-hint">Use UEFI for Secure Boot, TPM and Windows 11; BIOS for older systems.</p>
-      </div>
-      <div data-boot="disk" hidden>
-        <label>Disk <input name="disk" placeholder="C:\path\disk.vmdk"></label>
-        <p class="hint">VHD, VHDX, VMDK, QCOW2, VDI, Parallels or raw. Anything but raw or fixed VHD is converted into the VM's folder; the original stays as it is.</p>
-      </div>
-      <label class="inline"><input type="checkbox" name="start" checked> Start after creation</label>
-      <p class="error" id="newvm-error" hidden></p>
-      <div class="buttons-row">
-        <button type="button" id="newvm-cancel">Cancel</button>
-        <button type="submit" class="primary" id="newvm-create">Create</button>
-      </div>
-    </form>
-  </dialog>
-  <dialog id="vmset" class="wide" aria-labelledby="vmset-title">
-    <form id="vmset-form" method="dialog">
-      <h2 id="vmset-title">Settings</h2>
-      <p class="hint" id="vmset-running" hidden>The VM is running: settings can be changed only while it is stopped.</p>
-      <fieldset><legend>Processor and memory</legend>
-        <label>Processors <input name="cpus" type="number" min="1" max="64" required></label>
-        <label>Memory (MB) <input name="memory_mb" type="number" min="128" step="128" required></label>
-        <label class="inline"><input type="checkbox" name="nested_virt"> Nested virtualization</label>
-      </fieldset>
-      <fieldset data-fw><legend>Firmware and security</legend>
-        <label>Firmware <select name="firmware"><option value="">UEFI (Generation 2)</option><option value="bios">BIOS (Generation 1)</option></select></label>
-        <label class="inline"><input type="checkbox" name="secure_boot"> Secure Boot</label>
-        <label>Template <select name="secure_boot_template"><option value="">Default</option><option value="windows">Microsoft Windows</option><option value="uefi-ca">Microsoft UEFI CA</option></select></label>
-        <label class="inline"><input type="checkbox" name="tpm"> TPM</label>
-        <label>BIOS boot order <input name="boot_order" placeholder="optical,hdd,net,floppy"></label>
-      </fieldset>
-      <fieldset class="col"><legend>Drives</legend>
-        <ul id="vmset-drives" class="cp-list"></ul>
-        <button type="button" id="vmset-add-drive">Add drive</button>
-      </fieldset>
-      <fieldset class="col"><legend>Network adapter</legend>
-        <label class="inline"><input type="checkbox" name="network"> Connected to NAT</label>
-        <label>Virtual switch <select name="switch"><option value="">None</option></select></label>
-        <label>MAC address (empty = dynamic) <input name="mac" placeholder="00-15-5D-01-02-03"></label>
-        <span class="legend-sub">Port forwards from this computer into the VM (NAT only)</span>
-        <ul id="vmset-fwd" class="cp-list"></ul>
-        <button type="button" id="vmset-add-fwd">Add port forward</button>
-      </fieldset>
-      <fieldset class="col"><legend>Console, start and reset</legend>
-        <label>Graphical console VNC port (empty = none) <input name="vnc_port" type="number" min="1024" max="65535"></label>
-        <label class="inline"><input type="checkbox" name="auto_start"> Start automatically with rhyper</label>
-        <label>When the guest reboots <select name="on_guest_reset"><option value="">Restart it</option><option value="halt">Halt for inspection</option></select></label>
-        <label>Notes <textarea name="notes" rows="2"></textarea></label>
-      </fieldset>
-      <p class="error" id="vmset-error" hidden></p>
-      <div class="buttons-row">
-        <button type="button" id="vmset-cancel">Cancel</button>
-        <button type="submit" class="primary" id="vmset-save">Save</button>
-      </div>
-    </form>
-  </dialog>
   <dialog id="cp" aria-labelledby="cp-title">
     <form id="cp-form" method="dialog">
       <h2 id="cp-title">Checkpoints</h2>

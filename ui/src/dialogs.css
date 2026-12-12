@@ -1,0 +1,67 @@
+/* New VM wizard and Settings dialog (Light Graphite). Scoped variables and overrides of style.css's generic dialog rules. */
+dialog.rx-dlg {
+  --hd: #2F3B4A; --rbg: #fff; --fg: #1B2430; --pan: #F7F9FB; --ln: #E1E6ED; --mut: #6B7685; --sel: #E6F0FA; --chg: #A35A00;
+  width: min(1080px, 94vw); height: min(720px, 90vh); padding: 0; border: 1px solid var(--ln); background: var(--rbg); color: var(--fg);
+  box-shadow: 0 18px 50px rgba(0,0,0,.35); font: 13px/1.4 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+dialog#vmset.rx-dlg { width: min(1200px, 94vw); height: min(800px, 90vh); }
+dialog.rx-dlg::backdrop { background: rgba(10,18,30,.42); }
+dialog.rx-dlg[open] { display: flex; }
+.rx-dlg form { flex: 1; display: flex; flex-direction: column; gap: 0; padding: 0; min-height: 0; }
+.rx-dlg .rx-dt { margin: 0; padding: 16px 20px; font-size: 18px; font-weight: 600; color: var(--fg); border-bottom: 1px solid var(--ln); }
+.rx-dlg .rx-db { flex: 1; display: flex; min-height: 0; }
+.rx-dlg .rx-steps { width: 240px; flex: none; margin: 0; padding: 12px; list-style: none; background: var(--pan); overflow: auto; }
+.rx-dlg .rx-tree { width: 300px; overflow-x: hidden; }
+.rx-dlg .rx-tree.rx-steps button { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rx-dlg .rx-steps button { display: block; width: 100%; text-align: left; padding: 8px 10px; border: 0; border-radius: 3px; background: none; cursor: pointer; white-space: pre; }
+.rx-dlg .rx-steps button:hover { background: var(--sel); }
+.rx-dlg .rx-steps li.on button, .rx-dlg .rx-steps button.on { background: var(--hd); color: #fff; }
+.rx-dlg .rx-steps li.done button { color: var(--mut); }
+.rx-dlg .rx-grp { padding: 10px 10px 4px; font-weight: 600; color: var(--mut); font-size: 12px; }
+.rx-dlg .rx-tree button.rx-changed::after { content: " ●"; color: var(--chg); }
+.rx-dlg .rx-tree button.on.rx-changed::after { color: #ffcf8a; }
+.rx-dlg .rx-fm { flex: 1; overflow: auto; padding: 18px 22px; }
+.rx-dlg section, .rx-dlg .rx-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 20px; align-content: start; }
+.rx-dlg section[hidden], .rx-dlg [hidden] { display: none !important; }
+.rx-dlg .full { grid-column: 1 / -1; }
+.rx-dlg label.rx-fld, .rx-dlg .rx-fld { display: flex; flex-direction: column; gap: 5px; color: var(--mut); font-size: 13px; }
+.rx-dlg label.rx-chk { display: flex; flex-direction: row; align-items: center; gap: 8px; color: var(--fg); font-size: 13px; }
+.rx-dlg input:not([type=radio]):not([type=checkbox]), .rx-dlg select, .rx-dlg textarea, .rx-dlg output {
+  min-height: 34px; padding: 6px 10px; border: 1px solid var(--ln); background: var(--rbg); color: var(--fg); font: inherit; user-select: text;
+}
+.rx-dlg output { display: block; background: var(--pan); }
+.rx-dlg input[readonly] { background: var(--pan); }
+.rx-dlg :is(input, select, textarea, button):focus-visible { outline: 2px solid var(--hd); outline-offset: -1px; }
+.rx-dlg .rx-changed > span::after, .rx-dlg label.rx-chk.rx-changed::after { content: " ● changed"; color: var(--chg); font-size: 11.5px; }
+.rx-dlg .rx-changed :is(input, select, textarea), .rx-dlg ul.rx-changed { border-color: var(--chg) !important; }
+.rx-dlg .rx-hint { margin: 0; color: var(--mut); font-size: 12.5px; }
+.rx-dlg .rx-sub { color: var(--mut); }
+.rx-dlg code { user-select: text; word-break: break-all; }
+.rx-dlg fieldset.rx-chips { border: 0; padding: 0; margin: 0; display: flex; gap: 10px; flex-wrap: wrap; }
+.rx-dlg .rx-chips legend { color: var(--mut); padding: 0; margin-bottom: 6px; }
+.rx-dlg .rx-chips label { display: inline-flex; flex-direction: row; padding: 8px 14px; border: 1px solid var(--ln); border-radius: 16px; color: var(--fg); cursor: pointer; font-size: 13px; }
+.rx-dlg .rx-chips input { position: absolute; opacity: 0; pointer-events: none; }
+.rx-dlg .rx-chips label:has(:checked) { background: var(--hd); border-color: var(--hd); color: #fff; }
+.rx-dlg .rx-chips label:has(:focus-visible) { outline: 2px solid var(--hd); outline-offset: 2px; }
+.rx-dlg .rx-lib { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.rx-dlg .rx-lib button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px; border: 1px solid var(--ln); background: var(--rbg); text-align: left; cursor: pointer; min-width: 0; }
+.rx-dlg .rx-lib button.on { border-color: var(--hd); background: var(--sel); }
+.rx-dlg .rx-lib small { color: var(--mut); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rx-dlg .rx-sum { display: grid; grid-template-columns: 180px 1fr; gap: 8px 16px; margin: 0; }
+.rx-dlg .rx-sum dt { color: var(--mut); } .rx-dlg .rx-sum dd { margin: 0; word-break: break-all; }
+.rx-dlg .rx-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--ln); }
+.rx-dlg .rx-list:empty { display: none; }
+.rx-dlg .rx-list li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--ln); }
+.rx-dlg .rx-list li:last-child { border-bottom: 0; }
+.rx-dlg .rx-list li > input[type=text] { flex: 1; min-width: 0; }
+.rx-dlg .rx-list li > input[type=number] { width: 90px; }
+.rx-dlg .rx-list li > span { color: var(--mut); }
+.rx-dlg .rx-err { margin: 0; padding: 8px 20px; }
+.rx-dlg .rx-warn { margin: 0; padding: 8px 20px; color: var(--chg); }
+.rx-dlg .rx-df { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--ln); }
+.rx-dlg button { padding: 7px 20px; border: 1px solid var(--ln); background: var(--rbg); color: var(--fg); font: inherit; cursor: pointer; }
+.rx-dlg button:hover:not(:disabled) { background: var(--sel); }
+.rx-dlg button:disabled { opacity: .5; cursor: default; }
+.rx-dlg button.primary { background: var(--hd); border-color: var(--hd); color: #fff; }
+.rx-dlg button.primary:hover:not(:disabled) { background: #3d4c5f; }
+.rx-dlg .rx-list button { padding: 4px 12px; }

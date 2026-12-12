@@ -82,6 +82,7 @@ fn vm_tools(name: &Value) -> Value {
           "inputSchema": { "type": "object", "required": ["name"], "properties": {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
             "kernel": { "type": "string" }, "initrd": { "type": "string" }, "cmdline": { "type": "string" }, "disk": { "type": "string" }, "disk_size_gb": { "type": "integer", "description": "Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives" },
+            "template": { "type": "string", "description": "Clone this stopped VM's disk into the new VM's folder as a fixed VHD (firmware boot, no disk or kernel given); settings are not copied" },
             "agent": { "type": "boolean", "default": false, "description": "Inject the rhyper guest agent so vm_exec works (needs kernel + initrd)" } } } },
         { "name": "vm_start", "description": "Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb, plus .wslconfig's WSL memory while WSL runs) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "force": { "type": "boolean", "default": false, "description": "Start despite the host memory check" } } } },
@@ -155,6 +156,21 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             let n = vm.name.clone();
             let mut vm = vm;
             // a new empty disk in the VM's folder, e.g. to install from an ISO on a DVD drive
+            // a copy of a stopped VM's disk, like cloning from a template
+            if let Some(src) = s("template") {
+                if vm.disk.is_some() || vm.kernel.is_some() || a.get("disk_size_gb").is_some() { return Err("template clones a disk: leave out disk, kernel and disk_size_gb".into()); }
+                let t = store.load(&src)?;
+                if crate::vm::running(&src) { return Err(format!("stop {src} before cloning it")); }
+                let from = t.disk.ok_or_else(|| format!("{src} has no disk to clone"))?;
+                crate::vm::valid_name(&n)?;
+                if store.exists(&n) { return Err(format!("VM {n} already exists")); }
+                let d = store.vm_dir(&n);
+                std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                let p = d.join("disk.vhd").display().to_string();
+                if let Err(e) = crate::disk::convert(&from, &p, "vhd") { let _ = std::fs::remove_dir_all(&d); return Err(e); }
+                vm.disk = Some(p);
+                return store.create(vm).map(|_| format!("created {n} from {src}")).inspect_err(|_| { let _ = std::fs::remove_dir_all(&d); });
+            }
             let new_disk = match a.get("disk_size_gb").and_then(Value::as_u64) {
                 Some(gb) if vm.disk.is_none() && vm.kernel.is_none() => {
                     crate::vm::valid_name(&n)?;
