@@ -147,5 +147,9 @@ $("wsl-shutdown").addEventListener("click", async () => {
 });
 document.addEventListener("click", () => { $("ctxmenu").hidden = true; });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("ctxmenu").hidden = true; });
+const appWindow = window.__TAURI__.window.getCurrentWindow();
+$("win-min").addEventListener("click", () => appWindow.minimize());
+$("win-max").addEventListener("click", () => appWindow.toggleMaximize());
+$("win-close").addEventListener("click", () => appWindow.close());
 refresh();
 setInterval(refresh, 5000);
