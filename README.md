@@ -31,3 +31,39 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
 2. `rhyperd`: lifecycle, disks, NAT, gRPC/MCP.
 3. Docker host VM template + docker context.
 4. Tauri desktop UI.
+
+## Hyper-V Manager feature parity
+
+Target: every Hyper-V Manager function, in the console UI and the API/MCP.
+Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
+
+**Console**
+- [x] Inventory tree, searchable/sortable machine grid, ribbon, context menu, status bar
+- [x] WSL distros listed read-only (protected)
+- [ ] VM details pane (summary, memory, networking, checkpoints tree)
+- [ ] VM console window (video + keyboard/mouse, enhanced session: clipboard, resolution)
+- [ ] Connect to remote rhyper hosts
+
+**VM lifecycle**
+- [ ] New VM wizard (generation/firmware, memory, network, new/existing/no disk, ISO install)
+- [ ] Start, Turn off, Shut down (guest), Save, Pause/Resume, Reset
+- [ ] Rename, Delete, Export, Import (copy/register/restore), Move storage
+- [ ] Checkpoints: create, apply, revert, rename, delete (subtree), standard + production
+
+**VM settings**
+- [ ] Firmware: boot order, Secure Boot + template, TPM
+- [ ] Processor: count, compatibility, NUMA; memory: startup, dynamic min/max/buffer/weight
+- [ ] SCSI/IDE controllers, hard disks, DVD drives (ISO), physical disk passthrough
+- [ ] Network adapters: switch, VLAN, static/dynamic MAC, bandwidth, advanced
+- [ ] COM ports / named pipes, integration services, automatic start/stop actions
+- [ ] Nested virtualization, GPU partitioning
+
+**Disks**
+- [ ] New/inspect/edit VHDX (fixed, dynamic, differencing), compact, convert, expand, merge
+
+**Networking (Virtual Switch Manager)**
+- [ ] External, internal, private switches; NAT with port forwarding; VLAN
+
+**Host settings**
+- [ ] Default VM/disk paths, NUMA spanning, live migration, storage migration,
+      enhanced session policy, replication (Replica), keyboard / mouse release key
