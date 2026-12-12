@@ -31,7 +31,7 @@ pub(crate) fn runtime_dir() -> PathBuf {
 
 /// The daemon runs as the service: secrets are sealed machine-wide (LocalSystem has no user profile to tie them to).
 pub(crate) fn machine_scope() -> bool {
-    runtime_dir() == machine_runtime()
+    crate::service::active() || runtime_dir() == machine_runtime()
 }
 
 fn endpoint_file() -> PathBuf {

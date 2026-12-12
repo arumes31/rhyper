@@ -7,6 +7,14 @@ use windows_sys::Win32::System::Services::*;
 
 static STATUS: OnceLock<usize> = OnceLock::new();
 
+/// True in the service process: secrets are then sealed machine-wide (LocalSystem's user-scope DPAPI is unusable by clients).
+pub fn active() -> bool { STATUS.get().is_some() }
+
+/// Reports STOPPED and exits once the control handler has returned (exiting inside it fails the SCM's ControlService call).
+fn stop_soon() {
+    std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_millis(200)); set(SERVICE_STOPPED); std::process::exit(0) });
+}
+
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
 fn set(state: SERVICE_STATUS_CURRENT_STATE) {
@@ -23,14 +31,15 @@ unsafe extern "system" fn handler(ctrl: u32, _: u32, _: *mut core::ffi::c_void, 
     match ctrl {
         SERVICE_CONTROL_STOP => {
             crate::host::event(false, "rhyperd service stopping; VMs keep running");
-            set(SERVICE_STOPPED);
-            std::process::exit(0);
+            set(SERVICE_STOP_PENDING);
+            stop_soon();
+            0
         }
         SERVICE_CONTROL_PRESHUTDOWN => {
             set(SERVICE_STOP_PENDING);
             crate::store_from_env().stop_all(); // host shutdown: each VM's automatic stop action
-            set(SERVICE_STOPPED);
-            std::process::exit(0);
+            stop_soon();
+            0
         }
         _ => 0,
     }
