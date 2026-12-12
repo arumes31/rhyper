@@ -193,11 +193,14 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   `vm_install_status` reports the phase from the serial log. `apps` take catalog names
   (`windows_catalog`: 7zip, vscode, vcredist-all, docker-desktop, claude-cli, codex-cli, ...) or
   winget ids; without winget (Server 2019/2022 when the bootstrap fails) ids install from their
-  winget-pkgs manifest. `features` (telnet, hyper-v, wsl, iis, containers, netfx3, sandbox, or raw
+  winget-pkgs manifest; FortiClient VPN (not in winget) comes from Fortinet's signed
+  installer, claude-cli and codex-cli from their official install scripts. `features` (telnet, hyper-v, wsl, iis, containers, netfx3, sandbox, or raw
   names) are enabled first, with `Enable-WindowsOptionalFeature` on clients and
   `Install-WindowsFeature` on Server; Hyper-V, WSL, Sandbox and Docker Desktop turn on
   `nested_virt`. `vm_install_apps` runs the same installer on a running VM over SSH. Server ISOs
-  default to Standard (Desktop Experience); `tpm: false` for Server 2019. Security: the answer media (an ISO
+  default to Standard (Desktop Experience); `tpm: false` for Server 2019. The guest agent is installed from the answer media, so `vm_exec`
+  and `vm_guest_info` work once setup reaches its SSH phase. Measured on this host: Server
+  2019/2022/2025 eval ISOs install in 7-35 min and finish all updates in 84-105 min. Security: the answer media (an ISO
   built with Windows' IMAPI2FS) holds the passwords and Tailscale key, so it stays in
   `<vm>\install\` with an ACL for the current user only, and is deleted once setup is done
   (`vm_install_status`) or with the VM; passwords are never written to `vm.json` or logs. Inside the
