@@ -42,7 +42,8 @@ the existing install in `C:\Program Files\rhyper`:
 - **VMs outlive their daemon**: a test that kills its daemon by pid must also end its VMs' `openvmm.exe`
   processes (see `DaemonGuard` in `rhyperd/tests/mcp_e2e.rs`).
 - **LocalSystem limits**: the service sees no per-user WSL distros (`wsl_list`), cannot open Explorer windows on
-  your desktop (`vm_open_folder`) and reads no `%USERPROFILE%\.wslconfig` for the host memory reserve.
+  your desktop: `rhyperd mcp` and the desktop app run the `wsl_*` tools and open `vm_open_folder`'s folder
+  themselves, as the calling user (`mcp::as_user`).
 - **Uninstall** (Apps & features) removes the service and the program files; never `RHYPER_HOME`, the VMs or
   `%ProgramData%\rhyper`.
 
