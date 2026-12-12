@@ -41,14 +41,25 @@ fn fixed_vhd_footer(path: &str) -> bool {
     std::fs::File::open(path).and_then(|mut f| { f.seek(SeekFrom::End(-512))?; f.read_exact(&mut cookie) }).is_ok() && &cookie == b"conectix"
 }
 
-pub fn create(path: &str, size_gb: u64, format: &str, parent: Option<&str>) -> Result<(), String> {
+/// `allocation`: "fixed" or "dynamic"; empty means the default (VHD fixed, which OpenVMM boots; others dynamic).
+pub fn create(path: &str, size_gb: u64, format: &str, parent: Option<&str>, allocation: &str) -> Result<(), String> {
     if Path::new(path).exists() { return Err(format!("{path} already exists")); }
     if let Some(b) = parent { return create_child(path, format, b); }
     if !(1..=65536).contains(&size_gb) { return Err("size_gb must be 1-65536".into()); }
     let q = qformat(format)?;
     let size = format!("{size_gb}G");
     let mut args = vec!["create", "-q", "-f", q];
-    if q == "vpc" { args.extend(["-o", "subformat=fixed"]); } // OpenVMM boots fixed VHDs
+    match (q, allocation) {
+        ("vpc", "" | "fixed") => args.extend(["-o", "subformat=fixed"]),
+        ("vpc", "dynamic") => args.extend(["-o", "subformat=dynamic"]),
+        ("vhdx", "fixed") => args.extend(["-o", "subformat=fixed"]),
+        ("qcow2" | "raw", "fixed") => args.extend(["-o", "preallocation=full"]),
+        ("vmdk", "fixed") => args.extend(["-o", "subformat=monolithicFlat"]),
+        ("vdi", "fixed") => args.extend(["-o", "static=on"]),
+        (_, "" | "dynamic") => {}
+        (_, "fixed") => return Err(format!("{format} has no fixed allocation")),
+        _ => return Err("allocation must be fixed or dynamic".into()),
+    }
     args.extend([path, &size]);
     run(&args).map(|_| ())
 }
@@ -69,6 +80,46 @@ fn create_child(path: &str, format: &str, parent: &str) -> Result<(), String> {
 pub fn merge(path: &str) -> Result<(), String> {
     if info(path)?["backing-filename"].is_null() { return Err(format!("{path} has no parent disk")); }
     run(&["commit", "-q", path]).map(|_| ())
+}
+
+/// Rewrites a disk to the same format, dropping unused blocks, then replaces it. A fixed VHD stays fixed.
+pub fn compact(path: &str) -> Result<(), String> {
+    let i = info(path)?;
+    if !i["backing-filename"].is_null() { return Err(format!("{path} is a differencing disk; merge it first")); }
+    let q = i["format"].as_str().unwrap_or("raw").to_string();
+    let tmp = format!("{path}.compacting");
+    let _ = std::fs::remove_file(&tmp);
+    let mut args = vec!["convert", "-q", "-f", &q, "-O", &q];
+    if q == "vpc" && openvmm_native(path)? { args.extend(["-o", "subformat=fixed"]); }
+    args.extend([path, &tmp]);
+    // write a temp file first, so a failure never leaves a half-written disk
+    if let Err(e) = run(&args) { let _ = std::fs::remove_file(&tmp); return Err(e); }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Sets the disk's virtual size; shrinking (which cuts data off the end) needs `shrink`.
+pub fn resize(path: &str, size_gb: u64, shrink: bool) -> Result<(), String> {
+    if !(1..=65536).contains(&size_gb) { return Err("size_gb must be 1-65536".into()); }
+    let i = info(path)?;
+    let (cur, new) = (i["virtual-size"].as_u64().unwrap_or(0), size_gb << 30);
+    if new < cur && !shrink { return Err(format!("{path} is {cur} bytes; {size_gb} GB would shrink it and lose data at the end: pass shrink: true")); }
+    let f = i["format"].as_str().unwrap_or("raw");
+    let size = format!("{size_gb}G");
+    let mut args = vec!["resize", "-q", "-f", f];
+    if new < cur { args.push("--shrink"); }
+    args.extend([path, &size]);
+    run(&args).map(|_| ())
+}
+
+/// `qemu-img check`: leaks and corruption, as qemu-img reports them.
+pub fn check(path: &str) -> Result<Value, String> {
+    let f = info(path)?["format"].as_str().unwrap_or("raw").to_string();
+    let out = Command::new(qemu_img()).args(["check", "--output=json", "-f", &f, path]).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
+    // exit 2 = corruption, 3 = leaks: still a report; formats without checks fail with a message
+    match serde_json::from_slice::<Value>(&out.stdout) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+    }
 }
 
 pub fn convert(src: &str, dest: &str, format: &str) -> Result<(), String> {

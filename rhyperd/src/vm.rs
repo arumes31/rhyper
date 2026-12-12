@@ -153,6 +153,8 @@ pub struct Drive {
     pub path: String,
     pub dvd: bool,
     pub read_only: bool,
+    /// "scsi" (default) or "nvme" (OpenVMM --nvme; UEFI and Linux VMs).
+    pub bus: String,
 }
 
 impl Settings {
@@ -190,6 +192,8 @@ impl Settings {
         }
         for d in &self.drives {
             if !Path::new(&d.path).is_file() { return Err(format!("file not found: {}", d.path)); }
+            one_of(&d.bus, &["scsi", "nvme"], "drive bus")?;
+            if d.bus == "nvme" && (d.dvd || self.firmware == "bios") { return Err("bus nvme takes hard disks on UEFI or Linux VMs, not DVDs or BIOS".into()); }
         }
         if !self.mac.is_empty() {
             let ok = self.mac.split('-').count() == 6 && self.mac.split('-').all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
@@ -313,9 +317,10 @@ impl Store {
         let bios = st.firmware == "bios";
         let mut a: Vec<String> = Vec::new();
         let mut push = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
-        // every drive: (path, dvd, read_only); the boot disk first
+        // every SCSI/IDE drive: (path, dvd, read_only); the boot disk first. NVMe drives go separately.
         let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, false))
-            .chain(st.drives.iter().map(|d| (d.path.clone(), d.dvd, d.read_only))).collect();
+            .chain(st.drives.iter().filter(|d| d.bus != "nvme").map(|d| (d.path.clone(), d.dvd, d.read_only))).collect();
+        let nvme: Vec<String> = st.drives.iter().filter(|d| d.bus == "nvme").map(|d| format!("file:{}{}", d.path, if d.read_only { ",ro" } else { "" })).collect();
         let flags = |dvd: bool, ro: bool| format!("{}{}", if dvd { ",dvd" } else { "" }, if ro && !dvd { ",ro" } else { "" });
         if bios {
             // Hyper-V's BIOS and VGA ROMs: OpenVMM loads them from System32, which loses them with the Hyper-V role
@@ -345,6 +350,7 @@ impl Store {
                 push(&["--vmbus-scsi", "id=scsi0"]);
                 for (p, dvd, ro) in &drives { push(&["--disk", &format!("file:{p}{},on=scsi0", flags(*dvd, *ro))]); }
             }
+            for n in &nvme { push(&["--nvme", n]); }
         }
         let smbios: Vec<String> = [("manufacturer", &st.smbios_manufacturer), ("product", &st.smbios_product), ("serial", &st.smbios_serial), ("uuid", &st.smbios_uuid)]
             .iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!(",{k}={v}")).collect();
@@ -368,7 +374,7 @@ impl Store {
             push(&["--net", &net]);
         }
         // VMBus devices on a Linux direct-boot VM need the Hyper-V enlightenments
-        if linux && (!drives.is_empty() || st.network || !st.switch.is_empty()) { push(&["--hv"]); }
+        if linux && (!drives.is_empty() || !nvme.is_empty() || st.network || !st.switch.is_empty()) { push(&["--hv"]); }
         if let Some(port) = st.vnc_port { push(&["--gfx", "--vnc-port", &port.to_string()]); }
         if st.nested_virt { push(&["--nested-virt"]); }
         if st.on_guest_reset == "halt" { push(&["--guest-reset-action", "halt"]); }
@@ -385,6 +391,43 @@ impl Store {
     }
 
     /// Changes a stopped VM's settings (Hyper-V's Settings dialog).
+    /// Every disk file a VM refers to (boot disk and drives), with the VM's name and whether it runs.
+    fn disk_refs(&self) -> Vec<(PathBuf, String, bool)> {
+        let canon = |p: &str| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        self.list().into_iter().flat_map(|(vm, r)| {
+            let paths: Vec<String> = vm.disk.iter().cloned().chain(vm.settings.drives.iter().map(|d| d.path.clone())).collect();
+            paths.into_iter().map(move |p| (canon(&p), vm.name.clone(), r))
+        }).collect()
+    }
+
+    /// Err if a running VM uses any of `paths`.
+    pub fn refuse_if_in_use(&self, paths: &[&str]) -> Result<(), String> {
+        let refs = self.disk_refs();
+        for p in paths {
+            let c = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+            if let Some((_, vm, _)) = refs.iter().find(|(r, _, run)| *run && *r == c) { return Err(format!("VM {vm} is running and uses {p}; stop it first")); }
+        }
+        Ok(())
+    }
+
+    /// Disk files under the VM store that no VM refers to (checkpoints are left out).
+    pub fn orphan_disks(&self) -> Vec<String> {
+        let refs: Vec<PathBuf> = self.disk_refs().into_iter().map(|(p, _, _)| p).collect();
+        let mut out = Vec::new();
+        let mut todo = vec![self.root.clone()];
+        while let Some(d) = todo.pop() {
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() { if e.file_name() != "checkpoints" { todo.push(p); } continue; }
+                let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+                let c = fs::canonicalize(&p).unwrap_or(p.clone());
+                if ["img", "raw", "vhd", "vhdx", "vmdk", "qcow2", "vdi", "hdd", "hds"].contains(&ext.as_str()) && !refs.contains(&c) { out.push(p.display().to_string()); }
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub fn configure(&self, name: &str, settings: Settings, cpus: Option<u32>, memory_mb: Option<u32>) -> Result<(), String> {
         let mut vm = self.load(name)?;
         if running(name) { return Err(format!("{name} is running; stop it first")); }
