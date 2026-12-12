@@ -202,6 +202,9 @@ fn seed_files(d: Distro, o: &Opts, agent: Vec<(String, Vec<u8>)>) -> Vec<(String
     }
 }
 
+/// Whether two frames differ by more than a blinking text cursor (a few hundred bytes).
+fn differs(a: &[u8], b: &[u8]) -> bool { a.len() != b.len() || a.iter().zip(b).filter(|(x, y)| x != y).count() > 4096 }
+
 /// Waits for GRUB's menu and types `lines` at its command line. The menu is recognised by its answer to the arrow
 /// keys: Down changes the screen and Up restores it exactly (firmware screens do not react; the first Down also
 /// stops GRUB's countdown).
@@ -217,7 +220,7 @@ fn drive_grub(port: u16, lines: &[&str], deadline: Instant) -> Result<(), String
         c.tap(KEY_DOWN)?; pause(); c.shot()?;
         let b = c.fb.clone();
         c.tap(KEY_UP)?; pause(); c.shot()?;
-        if a != b && c.fb == a && a.iter().any(|&p| p != 0) { break; }
+        if differs(&a, &b) && !differs(&c.fb, &a) && a.iter().any(|&p| p != 0) { break; }
         std::thread::sleep(Duration::from_millis(600));
     }
     c.tap('c' as u32)?;
@@ -243,7 +246,7 @@ fn drive_alpine(port: u16, deadline: Instant) -> Result<(), String> {
         if Instant::now() > deadline { return Err("Alpine's login prompt did not show up".into()); }
         std::thread::sleep(Duration::from_millis(500));
         c.shot()?;
-        if c.fb != last { last = c.fb.clone(); since = Instant::now(); }
+        if differs(&c.fb, &last) { last = c.fb.clone(); since = Instant::now(); }
         if start.elapsed() > Duration::from_secs(20) && since.elapsed() > Duration::from_secs(8) && last.iter().any(|&p| p != 0) { break; }
     }
     for t in [ALPINE_LOGIN, ALPINE_RUN] {
