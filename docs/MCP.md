@@ -38,6 +38,10 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
 | `secure_boot` | boolean |  |  |
 | `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
+| `smbios_manufacturer` | string |  | SMBIOS system manufacturer (sys_vendor); empty = default |
+| `smbios_product` | string |  | SMBIOS product name |
+| `smbios_serial` | string |  | SMBIOS serial number |
+| `smbios_uuid` | string |  | SMBIOS system UUID: a GUID or "random" |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
 | `tpm` | boolean |  |  |
 | `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
@@ -152,6 +156,10 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
 | `secure_boot` | boolean |  |  |
 | `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
+| `smbios_manufacturer` | string |  | SMBIOS system manufacturer (sys_vendor); empty = default |
+| `smbios_product` | string |  | SMBIOS product name |
+| `smbios_serial` | string |  | SMBIOS serial number |
+| `smbios_uuid` | string |  | SMBIOS system UUID: a GUID or "random" |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
 | `tpm` | boolean |  |  |
 | `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
@@ -204,6 +212,15 @@ Run a shell command inside a running VM through the rhyper guest agent (commands
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `timeout_s` | integer |  |  |
+
+## `vm_guest_info`
+
+Guest OS name, kernel, hostname and uptime of a running VM, through the rhyper guest agent.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 
 ## `vm_serial`
 
