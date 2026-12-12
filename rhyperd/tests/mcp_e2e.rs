@@ -909,7 +909,7 @@ fn agent_install_in_disk_linux_guest() {
     rhyperd::agent_media::build_iso(&[("user-data".into(), user_data.into()), ("meta-data".into(), b"instance-id: rhyper-dl\n".to_vec())], &seed, "cidata").unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut m = Mcp::start(&home);
-    let (t, err) = m.tool("vm_create", json!({ "name": "dl", "cpus": 2, "memory_mb": 2048, "disk": img, "agent": true, "network": true,
+    let (t, err) = m.tool("vm_create", json!({ "name": "dl", "cpus": 2, "memory_mb": 4096, "disk": img, "agent": true, "network": true,
         "port_forwards": [format!("tcp::{port}-:22")], "drives": [{ "path": seed, "dvd": true, "read_only": true }] }));
     assert!(!err, "{t}");
     assert!(home.join("vms").join("dl").join("agent.key").exists(), "per-VM key");
