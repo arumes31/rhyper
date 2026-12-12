@@ -7,11 +7,13 @@ Run the app against a throwaway VM store and daemon so tests never touch real VM
 cd ui/src-tauri; cargo build; cd ../../rhyperd; cargo build; cd ../ui/src-tauri
 $t = "$env:TEMP\rhyper-uitest"
 $env:RHYPER_HOME = "$t\vms"; $env:RHYPER_RUNTIME = "$t\run"; $env:RHYPER_DEVTOOLS_PORT = '9333'
+$env:RHYPER_WEBVIEW_DATA = "$t\webview"   # debug builds: own WebView2 profile, so several app instances can run
 Start-Process .\target\debug\rhyper-ui.exe
 node ../tests/uitest-nodes.mjs   # nodes: starts its own TLS node daemon; Add node, VM on the node, Remove
 node ../tests/uitest-vms.mjs     # rhyper VMs: New VM dialog, serial console, power actions, delete
 node ../tests/uitest-views.mjs   # views, ribbon, stacks, CPU/memory, logs, container shell, clipboard
 node ../tests/uitest.mjs         # WSL actions on a throwaway distro "rhyper-test"
+node ../tests/uitest-console.mjs # graphical console: UEFI VM with a VNC port, screenshot, scale, fullscreen, Ctrl+Alt+Del
 ```
 
 - `uitest-vms.mjs` boots OpenVMM's test kernel (`cargo xflowey restore-packages` in the OpenVMM tree).

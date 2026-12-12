@@ -334,6 +334,76 @@ async fn rhyper_tool(daemon: State<'_, Daemon>, tool: String, args: serde_json::
     unreachable!()
 }
 
+/// Graphical console: a one-shot WebSocket-to-TCP bridge from noVNC to a running local VM's VNC port.
+/// Returns the ws:// URL; it accepts one connection within 30 s, on 127.0.0.1 with a random path token.
+#[tauri::command]
+async fn vnc_open(daemon: State<'_, Daemon>, name: String) -> Result<String, String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::{handshake::server::{ErrorResponse, Request, Response}, http::StatusCode, Message};
+    let list: serde_json::Value = serde_json::from_str(&rhyper_tool(daemon, "vm_list".into(), serde_json::json!({})).await?).map_err(|e| e.to_string())?;
+    let port = list.as_array().into_iter().flatten()
+        .find(|v| v["vm"]["name"] == name.as_str() && v["running"] == true)
+        .and_then(|v| v["vm"]["vnc_port"].as_u64())
+        .ok_or_else(|| format!("{name} is not a running local VM with a VNC port"))? as u16;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let path = format!("/{}", vnc_token());
+    let url = format!("ws://{addr}{path}");
+    tauri::async_runtime::spawn(async move {
+        let Ok(Ok((tcp, _))) = tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept()).await else { return };
+        drop(listener);
+        let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+            if req.uri().path() == path { return Ok(resp); }
+            let mut e = ErrorResponse::new(None);
+            *e.status_mut() = StatusCode::FORBIDDEN;
+            Err(e)
+        };
+        let Ok(ws) = tokio_tungstenite::accept_hdr_async(tcp, check).await else { return };
+        let Ok(vnc) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return };
+        let (mut wtx, mut wrx) = ws.split();
+        let (mut vr, mut vw) = vnc.into_split();
+        let up = async {
+            while let Some(Ok(m)) = wrx.next().await {
+                match m {
+                    Message::Binary(d) => if vw.write_all(&d).await.is_err() { break },
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        };
+        let down = async {
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n @ 1..) = vr.read(&mut buf).await {
+                if wtx.send(Message::binary(buf[..n].to_vec())).await.is_err() { break; }
+            }
+            let _ = wtx.close().await;
+        };
+        futures_util::future::select(Box::pin(up), Box::pin(down)).await;
+    });
+    Ok(url)
+}
+
+/// shortcut: 128 bits from std's randomly keyed SipHash, enough for a localhost one-shot path; use a CSPRNG crate if it ever leaves 127.0.0.1.
+fn vnc_token() -> String {
+    use std::hash::BuildHasher;
+    let s = std::collections::hash_map::RandomState::new();
+    format!("{:016x}{:016x}", s.hash_one(1u8), s.hash_one(std::time::SystemTime::now()))
+}
+
+/// Saves a console screenshot (PNG bytes) to Pictures\rhyper and returns its path.
+#[tauri::command]
+async fn save_screenshot(name: String, png: Vec<u8>) -> Result<String, String> {
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("not a PNG image".into()); }
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let dir = std::path::PathBuf::from(std::env::var_os("USERPROFILE").ok_or("USERPROFILE not set")?).join("Pictures").join("rhyper");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let path = dir.join(format!("{safe}-{secs}.png"));
+    std::fs::write(&path, png).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 /// Native clipboard: WebView2's navigator.clipboard.readText waits on a permission prompt.
 #[tauri::command]
 async fn clipboard_read() -> Result<String, String> {
@@ -379,13 +449,19 @@ fn main() {
                 )),
                 _ => builder,
             };
+            // Debug builds only: RHYPER_WEBVIEW_DATA gives test instances their own WebView2 profile (one profile, one instance).
+            #[cfg(debug_assertions)]
+            let builder = match std::env::var_os("RHYPER_WEBVIEW_DATA") {
+                Some(d) => builder.data_directory(d.into()),
+                None => builder,
+            };
             builder.build()?;
             tray(app)?;
             Ok(())
         })
         .manage(Terms::default())
         .manage(Daemon::default())
-        .invoke_handler(tauri::generate_handler![rhyper_tool, clipboard_read, clipboard_write, term_open, term_write, term_resize, term_close, list_vms, wsl_action, wsl_shutdown, docker_list, docker_stats, docker_action, docker_logs, networks, host_info])
+        .invoke_handler(tauri::generate_handler![rhyper_tool, clipboard_read, clipboard_write, vnc_open, save_screenshot, term_open, term_write, term_resize, term_close, list_vms, wsl_action, wsl_shutdown, docker_list, docker_stats, docker_action, docker_logs, networks, host_info])
         .run(tauri::generate_context!())
         .expect("error while running rhyper");
 }

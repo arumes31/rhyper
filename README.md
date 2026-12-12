@@ -41,7 +41,9 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   - **Machines**: WSL distros with state, version, default; start, stop, restart, set default,
     inline terminal, shut down WSL. Every WSL distro is protected: rhyper never deletes one.
     rhyper VMs (OpenVMM): New VM dialog (Linux kernel or UEFI disk boot, CPUs, memory), start,
-    turn off, restart, delete, serial console docked in the app. Actions never interleave.
+    turn off, restart, delete, serial console docked in the app. Graphical console for running local
+    VMs with a VNC port: noVNC 1.7.0 (vendored in ui/src/vendor/novnc) over a one-shot WebSocket-to-TCP
+    bridge on 127.0.0.1, with Ctrl+Alt+Del, screenshot to PNG (Pictures\rhyper), scale to fit and fullscreen. Actions never interleave.
   - **Docker**: containers grouped by compose stack (tree + grid), CPU and memory, start/stop/restart,
     logs and an interactive shell (`docker exec`) docked inside the app.
   - **Networks**: adapters (state, IPv4, MAC, speed) and NAT networks.
@@ -118,7 +120,8 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 - [x] WSL distros: list (state, version, default), start, stop, restart, terminal,
       set default, delete (refused for Docker Desktop's distros), shut down WSL
 - [ ] VM details pane (summary, memory, networking, checkpoints tree)
-- [ ] VM console window (video + keyboard/mouse, enhanced session: clipboard, resolution)
+- [x] VM console (video + keyboard/mouse over VNC): Ctrl+Alt+Del, screenshot, scale to fit, fullscreen
+- [ ] Enhanced session: clipboard, resolution
 - [x] Connect to remote rhyper hosts (nodes over pinned TLS)
 
 **VM lifecycle**

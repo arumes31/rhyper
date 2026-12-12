@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="style.css">
   <script src="vendor/xterm/xterm.js" defer></script>
   <script src="vendor/xterm/addon-fit.js" defer></script>
+  <script type="module" src="console.js"></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -26,6 +27,11 @@
     <symbol id="i-statusbar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M3 16h18"/></symbol>
     <symbol id="i-net" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-4h12v4"/></symbol>
     <symbol id="i-container" viewBox="0 0 24 24"><path d="M3 8l9-4 9 4-9 4zM3 8v8l9 4 9-4V8M12 12v8"/></symbol>
+    <symbol id="i-console" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 21h8M12 17v4M7 8h10v5H7z"/></symbol>
+    <symbol id="i-cad" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="1.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 8h4l2-3h6l2 3h4v11H3z"/><circle cx="12" cy="13" r="3.5"/></symbol>
+    <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5M9 9l-5-5M15 9l5-5M9 15l-5 5M15 15l5 5"/></symbol>
+    <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
     <symbol id="i-logs" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 15h7M9 18h4"/></symbol>
     <symbol id="i-stack" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5zM3 13l9 5 9-5M3 17l9 5 9-5"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M16 8V4H4v12h4"/></symbol>
@@ -95,6 +101,7 @@
     </div>
     <div class="group">
       <div class="buttons">
+        <button class="rb" data-act="console" disabled><svg><use href="#i-console"/></svg>Console</button>
         <button class="rb" data-act="terminal" disabled><svg><use href="#i-terminal"/></svg>Terminal</button>
         <button class="rb" data-act="logs" disabled><svg><use href="#i-logs"/></svg>Logs</button>
         <button class="rb" data-act="default" disabled><svg><use href="#i-default"/></svg>Set<br>default</button>
@@ -151,12 +158,17 @@
         <header>
           <span id="dock-title"></span>
           <span class="dock-actions">
+            <button class="icon-btn vnc-only" id="vnc-cad" title="Send Ctrl+Alt+Del" aria-label="Send Ctrl+Alt+Del" hidden><svg><use href="#i-cad"/></svg></button>
+            <button class="icon-btn vnc-only" id="vnc-shot" title="Screenshot to PNG" aria-label="Screenshot to PNG" hidden><svg><use href="#i-camera"/></svg></button>
+            <button class="icon-btn vnc-only" id="vnc-scale" title="Scale to fit" aria-label="Scale to fit" aria-pressed="true" hidden><svg><use href="#i-fit"/></svg></button>
+            <button class="icon-btn vnc-only" id="vnc-full" title="Fullscreen" aria-label="Fullscreen" aria-pressed="false" hidden><svg><use href="#i-fullscreen"/></svg></button>
             <button class="icon-btn" id="dock-copy" title="Copy all" aria-label="Copy all"><svg><use href="#i-copy"/></svg></button>
             <button class="icon-btn" id="dock-close" title="Close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
           </span>
         </header>
         <pre id="logs-text" tabindex="0"></pre>
         <div id="term" class="term"></div>
+        <div id="vnc" class="vnc" hidden></div>
       </section>
     </main>
   </div>
@@ -169,6 +181,7 @@
     <li role="menuitem" data-act="pause">Pause</li>
     <li role="menuitem" data-act="resume">Resume</li>
     <li class="sep"></li>
+    <li role="menuitem" data-act="console">Open console</li>
     <li role="menuitem" data-act="terminal">Open terminal</li>
     <li role="menuitem" data-act="logs">Show logs</li>
     <li role="menuitem" data-act="default">Set as default</li>
