@@ -1,0 +1,35 @@
+# Contributing
+
+## Dev setup (Windows)
+
+- **Rust**: the MSVC toolchain pinned in `rust-toolchain.toml` (rustup picks it up).
+- **Windows features**: `HypervisorPlatform` (WHP) on; see `docs/TROUBLESHOOTING.md`.
+- **OpenVMM**: clone and build it at `D:\BUILD\openvmm`, with TPM support:
+  `cargo build --features tpm` (needs Perl, LLVM and NASM). rhyperd uses
+  `D:\BUILD\openvmm\target\debug\openvmm.exe` unless `RHYPER_OPENVMM` points elsewhere.
+  `cargo xflowey restore-packages` in the OpenVMM tree fetches the test kernel the e2e and UI tests boot.
+- **Node.js** for the UI suites: `C:\Program Files\nodejs` (call `node.exe` by full path if it is not on `PATH`).
+- **Guest agent**: a static Linux binary, built in Docker:
+  `docker run --rm -v "<repo>/agent:/src" -w /src rust:1-alpine sh -c "apk add musl-dev && cargo build --release"`.
+- **qemu-img** for disk tools: `choco install qemu-img` (or `RHYPER_QEMU_IMG`).
+
+## Tests
+
+```powershell
+cd rhyperd; cargo test --lib    # fast unit tests, incl. MCP schema checks and docs/MCP.md freshness
+cd rhyperd; cargo test          # plus the MCP end-to-end suite (tests/mcp_e2e.rs): boots real VMs
+cd agent; cargo test            # in rust:1-alpine
+cd ui/src-tauri; cargo test
+```
+
+UI suites drive the real app against a throwaway store and daemon: see `ui/tests/README.md`.
+
+After changing an MCP tool, regenerate the reference:
+`cd rhyperd; $env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`, and commit `docs/MCP.md`.
+
+## Rules
+
+- Never commit to `main`: work on a branch and open a pull request.
+- No AI attribution in commits or pull requests (no `Co-authored-by` for AI tools, no "Generated with" lines).
+- Host JS, CSS, fonts and other assets locally in the app; no external CDNs.
+- Update the README when a change is significant.

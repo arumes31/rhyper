@@ -213,3 +213,57 @@ pub fn relay() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Markdown reference of every MCP tool, as `docs/MCP.md` holds it.
+    fn reference() -> String {
+        let mut md = String::from("# MCP tools\n\nGenerated from `rhyperd/src/mcp.rs` by the `mcp_reference_is_current` test; do not edit by hand.\nRegenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.\n");
+        for t in tools().as_array().unwrap() {
+            md += &format!("\n## `{}`\n\n{}\n", t["name"].as_str().unwrap(), t["description"].as_str().unwrap());
+            let req: Vec<&str> = t["inputSchema"]["required"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let props = t["inputSchema"]["properties"].as_object().unwrap();
+            if props.is_empty() { md += "\nNo arguments.\n"; continue; }
+            md += "\n| Argument | Type | Required | Description |\n|---|---|---|---|\n";
+            for (k, v) in props {
+                let ty = match &v["enum"] {
+                    Value::Array(e) => e.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", "),
+                    _ => v["type"].to_string().replace('"', ""),
+                };
+                let desc = v["description"].as_str().unwrap_or("").replace('|', "\\|");
+                md += &format!("| `{k}` | {ty} | {} | {desc} |\n", if req.contains(&k.as_str()) { "yes" } else { "" });
+            }
+        }
+        md
+    }
+
+    #[test]
+    fn mcp_reference_is_current() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/MCP.md");
+        let want = reference();
+        if std::env::var_os("RHYPER_UPDATE_DOCS").is_some() { std::fs::write(path, &want).unwrap(); }
+        let have = std::fs::read_to_string(path).unwrap_or_default().replace("\r\n", "\n");
+        assert!(have == want, "docs/MCP.md is stale: rerun with RHYPER_UPDATE_DOCS=1");
+    }
+
+    #[test]
+    fn tool_schemas_are_valid_and_handled() {
+        // shortcut: checks call()'s match arms in the source instead of calling each tool, which would touch HNS and keys
+        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs")); // node_* tools are handled in node.rs
+        let mut seen = std::collections::HashSet::new();
+        for t in tools().as_array().unwrap() {
+            let name = t["name"].as_str().filter(|n| !n.is_empty()).expect("tool name");
+            assert!(seen.insert(name.to_string()), "duplicate tool {name}");
+            assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()), "{name}: description");
+            let s = &t["inputSchema"];
+            assert_eq!(s["type"], "object", "{name}: inputSchema type");
+            let props = s["properties"].as_object().unwrap_or_else(|| panic!("{name}: properties"));
+            for r in s["required"].as_array().into_iter().flatten() {
+                assert!(props.contains_key(r.as_str().unwrap()), "{name}: required {r} not in properties");
+            }
+            assert!(src.contains(&format!("\"{name}\" =>")), "{name}: not handled in call");
+        }
+    }
+}

@@ -1,0 +1,247 @@
+# MCP tools
+
+Generated from `rhyperd/src/mcp.rs` by the `mcp_reference_is_current` test; do not edit by hand.
+Regenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.
+
+## `vm_list`
+
+List rhyper VMs with their configuration and running state.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_create`
+
+Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `agent` | boolean |  | Inject the rhyper guest agent so vm_exec works (needs kernel + initrd) |
+| `auto_start` | boolean |  | Start when the rhyper daemon starts |
+| `boot_order` | array |  | BIOS boot order |
+| `cmdline` | string |  |  |
+| `cpus` | integer |  |  |
+| `disk` | string |  |  |
+| `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
+| `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `initrd` | string |  |  |
+| `kernel` | string |  |  |
+| `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
+| `memory_mb` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest |
+| `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `notes` | string |  |  |
+| `on_guest_reset` | `"reset"`, `"halt"` |  |  |
+| `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
+| `secure_boot` | boolean |  |  |
+| `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
+| `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `tpm` | boolean |  |  |
+| `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
+
+## `vm_start`
+
+Start a VM.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_stop`
+
+Turn off a VM immediately (like pulling the power).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_shutdown`
+
+Shut down a VM cleanly from inside (needs the guest agent). Waits until it has powered off.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `timeout_s` | integer |  |  |
+
+## `disk_create`
+
+Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `format` | `"raw"`, `"vhd"`, `"vhdx"`, `"vmdk"`, `"qcow2"`, `"vdi"`, `"parallels"` |  |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+| `size_gb` | integer | yes |  |
+
+## `disk_convert`
+
+Convert a disk between formats (raw, vhd, vhdx, vmdk, qcow2, vdi, parallels), e.g. import a VMware VMDK or export to QCOW2. vm_create also converts a non-native disk automatically.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `dest` | string | yes |  |
+| `format` | `"raw"`, `"vhd"`, `"vhdx"`, `"vmdk"`, `"qcow2"`, `"vdi"`, `"parallels"` | yes |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `source` | string | yes |  |
+
+## `disk_info`
+
+Format, virtual size and allocation of a disk file.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+
+## `vm_checkpoint`
+
+Checkpoints of a stopped VM's disk: op create, restore, delete or list. Restore replaces the VM's current disk contents.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `checkpoint` | string |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `op` | `"create"`, `"restore"`, `"delete"`, `"list"` | yes |  |
+
+## `vm_pause`
+
+Pause a running VM (its processors stop; memory is kept).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_resume`
+
+Resume a paused VM.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_configure`
+
+Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `auto_start` | boolean |  | Start when the rhyper daemon starts |
+| `boot_order` | array |  | BIOS boot order |
+| `cpus` | integer |  |  |
+| `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
+| `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
+| `memory_mb` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest |
+| `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `notes` | string |  |  |
+| `on_guest_reset` | `"reset"`, `"halt"` |  |  |
+| `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
+| `secure_boot` | boolean |  |  |
+| `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
+| `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `tpm` | boolean |  |  |
+| `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
+
+## `switch_create`
+
+Create a virtual switch like Hyper-V's: private (VMs only), internal (VMs and this host), nat (DHCP, DNS and NAT, like the Default Switch) or external (bridged to a physical adapter; the host's connection on it is shared). Attach VMs with the switch setting.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `adapter` | string |  | external: physical adapter name (see switch_list) |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `subnet` | string |  | internal/nat: a.b.c.0/24; the host is .1 |
+| `type` | `"private"`, `"internal"`, `"nat"`, `"external"` | yes |  |
+
+## `switch_list`
+
+Virtual switches and the physical adapters an external switch can use.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `switch_delete`
+
+Delete a virtual switch no VM uses.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_delete`
+
+Delete a stopped VM's definition and logs. Disk files given at create time are kept.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_exec`
+
+Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key). Returns exit code, stdout and stderr.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `command` | string | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `timeout_s` | integer |  |  |
+
+## `vm_serial`
+
+Read the last lines of a VM's serial console.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `lines` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `node_info`
+
+This machine's node identity for pairing: TLS certificate fingerprint and remote token (secret). Remote access is on only when the daemon runs with --listen.
+
+No arguments.
+
+## `node_add`
+
+Add another rhyper node. Connects over TLS, checks the certificate fingerprint and the token, then saves it.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `address` | string | yes | host:port |
+| `fingerprint` | string | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `token` | string | yes |  |
+
+## `node_list`
+
+List added nodes and whether each is reachable.
+
+No arguments.
+
+## `node_remove`
+
+Forget a node.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
