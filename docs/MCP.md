@@ -294,3 +294,32 @@ No arguments.
 Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.
 
 No arguments.
+
+## `wsl_list`
+
+WSL distros on this machine: name, state, version and whether it is the default.
+
+No arguments.
+
+## `wsl_action`
+
+Start, stop or set_default a WSL distro, or shutdown all of WSL (no name). Distros are never deleted; Docker Desktop's distros are not stopped.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `action` | `"start"`, `"stop"`, `"set_default"`, `"shutdown"` | yes |  |
+| `name` | string |  |  |
+
+## `wsl_online`
+
+WSL distros that can be installed (wsl --list --online).
+
+No arguments.
+
+## `wsl_install`
+
+Install a WSL distro from wsl_online without launching it.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes |  |

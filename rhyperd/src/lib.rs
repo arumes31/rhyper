@@ -10,6 +10,7 @@ pub mod node;
 pub mod secret;
 pub mod switch;
 pub mod vm;
+pub mod wsl;
 
 use std::path::PathBuf;
 

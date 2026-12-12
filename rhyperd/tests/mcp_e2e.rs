@@ -78,7 +78,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_diagnostics"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_diagnostics", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -248,6 +248,7 @@ fn manage_vms_on_another_node_over_tls() {
     assert!(add(&mut m, &fp, &token).1, "duplicate node name");
     let nodes: Value = serde_json::from_str(&m.tool("node_list", json!({})).0).unwrap();
     assert_eq!((nodes[0]["name"].as_str(), nodes[0]["online"].as_bool()), (Some("n1"), Some(true)));
+    assert!(nodes[0]["latency_ms"].is_u64(), "{nodes}");
     assert!(m.tool("vm_list", json!({ "node": "nope" })).0.contains("unknown node"));
 
     // a VM on the node: created, started and controlled from here; it lives in the node's store
@@ -270,6 +271,7 @@ fn manage_vms_on_another_node_over_tls() {
         let mut c = rhyperd::node::connect(&rnode).unwrap();
         assert!(c.tool("node_list", json!({})).unwrap_err().contains("only available locally"));
         assert!(c.tool("vm_list", json!({ "node": "n1" })).unwrap_err().contains("not allowed"));
+        assert!(c.tool("wsl_list", json!({})).unwrap_err().contains("only available locally"), "WSL tools are not served remotely");
         assert!(c.request("rhyper/shutdown", json!({})).is_err() || std::net::TcpStream::connect(&addr).is_ok());
         assert!(std::net::TcpStream::connect(&addr).is_ok(), "remote shutdown must be ignored");
     }
@@ -279,6 +281,51 @@ fn manage_vms_on_another_node_over_tls() {
     assert!(!remote.join("vms").join("rv").exists());
     assert!(!m.tool("node_remove", json!({ "name": "n1" })).1);
     assert_eq!(m.tool("node_list", json!({})).0.trim(), "[]");
+}
+
+/// A node that does not answer is listed offline, and calls to it fail after the retries.
+#[test]
+fn dead_node_is_offline() {
+    let home = std::env::temp_dir().join(format!("rhyperd-dead-{}", std::process::id()));
+    let _g = DaemonGuard(home.clone());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port(); // closed again: nothing listens
+    std::fs::create_dir_all(home.join("run")).unwrap();
+    std::fs::write(home.join("run").join("nodes.json"), json!([{ "name": "dead", "address": format!("127.0.0.1:{port}"), "fingerprint": "0".repeat(64), "token": "t" }]).to_string()).unwrap();
+    let mut m = Mcp::start(&home);
+    let nodes: Value = serde_json::from_str(&m.tool("node_list", json!({})).0).unwrap();
+    assert_eq!((nodes[0]["online"].as_bool(), nodes[0]["latency_ms"].is_null()), (Some(false), true), "{nodes}");
+    let t = Instant::now();
+    assert!(m.tool("vm_list", json!({ "node": "dead" })).1);
+    assert!(t.elapsed() >= Duration::from_millis(3500), "retried with backoff");
+}
+
+/// WSL tools: list, refusals and starting the disposable rhyper-test distro. Nothing is installed, stopped or shut down.
+#[test]
+fn wsl_tools() {
+    let home = std::env::temp_dir().join(format!("rhyperd-wsl-{}", std::process::id()));
+    let _g = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (t, err) = m.tool("wsl_list", json!({}));
+    let list: Value = serde_json::from_str(&t).unwrap();
+    assert!(!err && list.as_array().unwrap().iter().any(|d| d["name"].is_string() && d["version"].is_u64()), "{t}");
+    let has = |n: &str| list.as_array().unwrap().iter().any(|d| d["name"] == n);
+    assert!(m.tool("wsl_action", json!({ "name": "no-such-distro", "action": "start" })).0.contains("unknown WSL distribution"));
+    let first = list[0]["name"].as_str().unwrap();
+    for action in ["delete", "unregister"] {
+        let (t, err) = m.tool("wsl_action", json!({ "name": first, "action": action }));
+        assert!(err && t.contains("never deleted"), "{t}");
+    }
+    assert!(m.tool("wsl_install", json!({ "name": "no-such-distro" })).0.contains("not an online WSL distribution"));
+    assert!(m.tool("wsl_install", json!({})).1);
+    assert!(m.tool("wsl_list", json!({ "node": "n1" })).0.contains("this machine only"), "never forwarded or run locally in a node's name");
+    if has("docker-desktop") {
+        let (t, err) = m.tool("wsl_action", json!({ "name": "docker-desktop", "action": "stop" }));
+        assert!(err && t.contains("Docker Desktop"), "{t}");
+    }
+    if has("rhyper-test") {
+        let (t, err) = m.tool("wsl_action", json!({ "name": "rhyper-test", "action": "start" }));
+        assert!(!err, "{t}");
+    }
 }
 
 /// Disks in other formats: a VMDK made from a raw image is converted at vm_create and its bytes reach the guest.

@@ -24,7 +24,12 @@ fn tools() -> Value {
         { "name": "node_list", "description": "List added nodes and whether each is reachable.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "node_remove", "description": "Forget a node.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "host_health", "description": "Daemon version and uptime, VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "host_diagnostics", "description": "Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.", "inputSchema": { "type": "object", "properties": {} } }
+        { "name": "host_diagnostics", "description": "Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "wsl_list", "description": "WSL distros on this machine: name, state, version and whether it is the default.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "wsl_action", "description": "Start, stop or set_default a WSL distro, or shutdown all of WSL (no name). Distros are never deleted; Docker Desktop's distros are not stopped.",
+          "inputSchema": { "type": "object", "required": ["action"], "properties": { "name": s, "action": { "type": "string", "enum": ["start", "stop", "set_default", "shutdown"] } } } },
+        { "name": "wsl_online", "description": "WSL distros that can be installed (wsl --list --online).", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "wsl_install", "description": "Install a WSL distro from wsl_online without launching it.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": s } } }
     ]).as_array().unwrap().iter().cloned());
     list
 }
@@ -200,11 +205,14 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
         "tools/call" => {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            // node and WSL tools act on this machine only and are never forwarded or served remotely
+            let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_");
             let result = match (local, args.get("node").and_then(Value::as_str)) {
-                (true, Some(node)) if !tool.starts_with("node_") && !tool.starts_with("host_") => crate::node::forward(node, tool, &args),
+                (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
+                (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
-                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool)).unwrap_or_else(|| call(store, tool, &args)),
-                (false, None) if tool.starts_with("node_") || tool.starts_with("host_") => Err(format!("{tool} is only available locally")),
+                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool)).or_else(|| crate::wsl::call(tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
+                (false, None) if local_only => Err(format!("{tool} is only available locally")),
                 (false, None) => call(store, tool, &args),
             };
             let (text, err) = match result { Ok(t) => (t, false), Err(e) => (e, true) };
@@ -280,7 +288,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_valid_and_handled() {
         // shortcut: checks call()'s match arms in the source instead of calling each tool, which would touch HNS and keys
-        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs")); // node_* and host_* tools are handled there
+        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs")); // node_*, host_* and wsl_* tools are handled there
         let mut seen = std::collections::HashSet::new();
         for t in tools().as_array().unwrap() {
             let name = t["name"].as_str().filter(|n| !n.is_empty()).expect("tool name");
