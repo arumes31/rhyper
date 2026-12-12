@@ -51,6 +51,9 @@ impl Drop for DaemonGuard {
                 let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
             }
         }
+        // VMs outlive their daemon (it adopts them on restart): end this test's OpenVMM processes too
+        let ps = format!("Get-CimInstance Win32_Process -Filter \"name='openvmm.exe'\" | Where-Object {{ $_.CommandLine -like '*{}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}", self.0.display());
+        let _ = Command::new("powershell").args(["-NoProfile", "-Command", &ps]).output();
         std::thread::sleep(Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -1099,4 +1102,41 @@ fn screen_keyboard_mouse_over_mcp() {
     let (t, _) = m.tool("vm_wait_screen", json!({ "name": "ub", "timeout_s": 10 }));
     assert!(t.ends_with("(timed out)"), "the UEFI front page reacted to the mouse: update the docs ({t})");
     assert!(!m.tool("vm_stop", json!({ "name": "ub" })).1);
+}
+
+/// A daemon restart (upgrade) keeps VMs running: the new daemon adopts the OpenVMM process, its agent and console.
+#[test]
+fn vm_survives_daemon_restart() {
+    let agent = agent_path();
+    if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-adopt-{}", std::process::id()));
+    let guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (t, err) = m.tool("vm_create", json!({ "name": "keep", "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_start", json!({ "name": "keep", "force": true }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo before" }));
+    assert!(!err && t.contains("before"), "{t}");
+    let pid = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_list", json!({})).0).unwrap()[0]["vm"]["pid"].as_u64();
+    let before = pid(&mut m).expect("running VM has a pid");
+
+    // kill the daemon outright, as an upgrade or crash does; the next client starts a new one
+    drop(m);
+    let ep: Value = serde_json::from_str(&std::fs::read_to_string(home.join("run").join("daemon.json")).unwrap()).unwrap();
+    Command::new("taskkill").args(["/PID", &ep["pid"].to_string(), "/F"]).output().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let mut m = Mcp::start(&home);
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!((l[0]["running"].as_bool(), l[0]["vm"]["pid"].as_u64()), (Some(true), Some(before)), "{l}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo after" }));
+    assert!(!err && t.contains("after"), "agent after restart: {t}");
+    assert!(!m.tool("vm_pause", json!({ "name": "keep" })).1, "console after restart");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo frozen", "timeout_s": 3 }));
+    assert!(err && t.contains("timeout"), "a paused guest must not answer: {t}");
+    assert!(!m.tool("vm_resume", json!({ "name": "keep" })).1);
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo resumed" }));
+    assert!(!err && t.contains("resumed"), "{t}\n{}", std::fs::read_to_string(home.join("vms").join("keep").join("openvmm.log")).unwrap_or_default().lines().filter(|l| !l.contains("msr") && !l.contains("device io")).collect::<Vec<_>>().join("\n"));
+    assert!(!m.tool("vm_stop", json!({ "name": "keep" })).1);
+    drop(guard);
 }

@@ -162,7 +162,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 name: name()?,
                 cpus: a.get("cpus").and_then(Value::as_u64).unwrap_or(2) as u32,
                 memory_mb: a.get("memory_mb").and_then(Value::as_u64).unwrap_or(1024) as u32,
-                kernel: s("kernel"), initrd: s("initrd"), cmdline: s("cmdline").unwrap_or_default(), disk: s("disk"), pid: None,
+                kernel: s("kernel"), initrd: s("initrd"), cmdline: s("cmdline").unwrap_or_default(), disk: s("disk"), pid: None, run: None,
                 agent: a.get("agent").and_then(Value::as_bool).unwrap_or(false),
                 settings: settings_arg(a, Default::default())?,
             };

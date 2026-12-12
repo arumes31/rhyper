@@ -5,13 +5,70 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-/// Every VM this daemon started, by name. Holding the Child keeps OpenVMM's stdin open
-/// (it stops the VM when its console input closes) and gives exact liveness.
-// shortcut: VMs live as long as the daemon; switch to OpenVMM's --rpc control to survive daemon restarts.
-static VMS: Mutex<Option<HashMap<String, Child>>> = Mutex::new(None);
+/// Every running VM's OpenVMM process, by name: started by this daemon or adopted from an earlier one.
+static VMS: Mutex<Option<HashMap<String, Proc>>> = Mutex::new(None);
+
+/// An OpenVMM process. OpenVMM stops the VM when its console input (stdin) closes, so it also inherits a
+/// write end of its own stdin pipe: the VM outlives the daemon, and a restarted daemon duplicates that
+/// handle out of the process to drive the console again (pause/resume).
+pub(crate) struct Proc {
+    h: std::os::windows::io::OwnedHandle,
+    pid: u32,
+    stdin: Option<fs::File>,
+}
+
+impl Proc {
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        self.h.as_raw_handle() as _
+    }
+    fn alive(&self) -> bool {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.raw(), 0) == windows_sys::Win32::Foundation::WAIT_TIMEOUT }
+    }
+    fn kill(&self) {
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+        unsafe { TerminateProcess(self.raw(), 1); WaitForSingleObject(self.raw(), 10_000); }
+    }
+    /// Creation time (FILETIME ticks): with the pid it identifies the process across pid reuse.
+    fn created(&self) -> u64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut a, mut b, mut d) = (z, z, z, z);
+        unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(self.raw(), &mut c, &mut a, &mut b, &mut d) };
+        (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64
+    }
+    /// Re-opens a VM's OpenVMM process after a daemon restart; None when it is gone (or the pid was reused).
+    fn adopt(run: &RunState, pid: u32) -> Option<Proc> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows_sys::Win32::System::Threading::*;
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_DUP_HANDLE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+        if h.is_null() { return None; }
+        let mut p = Proc { h: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(h as _) }, pid, stdin: None };
+        if !p.alive() || p.created() != run.created { return None; }
+        let mut dup = std::ptr::null_mut();
+        if unsafe { DuplicateHandle(h, run.stdin_handle as _, GetCurrentProcess(), &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) } != 0 {
+            p.stdin = Some(unsafe { fs::File::from_raw_handle(dup as _) });
+        }
+        Some(p)
+    }
+}
+
+/// What a restarted daemon needs to adopt a running VM (kept in vm.json beside its pid).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct RunState {
+    /// OpenVMM's creation time (FILETIME ticks).
+    pub created: u64,
+    /// OpenVMM's own handle value of its inherited stdin write end.
+    pub stdin_handle: u64,
+    /// The guest agent's serial port (agent VMs).
+    #[serde(default)]
+    pub agent_port: Option<u16>,
+}
 /// Agent serial port and open connection of each running VM that has the agent.
 static AGENTS: Mutex<Option<HashMap<String, (u16, Option<crate::agent::AgentConn>)>>> = Mutex::new(None);
 
@@ -36,11 +93,10 @@ fn watch_for_halt(name: String, log: PathBuf, pid: u32) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let mut g = VMS.lock().unwrap();
-        let Some(child) = g.get_or_insert_with(HashMap::new).get_mut(&name) else { return };
-        if child.id() != pid || !matches!(child.try_wait(), Ok(None)) { return } // stopped, or restarted
+        let Some(child) = g.get_or_insert_with(HashMap::new).get(&name) else { return };
+        if child.pid != pid || !child.alive() { return } // stopped, or restarted
         if fs::read_to_string(&log).is_ok_and(|l| halted(&l)) {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill();
             g.as_mut().unwrap().remove(&name);
             crate::host::event(false, &format!("VM {name}: guest powered off"));
             AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(&name);
@@ -59,8 +115,8 @@ fn halted(log: &str) -> bool {
 pub fn running(name: &str) -> bool {
     let mut g = VMS.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
-    match map.get_mut(name).map(|c| c.try_wait()) {
-        Some(Ok(None)) => true,
+    match map.get(name).map(Proc::alive) {
+        Some(true) => true,
         Some(_) => { map.remove(name); false }
         None => false,
     }
@@ -73,16 +129,15 @@ static CPU: Mutex<Option<HashMap<String, (u32, u64, std::time::Instant, Option<f
 /// CPU % is the process's CPU time since the previous call, per virtual processor (100 = all `cpus` busy);
 /// None on the first sample of a VM start.
 pub fn process_stats(name: &str, cpus: u32) -> Option<(u64, u64, Option<f64>)> {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetProcessTimes;
     let g = VMS.lock().unwrap();
     let child = g.as_ref()?.get(name)?;
-    let (h, pid) = (child.as_raw_handle(), child.id());
+    let (h, pid) = (child.raw(), child.pid);
     let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    // SAFETY: h is the live process handle owned by the Child, held under the lock
+    // SAFETY: h is the live process handle owned by the Proc, held under the lock
     if unsafe { K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } == 0 { return None; }
     let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let (mut created, mut a, mut kernel, mut user) = (z, z, z, z);
@@ -110,6 +165,19 @@ pub fn process_stats(name: &str, cpus: u32) -> Option<(u64, u64, Option<f64>)> {
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// An inheritable duplicate of `w`, for OpenVMM to inherit.
+// shortcut: other processes spawned at the same moment inherit it too (harmless: one more write end); use a
+// PROC_THREAD_ATTRIBUTE_HANDLE_LIST spawn if that ever matters.
+fn inheritable(w: &std::io::PipeWriter) -> Result<std::os::windows::io::OwnedHandle, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    let h = std::os::windows::io::OwnedHandle::from(w.try_clone().map_err(|e| e.to_string())?);
+    if unsafe { SetHandleInformation(h.as_raw_handle() as _, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(h)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[derive(Default)]
 pub struct VmConfig {
@@ -125,6 +193,8 @@ pub struct VmConfig {
     pub disk: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunState>,
     /// Inject the rhyper guest agent (Linux direct boot with an initrd).
     #[serde(default)]
     pub agent: bool,
@@ -386,7 +456,7 @@ impl Store {
             }
             vm.disk = Some(dest);
         }
-        self.save(&VmConfig { pid: None, ..vm.clone() })?;
+        self.save(&VmConfig { pid: None, run: None, ..vm.clone() })?;
         if vm.agent {
             if let Err(e) = crate::agent::build_initrd(Path::new(original.as_deref().unwrap()), &self.agent_initrd(&name)) {
                 let _ = fs::remove_dir_all(self.dir(&name));
@@ -421,7 +491,9 @@ impl Store {
             }
         } else {
             if !linux {
-                let root = self.openvmm.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).ok_or("cannot locate UEFI firmware")?;
+                // installed: .packages beside openvmm.exe; dev: the openvmm repo root (openvmm.exe is in target\<profile>)
+                let dir = self.openvmm.parent().ok_or("cannot locate UEFI firmware")?;
+                let root = if dir.join(".packages").is_dir() { dir } else { dir.parent().and_then(|p| p.parent()).ok_or("cannot locate UEFI firmware")? };
                 // mu_msvm's Patina DXE core (default since v26.0.56) never binds ConOut to synthvid, so pre-OS screens stay
                 // black; prefer the C-core "-legacy" build when installed (see CONTRIBUTING.md)
                 let legacy = root.join(".packages/mu_msvm-legacy/MSVM.fd");
@@ -557,6 +629,27 @@ impl Store {
         self.save(&vm)
     }
 
+    /// Takes over the VMs an earlier daemon started that still run (a daemon restart or upgrade);
+    /// clears the pid of those that are gone. Returns the adopted VMs' names.
+    pub fn adopt_running(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (mut vm, _) in self.list() {
+            let Some(pid) = vm.pid else { continue };
+            match vm.run.as_ref().and_then(|r| Proc::adopt(r, pid)) {
+                Some(p) => {
+                    if let Some(port) = vm.run.as_ref().and_then(|r| r.agent_port) {
+                        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(vm.name.clone(), (port, None));
+                    }
+                    watch_for_halt(vm.name.clone(), self.dir(&vm.name).join("openvmm.log"), pid);
+                    VMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(vm.name.clone(), p);
+                    out.push(vm.name);
+                }
+                None => { vm.pid = None; vm.run = None; let _ = self.save(&vm); }
+            }
+        }
+        out
+    }
+
     /// Stops every VM this daemon runs (daemon shutdown).
     pub fn stop_all(&self) {
         let names: Vec<String> = VMS.lock().unwrap().get_or_insert_with(HashMap::new).keys().cloned().collect();
@@ -612,15 +705,19 @@ impl Store {
         crate::host::rotate(&self.serial_log(name));
         crate::host::rotate(&self.dir(name).join("openvmm.log"));
         args.extend(["--com1".into(), format!("file={}", self.serial_log(name).display())]);
+        let (stdin_r, stdin_w) = std::io::pipe().map_err(|e| e.to_string())?;
+        let keep = inheritable(&stdin_w)?;
         let child = Command::new(&self.openvmm)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::piped())
+            .stdin(stdin_r)
             .stdout(Stdio::null())
             .stderr(fs::File::create(self.dir(name).join("openvmm.log")).map_err(|e| e.to_string())?)
             .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", self.openvmm.display()))?;
-        let mut child = child;
+            .map_err(|e| format!("cannot start {}: {e}", self.openvmm.display()));
+        let stdin_handle = { use std::os::windows::io::AsRawHandle; keep.as_raw_handle() as u64 };
+        drop(keep); // OpenVMM has its own copy now (same handle value)
+        let mut child = child?;
         // a bad configuration makes OpenVMM exit at once: report its reason instead of "started"
         for _ in 0..10 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -631,8 +728,10 @@ impl Store {
             }
         }
         let pid = child.id();
+        let proc = { use std::os::windows::io::{FromRawHandle, IntoRawHandle}; Proc { h: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(child.into_raw_handle()) }, pid, stdin: Some(fs::File::from(std::os::windows::io::OwnedHandle::from(stdin_w))) } };
+        vm.run = Some(RunState { created: proc.created(), stdin_handle, agent_port });
         watch_for_halt(name.to_string(), self.dir(name).join("openvmm.log"), pid);
-        VMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), child);
+        VMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), proc);
         if let Some(port) = agent_port {
             AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), (port, None));
         }
@@ -644,13 +743,13 @@ impl Store {
     pub fn stop(&self, name: &str) -> Result<(), String> {
         let mut vm = self.load(name)?;
         let child = VMS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
-        let Some(mut child) = child else { return Err(format!("{name} is not running")) };
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() { return Err(format!("{name} is not running")); }
+        let Some(child) = child else { return Err(format!("{name} is not running")) };
+        if !child.alive() { return Err(format!("{name} is not running")); }
         AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
         PAUSED.lock().unwrap().retain(|n| n != name);
-        child.kill().map_err(|e| e.to_string())?;
-        child.wait().map_err(|e| e.to_string())?;
+        child.kill();
         vm.pid = None;
+        vm.run = None;
         self.save(&vm)
     }
 
@@ -666,6 +765,7 @@ impl Store {
         AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
         let mut vm = self.load(name)?;
         vm.pid = None;
+        vm.run = None;
         self.save(&vm)
     }
 
@@ -772,7 +872,7 @@ impl Store {
         if linked && writable { return Err("a linked clone would share writable disks, and OpenVMM cannot boot differencing disks; make a full copy".into()); }
         let dir = self.vm_dir(new_name);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut vm = VmConfig { name: new_name.to_string(), pid: None, ..src.clone() };
+        let mut vm = VmConfig { name: new_name.to_string(), pid: None, run: None, ..src.clone() };
         vm.settings.mac.clear();
         vm.settings.port_forwards.clear();
         let copy = |from: &str, to: &str| -> Result<String, String> {
