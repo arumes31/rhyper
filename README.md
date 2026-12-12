@@ -98,6 +98,10 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   boot; `vm_install_status` reports progress. `vm_linux_apps` installs Docker, Portainer server/agent,
   Nginx Proxy Manager, watchtower and common tools through the agent. The `docker_lab` e2e builds a
   three-VM Docker lab with them: see [docs/LINUX-LAB.md](docs/LINUX-LAB.md).
+- **Linux from installer ISOs**: `vm_install_linux` with `iso` installs Ubuntu Server/Desktop
+  (autoinstall), Debian and Kali (preseed), Alpine (answer file), Fedora and Rocky (kickstart) unattended,
+  typing boot keys over VNC where needed, and boots the result from its disk with the agent: see
+  [docs/LINUX-ISO.md](docs/LINUX-ISO.md).
 - **Screen control over MCP** (VMs with a `vnc_port`): `vm_screenshot` (PNG image content, downscaled
   to `max_width`, default 1280), `vm_type`, `vm_keys` (combos like `ctrl+alt+del`, `win+r`, `alt+f4`),
   `vm_mouse` (move, click, double, right, drag in screenshot pixels) and `vm_wait_screen` (until the
