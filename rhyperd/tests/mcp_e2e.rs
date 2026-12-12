@@ -1223,7 +1223,7 @@ fn docker_lab() {
             let _ = m.tool("vm_start", json!({ "name": vm, "force": force }));
             continue;
         }
-        let mut a = json!({ "name": vm, "image": img, "memory_mb": 4096, "cpus": 2, "disk_gb": 30, "switch": "lab", "ip": format!("{net}.{host}/24"), "user": "lab", "force": force });
+        let mut a = json!({ "name": vm, "image": img, "memory_mb": 4096, "cpus": 2, "disk_gb": 30, "switch": "lab", "ip": format!("{net}.{host}/24"), "user": "lab", "force": force, "mtu": 1280 });
         if vm == "lnx-docker1" {
             a["network"] = json!(true);
             a["port_forwards"] = json!(["tcp::9443-:9443", "tcp::81-:81", "tcp::80-:80"]);

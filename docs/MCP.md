@@ -430,6 +430,7 @@ Create and start a Linux VM from a cloud image (Ubuntu/Debian cloud .img, any di
 | `image` | string | yes | Cloud image path on this host |
 | `ip` | string |  | Static address on the switch adapter, like 192.168.123.11/24; omit for DHCP |
 | `memory_mb` | integer |  |  |
+| `mtu` | integer |  | MTU of the switch adapter (with ip), e.g. 1280 when the host routes through Tailscale |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `network` | boolean |  | Also a per-VM NAT adapter (for port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |

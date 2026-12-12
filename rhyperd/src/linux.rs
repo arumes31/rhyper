@@ -55,8 +55,13 @@ fn seed(a: &Value, name: &str, mac: &str, pw_hash: Option<String>, agent: Vec<(S
                 None => vec!["1.1.1.1".into(), "8.8.8.8".into()],
             };
             if dns.iter().any(|d| d.parse::<std::net::Ipv4Addr>().is_err()) { return Err("dns: IPv4 addresses".into()); }
-            eth.insert("lan".into(), json!({ "match": { "macaddress": nic }, "addresses": [format!("{addr}/{len}")],
-                "routes": [{ "to": "default", "via": gw }], "nameservers": { "addresses": dns } }));
+            let mut lan = json!({ "match": { "macaddress": nic }, "addresses": [format!("{addr}/{len}")],
+                "routes": [{ "to": "default", "via": gw }], "nameservers": { "addresses": dns } });
+            if let Some(m) = a.get("mtu").and_then(Value::as_u64) {
+                if !(576..=9000).contains(&m) { return Err("mtu must be 576-9000".into()); }
+                lan["mtu"] = json!(m);
+            }
+            eth.insert("lan".into(), lan);
             // the per-VM NAT adapter (port forwards): an address, but no default route or DNS
             eth.insert("nat".into(), json!({ "match": { "name": "e*" }, "dhcp4": true, "dhcp4-overrides": { "use-routes": false, "use-dns": false } }));
         }
@@ -176,6 +181,7 @@ pub fn tools(name: &Value) -> Value {
             "port_forwards": { "type": "array", "items": { "type": "string" }, "description": "Host-to-guest forwards like tcp::9443-:9443 (needs network)" },
             "ip": { "type": "string", "description": "Static address on the switch adapter, like 192.168.123.11/24; omit for DHCP" },
             "gateway": { "type": "string", "description": "Default: .1 of ip's subnet" }, "dns": { "type": "array", "items": { "type": "string" }, "description": "Default: 1.1.1.1, 8.8.8.8" },
+            "mtu": { "type": "integer", "description": "MTU of the switch adapter (with ip), e.g. 1280 when the host routes through Tailscale" },
             "start": { "type": "boolean", "default": true }, "force": { "type": "boolean", "description": "Start even if host memory looks short" } } } },
         { "name": "vm_install_status", "description": "Progress of vm_install_linux: phase installing (copy, resize, seed, start), failed, stopped, booting (agent not answering yet), cloud-init (first boot running), ready or ready_with_errors, with hostname and IPs once the agent answers.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
@@ -201,7 +207,11 @@ curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/dock
 chmod a+r /etc/apt/keyrings/docker.asc
 printf 'Types: deb\nURIs: https://download.docker.com/linux/%s\nSuites: %s\nComponents: stable\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/docker.asc\n' "$ID" "${UBUNTU_CODENAME:-$VERSION_CODENAME}" "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/docker.sources
 apt_get update && apt_get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+# containers get the uplink's MTU when it is below Docker's 1500 (e.g. a host routing through Tailscale)
+mtu=$(ip -o link show "$(ip route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)" | sed -n 's/.* mtu \([0-9]*\).*/\1/p')
+if [ -n "$mtu" ] && [ "$mtu" -lt 1500 ] && [ ! -f /etc/docker/daemon.json ]; then mkdir -p /etc/docker; echo "{\"mtu\": $mtu}" > /etc/docker/daemon.json; fi
 systemctl enable --now docker
+systemctl restart docker
 docker --version && docker compose version"#),
     ("hello-world", "need_docker; docker run --rm hello-world"),
     ("portainer-server", "need_docker; docker volume create portainer_data >/dev/null; run_once portainer -p 8000:8000 -p 9443:9443 --restart=always -v /var/run/docker.sock:/var/run/docker.sock -v portainer_data:/data portainer/portainer-ce:lts"),
