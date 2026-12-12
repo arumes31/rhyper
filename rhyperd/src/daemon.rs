@@ -40,13 +40,22 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
     let token = new_token();
     std::fs::create_dir_all(runtime_dir()).expect("create runtime dir");
-    let ep = json!({ "port": listener.local_addr().unwrap().port(), "token": token, "pid": std::process::id() });
+    // the token is DPAPI-protected (hex) for this user; clients of the same user unprotect it
+    let sealed: String = crate::secret::protect(token.as_bytes()).expect("protect token").iter().map(|x| format!("{x:02x}")).collect();
+    let ep = json!({ "port": listener.local_addr().unwrap().port(), "token": sealed, "pid": std::process::id() });
     std::fs::write(endpoint_file(), ep.to_string()).expect("write endpoint file");
     let store = Arc::new(store);
+    crate::host::STARTED.get_or_init(Instant::now);
+    crate::host::event(false, &format!("rhyperd {} started (pid {})", env!("CARGO_PKG_VERSION"), std::process::id()));
     crate::switch::ensure_all(); // HNS networks do not survive a reboot
     // automatic start action
     for (vm, _) in store.list() {
-        if vm.settings.auto_start { let _ = store.start(&vm.name); }
+        if vm.settings.auto_start {
+            match store.start(&vm.name) {
+                Ok(pid) => crate::host::event(false, &format!("VM {}: auto-started (openvmm pid {pid})", vm.name)),
+                Err(e) => crate::host::event(true, &format!("VM {}: auto start failed: {e}", vm.name)),
+            }
+        }
     }
     if let Some(addr) = listen {
         let remote = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
@@ -131,7 +140,11 @@ impl Client {
         let ep: Value = serde_json::from_str(&std::fs::read_to_string(endpoint_file()).ok()?).ok()?;
         let addr = format!("127.0.0.1:{}", ep["port"].as_u64()?);
         let tcp = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(500)).ok()?;
-        let mut c = Client::over(Box::new(tcp), ep["token"].as_str()?).ok()?;
+        let hex = ep["token"].as_str()?;
+        let sealed: Vec<u8> = (0..hex.len()).step_by(2).filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
+        // a plain hex token: written by an older daemon that is still running
+        let token = if sealed.starts_with(crate::secret::MAGIC) { String::from_utf8(crate::secret::unprotect(&sealed).ok()?).ok()? } else { hex.to_string() };
+        let mut c = Client::over(Box::new(tcp), &token).ok()?;
         c.request("ping", json!({})).ok()?; // stale endpoint files point at dead ports
         Some(c)
     }

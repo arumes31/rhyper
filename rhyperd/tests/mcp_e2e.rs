@@ -78,7 +78,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_diagnostics"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -545,4 +545,43 @@ fn virtual_switches() {
     assert!(!m.tool("vm_delete", json!({ "name": "vn" })).1);
     let (t, err) = m.tool("switch_delete", json!({ "name": n }));
     assert!(!err, "{t}");
+}
+
+#[test]
+fn host_health_and_diagnostics() {
+    let home = std::env::temp_dir().join(format!("rhyperd-host-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let run = home.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    // a node registry with a token, and a legacy plaintext host key: both must stay out of the bundle
+    std::fs::write(run.join("nodes.json"), r#"[{"name":"n1","address":"10.0.0.1:7443","fingerprint":"ab","token":"node-secret-token-123"}]"#).unwrap();
+    std::fs::write(run.join("host_key"), [7u8; 32]).unwrap();
+    let mut m = Mcp::start(&home);
+
+    let (t, err) = m.tool("host_health", json!({}));
+    assert!(!err, "{t}");
+    let h: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(h["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!((h["vms_running"].as_u64(), h["vms_stopped"].as_u64()), (Some(0), Some(0)));
+    for k in ["uptime_s", "whp_available", "hyperv_enabled", "openvmm", "openvmm_exists"] { assert!(!h[k].is_null(), "{k} missing: {t}"); }
+    assert_eq!(h["warning"].is_string(), h["hyperv_enabled"] == true);
+
+    // secrets on disk are DPAPI-protected, not plaintext
+    let info: Value = serde_json::from_str(&m.tool("node_info", json!({})).0).unwrap();
+    let token = info["token"].as_str().unwrap().to_string();
+    assert!(!String::from_utf8_lossy(&std::fs::read(run.join("remote_token")).unwrap()).contains(&token));
+
+    let (zip, err) = m.tool("host_diagnostics", json!({}));
+    assert!(!err, "{zip}");
+    assert!(zip.ends_with(".zip") && Path::new(&zip).starts_with(&run), "{zip}");
+    let out = home.join("unzipped");
+    let st = Command::new("powershell.exe").args(["-NoProfile", "-Command", "Expand-Archive -Path $env:Z -DestinationPath $env:D"]).env("Z", &zip).env("D", &out).status().unwrap();
+    assert!(st.success());
+    let mut all = String::new();
+    for e in std::fs::read_dir(&out).unwrap().flatten() { all.push_str(&String::from_utf8_lossy(&std::fs::read(e.path()).unwrap_or_default())); }
+    assert!(out.join("daemon.log").exists() && out.join("nodes.json").exists(), "{all}");
+    assert!(all.contains("rhyperd") && all.contains("n1"), "{all}");
+    for secret in [token.as_str(), "node-secret-token-123"] { assert!(!all.contains(secret), "secret {secret} in bundle"); }
+    assert!(!out.join("host_key").exists() && !out.join("daemon.json").exists() && !out.join("tls_key.der").exists());
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
 }

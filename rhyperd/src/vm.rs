@@ -42,6 +42,7 @@ fn watch_for_halt(name: String, log: PathBuf, pid: u32) {
             let _ = child.kill();
             let _ = child.wait();
             g.as_mut().unwrap().remove(&name);
+            crate::host::event(false, &format!("VM {name}: guest powered off"));
             AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(&name);
             return;
         }
@@ -367,6 +368,9 @@ impl Store {
             args.extend(["-c".into(), cmdline.trim().to_string()]);
         }
         args.extend(self.settings_args(&vm)?);
+        // shortcut: OpenVMM holds these open while the VM runs, so they rotate only at start; rotate live via OpenVMM if long runs fill disks.
+        crate::host::rotate(&self.serial_log(name));
+        crate::host::rotate(&self.dir(name).join("openvmm.log"));
         args.extend(["--com1".into(), format!("file={}", self.serial_log(name).display())]);
         let child = Command::new(&self.openvmm)
             .args(&args)
