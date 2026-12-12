@@ -11,6 +11,20 @@ Windows hypervisor, so WSL2 and Docker Desktop (WSL2 backend) keep working.
   through `docker context use rhyper` (Docker Desktop backends cannot be swapped).
 - Desktop UI: Tauri, assets hosted locally.
 
+## Install
+
+From an elevated PowerShell in the repo: `scripts\install.ps1`. Run it again after building a new version.
+It builds the release installer (`target-int\release\bundle\nsis\rhyper_<version>_x64-setup.exe`) and installs
+it silently into `C:\Program Files\rhyper`: a Start menu entry, an Apps & features entry with an uninstaller, and
+the Windows service `rhyper` (LocalSystem, delayed automatic start), so rhyperd runs from boot without a login
+and starts the VMs marked `auto_start`. The installer contains the app, `rhyperd.exe`, `openvmm.exe`, the guest
+agent and the UEFI firmware from your local OpenVMM `.packages` (not in git). Upgrades keep VMs running and never
+touch the store (`RHYPER_HOME`) or settings; see `CONTRIBUTING.md`.
+
+Security: the daemon listens on 127.0.0.1 only; its endpoint file (port and token) lives in
+`%ProgramData%\rhyper\runtime`, readable only by SYSTEM, Administrators and the installing user, and the
+token, host key and TLS key there are sealed with machine-scope DPAPI.
+
 ## Host migration (done 2026-12-12)
 
 | Feature | State |
