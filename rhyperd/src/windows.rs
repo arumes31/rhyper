@@ -466,10 +466,11 @@ fn wim_names(b: &[u8]) -> Vec<String> {
     s.split("<IMAGE ").skip(1).filter_map(|i| i.split("<NAME>").nth(1)?.split("</NAME>").next().map(str::to_string)).collect()
 }
 
-/// Taps Enter on the VNC console for the first 90 s, past "Press any key to boot from CD or DVD".
+/// Taps Enter on the VNC console for the first 25 s, past "Press any key to boot from CD or DVD"; not longer,
+/// or it presses Cancel in Windows Setup, which loads in under a minute.
 fn tap_keys(port: u16) {
     std::thread::spawn(move || {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(25);
         while std::time::Instant::now() < end {
             let r = (|| -> std::io::Result<()> {
                 let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
