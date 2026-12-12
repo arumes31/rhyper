@@ -7,12 +7,14 @@
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="dialogs.css">
   <link rel="stylesheet" href="views.css">
+  <link rel="stylesheet" href="shell.css">
   <script src="vendor/xterm/xterm.js" defer></script>
   <script src="vendor/xterm/addon-fit.js" defer></script>
   <script type="module" src="console.js"></script>
   <script src="app.js" defer></script>
   <script src="dialogs.js" defer></script>
   <script src="views.js" defer></script>
+  <script src="shell.js" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -68,15 +70,15 @@
   <div class="ribbon" id="ribbon-view" hidden>
     <div class="group">
       <div class="buttons">
-        <button class="rb toggle" id="toggle-pane" aria-pressed="true"><svg><use href="#i-pane"/></svg>Inventory<br>pane</button>
-        <button class="rb toggle" id="toggle-status" aria-pressed="true"><svg><use href="#i-statusbar"/></svg>Status<br>bar</button>
+        <button class="rb toggle" id="toggle-pane" aria-pressed="true"><svg><use href="#i-pane"/></svg>Inventory pane</button>
+        <button class="rb toggle" id="toggle-status" aria-pressed="true"><svg><use href="#i-statusbar"/></svg>Status bar</button>
       </div>
       <div class="glabel">Layout</div>
     </div>
     <div class="group">
       <div class="buttons">
-        <button class="rb toggle" id="toggle-auto" aria-pressed="true"><svg><use href="#i-refresh"/></svg>Auto<br>refresh</button>
-        <button class="rb" id="refresh-view"><svg><use href="#i-refresh"/></svg>Refresh<br>now</button>
+        <button class="rb toggle" id="toggle-auto" aria-pressed="true"><svg><use href="#i-refresh"/></svg>Auto refresh</button>
+        <button class="rb" id="refresh-view"><svg><use href="#i-refresh"/></svg>Refresh now</button>
       </div>
       <div class="glabel">Refresh</div>
     </div>
@@ -85,10 +87,10 @@
   <div class="ribbon" id="ribbon-home">
     <div class="group">
       <div class="buttons">
-        <button class="rb" data-act="new" disabled><svg><use href="#i-new"/></svg>New<br>VM</button>
-        <button class="rb" data-act="addnode" disabled><svg><use href="#i-host"/></svg>Add<br>node</button>
-        <button class="rb" data-act="rmnode" disabled><svg><use href="#i-delete"/></svg>Remove<br>node</button>
-        <button class="rb" data-act="newswitch" disabled><svg><use href="#i-switch"/></svg>New<br>switch</button>
+        <button class="rb" data-act="new" disabled><svg><use href="#i-new"/></svg>New VM</button>
+        <button class="rb" data-act="addnode" disabled><svg><use href="#i-host"/></svg>Add node</button>
+        <button class="rb" data-act="rmnode" disabled><svg><use href="#i-delete"/></svg>Remove node</button>
+        <button class="rb" data-act="newswitch" disabled><svg><use href="#i-switch"/></svg>New switch</button>
       </div>
       <div class="glabel">Create</div>
     </div>
@@ -97,7 +99,7 @@
         <button class="rb" data-act="start" disabled><svg><use href="#i-start"/></svg>Start</button>
         <button class="rb" data-act="stop" disabled><svg><use href="#i-stop"/></svg>Stop</button>
         <button class="rb" data-act="restart" disabled><svg><use href="#i-restart"/></svg>Restart</button>
-        <button class="rb" data-act="shutdown" disabled><svg><use href="#i-stop"/></svg>Shut<br>down</button>
+        <button class="rb" data-act="shutdown" disabled><svg><use href="#i-stop"/></svg>Shut down</button>
         <button class="rb" data-act="pause" disabled><svg><use href="#i-pause"/></svg>Pause</button>
         <button class="rb" data-act="resume" disabled><svg><use href="#i-start"/></svg>Resume</button>
       </div>
@@ -108,23 +110,24 @@
         <button class="rb" data-act="console" disabled><svg><use href="#i-console"/></svg>Console</button>
         <button class="rb" data-act="terminal" disabled><svg><use href="#i-terminal"/></svg>Terminal</button>
         <button class="rb" data-act="logs" disabled><svg><use href="#i-logs"/></svg>Logs</button>
-        <button class="rb" data-act="default" disabled><svg><use href="#i-default"/></svg>Set<br>default</button>
+        <button class="rb" data-act="default" disabled><svg><use href="#i-default"/></svg>Set default</button>
         <button class="rb" data-act="settings" disabled><svg><use href="#i-settings"/></svg>Settings</button>
-        <button class="rb" data-act="checkpoint" disabled><svg><use href="#i-checkpoint"/></svg>Check-<br>point</button>
+        <button class="rb" data-act="checkpoint" disabled><svg><use href="#i-checkpoint"/></svg>Checkpoint</button>
         <button class="rb" data-act="delete" disabled><svg><use href="#i-delete"/></svg>Delete</button>
       </div>
       <div class="glabel">Manage</div>
     </div>
     <div class="group">
       <div class="buttons">
-        <button class="rb" id="wsl-shutdown"><svg><use href="#i-shutdown"/></svg>Shut down<br>WSL</button>
+        <button class="rb" id="wsl-shutdown"><svg><use href="#i-shutdown"/></svg>Shut down WSL</button>
       </div>
       <div class="glabel">WSL</div>
     </div>
     <div class="group">
       <div class="buttons">
-        <button class="rb" id="newdisk"><svg><use href="#i-disk"/></svg>New<br>disk</button>
-        <button class="rb" id="convdisk"><svg><use href="#i-convert"/></svg>Convert<br>disk</button>
+        <button class="rb" id="newdisk"><svg><use href="#i-disk"/></svg>New disk</button>
+        <button class="rb" id="convdisk"><svg><use href="#i-convert"/></svg>Convert disk</button>
+        <button class="rb" id="compactdisk"><svg><use href="#i-disk"/></svg>Compact disk</button>
       </div>
       <div class="glabel">Disks</div>
     </div>
