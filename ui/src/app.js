@@ -659,11 +659,15 @@ async function openSettings(v) {
   // firmware applies to disk-booted VMs; Linux direct boot has none
   document.querySelector("#vmset [data-fw]").hidden = !!c.kernel;
   $("vmset-drives").replaceChildren(...(c.drives || []).map(driveRow));
-  const sw = JSON.parse(await rhyper("switch_list", v.node ? { node: v.node } : {})).switches.map((x) => x.switch.name);
-  if (c.switch && !sw.includes(c.switch)) sw.push(c.switch); // keep a missing switch visible instead of silently dropping it
-  f.switch.replaceChildren(el("option", { value: "", textContent: "None" }), ...sw.map((n) => el("option", { value: n, textContent: n })));
-  f.switch.value = c.switch ?? "";
+  const fillSwitches = (sw) => {
+    if (c.switch && !sw.includes(c.switch)) sw.push(c.switch); // keep the current switch even if it is gone, so Save does not drop it
+    f.switch.replaceChildren(el("option", { value: "", textContent: "None" }), ...sw.map((n) => el("option", { value: n, textContent: n })));
+    f.switch.value = c.switch ?? "";
+  };
+  fillSwitches([]);
   $("vmset").showModal();
+  const sw = JSON.parse(await rhyper("switch_list", v.node ? { node: v.node } : {})).switches.map((x) => x.switch.name);
+  if (setVm === v && f.switch.value === (c.switch ?? "")) fillSwitches(sw); // not if the user already changed it
 }
 $("vmset-add-drive").addEventListener("click", () => $("vmset-drives").append(driveRow()));
 $("vmset-cancel").addEventListener("click", () => $("vmset").close());
