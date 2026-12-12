@@ -34,6 +34,31 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
 3. Docker host VM template + docker context.
 4. Tauri desktop UI.
 
+## What works today
+
+- **Desktop app** (`ui/`, Tauri 2): own title bar (no Windows frame, no console window), ribbon
+  with HOME/VIEW tabs, inventory tree, searchable/sortable grid, context menu, status bar.
+  - **Machines**: WSL distros with state, version, default; start, stop, restart, set default,
+    inline terminal, shut down WSL. Every WSL distro is protected: rhyper never deletes one.
+  - **Docker**: containers grouped by compose stack (tree + grid), CPU and memory, start/stop/restart,
+    logs and an interactive shell (`docker exec`) docked inside the app.
+  - **Networks**: adapters (state, IPv4, MAC, speed) and NAT networks.
+  - **Host**: computer, OS, CPU, memory, hypervisor, WSL and Docker versions.
+  - **Clipboard** in logs and terminals: select + Ctrl+C, Ctrl+Shift+C, Ctrl+V / Ctrl+Shift+V
+    (bracketed paste), right-click copy/paste, "Copy all"; Ctrl+C without a selection interrupts.
+  - **VIEW tab**: toggle inventory pane, status bar, auto refresh.
+- **rhyperd** (`rhyperd/`): `rhyperd mcp` is an MCP server (stdio) with `vm_list`, `vm_create`,
+  `vm_start`, `vm_stop`, `vm_delete`, `vm_serial` on OpenVMM. VMs live while that rhyperd runs.
+
+### Tests
+
+```powershell
+cd rhyperd; cargo test          # MCP end-to-end: create, boot Linux to a shell, stop, delete
+cd ui/src-tauri; cargo test     # parsers, UTF-8 terminal stream splitting
+```
+
+UI suites (drive the real app): see `ui/tests/README.md`.
+
 ## Hyper-V Manager feature parity
 
 Target: every Hyper-V Manager function, in the console UI and the API/MCP.

@@ -1,11 +1,17 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Always a GUI app: no console window, in debug builds too.
+#![windows_subsystem = "windows"]
 
 use serde::Serialize;
 use std::os::windows::process::CommandExt;
+use portable_pty::{native_pty_system, Child as PtyChild, CommandBuilder, MasterPty, PtySize};
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use tauri::{AppHandle, Emitter, State};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 #[derive(Serialize, Debug, PartialEq)]
 struct Vm {
@@ -91,12 +97,6 @@ async fn wsl_action(name: String, action: String) -> Result<(), String> {
             Ok(())
         }
         "stop" => wsl(&["--terminate", &vm.name]).map(drop),
-        "terminal" => Command::new("wsl.exe")
-            .args(["-d", &vm.name, "--cd", "~"])
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-            .map(drop)
-            .map_err(|e| format!("wsl.exe: {e}")),
         "default" => wsl(&["--set-default", &vm.name]).map(drop),
         "delete" => Err(format!("{} is a protected WSL distribution and cannot be deleted here", vm.name)),
         _ => Err(format!("unknown action: {action}")),
@@ -127,19 +127,43 @@ async fn docker_list() -> Result<Vec<serde_json::Value>, String> {
     run("docker", &["ps", "-a", "--no-trunc", "--format", "json"]).map(|s| parse_json_lines(&s))
 }
 
+/// CPU and memory of running containers (one sample; takes about two seconds).
 #[tauri::command]
-async fn docker_action(id: String, action: String) -> Result<(), String> {
-    if !matches!(action.as_str(), "start" | "stop" | "restart") {
-        return Err(format!("unknown action: {action}"));
-    }
-    // only act on ids docker itself reports
+async fn docker_stats() -> Result<Vec<serde_json::Value>, String> {
+    run("docker", &["stats", "--no-stream", "--no-trunc", "--format", "json"]).map(|s| parse_json_lines(&s))
+}
+
+/// Only act on container ids docker itself reports.
+fn known_container(id: &str) -> Result<(), String> {
     let known = parse_json_lines(&run("docker", &["ps", "-a", "--no-trunc", "--format", "json"])?)
         .iter()
-        .any(|c| c["ID"].as_str() == Some(id.as_str()));
-    if !known {
-        return Err(format!("unknown container: {id}"));
+        .any(|c| c["ID"].as_str() == Some(id));
+    if known { Ok(()) } else { Err(format!("unknown container: {id}")) }
+}
+
+#[tauri::command]
+async fn docker_action(id: String, action: String) -> Result<(), String> {
+    known_container(&id)?;
+    match action.as_str() {
+        "start" | "stop" | "restart" => run("docker", &[action.as_str(), id.as_str()]).map(drop),
+        _ => Err(format!("unknown action: {action}")),
     }
-    run("docker", &[action.as_str(), id.as_str()]).map(drop)
+}
+
+/// Last `tail` log lines; docker writes the container's stderr to its own stderr, so both are returned.
+#[tauri::command]
+async fn docker_logs(id: String, tail: u32) -> Result<String, String> {
+    known_container(&id)?;
+    let out = Command::new("docker")
+        .args(["logs", "--timestamps", "--tail", &tail.min(10_000).to_string(), id.as_str()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("docker: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    // shortcut: stdout and stderr are concatenated, not interleaved by time; sort by the --timestamps prefix if that matters.
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
 }
 
 /// Fixed PowerShell scripts only; nothing from the UI is interpolated.
@@ -182,6 +206,114 @@ $cs = Get-CimInstance Win32_ComputerSystem; $os = Get-CimInstance Win32_Operatin
     Ok(info)
 }
 
+struct Term {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn PtyChild + Send + Sync>,
+}
+
+#[derive(Default)]
+struct Terms {
+    next: AtomicU32,
+    map: Mutex<HashMap<u32, Term>>,
+}
+
+/// Splits off a trailing incomplete UTF-8 sequence so characters are never cut between reads.
+fn split_utf8(buf: &[u8]) -> (String, Vec<u8>) {
+    match std::str::from_utf8(buf) {
+        Ok(s) => (s.to_string(), vec![]),
+        Err(e) if e.error_len().is_none() => {
+            let (ok, rest) = buf.split_at(e.valid_up_to());
+            (String::from_utf8_lossy(ok).into_owned(), rest.to_vec())
+        }
+        Err(_) => (String::from_utf8_lossy(buf).into_owned(), vec![]),
+    }
+}
+
+/// Opens an interactive shell in a pseudo console: a WSL distro or a running container.
+#[tauri::command]
+async fn term_open(app: AppHandle, terms: State<'_, Terms>, kind: String, id: String, cols: u16, rows: u16) -> Result<u32, String> {
+    let mut cmd = match kind.as_str() {
+        "wsl" => {
+            let vm = find(&id)?;
+            let mut c = CommandBuilder::new("wsl.exe");
+            c.args(["-d", vm.name.as_str(), "--cd", "~"]);
+            c
+        }
+        "docker" => {
+            known_container(&id)?;
+            // "docker.exe": a bare "docker" resolves to Docker Desktop's extensionless shell script.
+            let mut c = CommandBuilder::new("docker.exe");
+            c.args(["exec", "-it", id.as_str(), "sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]);
+            c
+        }
+        _ => return Err(format!("unknown terminal kind: {kind}")),
+    };
+    cmd.env("TERM", "xterm-256color");
+    let size = PtySize { rows: rows.clamp(2, 500), cols: cols.clamp(2, 1000), pixel_width: 0, pixel_height: 0 };
+    let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
+    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    let sid = terms.next.fetch_add(1, Ordering::Relaxed) + 1;
+    terms.map.lock().unwrap().insert(sid, Term { master: pair.master, writer, child });
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut carry = Vec::new();
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    carry.extend_from_slice(&buf[..n]);
+                    let (text, rest) = split_utf8(&carry);
+                    carry = rest;
+                    if !text.is_empty() {
+                        let _ = app.emit("term-data", (sid, text));
+                    }
+                }
+            }
+        }
+        let _ = app.emit("term-exit", sid);
+    });
+    Ok(sid)
+}
+
+#[tauri::command]
+async fn term_write(terms: State<'_, Terms>, sid: u32, data: String) -> Result<(), String> {
+    let mut map = terms.map.lock().unwrap();
+    let t = map.get_mut(&sid).ok_or("terminal closed")?;
+    t.writer.write_all(data.as_bytes()).and_then(|_| t.writer.flush()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn term_resize(terms: State<'_, Terms>, sid: u32, cols: u16, rows: u16) -> Result<(), String> {
+    let map = terms.map.lock().unwrap();
+    let t = map.get(&sid).ok_or("terminal closed")?;
+    t.master
+        .resize(PtySize { rows: rows.clamp(2, 500), cols: cols.clamp(2, 1000), pixel_width: 0, pixel_height: 0 })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn term_close(terms: State<'_, Terms>, sid: u32) -> Result<(), String> {
+    if let Some(mut t) = terms.map.lock().unwrap().remove(&sid) {
+        let _ = t.child.kill();
+    }
+    Ok(())
+}
+
+/// Native clipboard: WebView2's navigator.clipboard.readText waits on a permission prompt.
+#[tauri::command]
+async fn clipboard_read() -> Result<String, String> {
+    arboard::Clipboard::new().and_then(|mut c| c.get_text()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clipboard_write(text: String) -> Result<(), String> {
+    arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn wsl_shutdown() -> Result<(), String> {
     wsl(&["--shutdown"]).map(drop)
@@ -202,7 +334,8 @@ fn main() {
             builder.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![list_vms, wsl_action, wsl_shutdown, docker_list, docker_action, networks, host_info])
+        .manage(Terms::default())
+        .invoke_handler(tauri::generate_handler![clipboard_read, clipboard_write, term_open, term_write, term_resize, term_close, list_vms, wsl_action, wsl_shutdown, docker_list, docker_stats, docker_action, docker_logs, networks, host_info])
         .run(tauri::generate_context!())
         .expect("error while running rhyper");
 }
@@ -210,6 +343,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_split_keeps_partial_chars() {
+        let euro = "€".as_bytes(); // 3 bytes
+        let (text, rest) = split_utf8(&[b'a', euro[0], euro[1]]);
+        assert_eq!((text.as_str(), rest.as_slice()), ("a", &euro[..2]));
+        let mut joined = rest;
+        joined.push(euro[2]);
+        assert_eq!(split_utf8(&joined), ("€".to_string(), vec![]));
+        assert_eq!(split_utf8(&[0xff, b'x']).0, "\u{fffd}x"); // invalid bytes don't stall the stream
+    }
 
     #[test]
     fn parses_docker_json_lines() {

@@ -40,23 +40,31 @@ const VIEWS = {
   },
   docker: {
     icon: "container",
-    tree: [
+    tree: (rows) => [
       { label: "All containers", icon: "container", filter: null },
       { label: "Running", icon: "container", filter: (r) => r.state === "running", indent: true },
       { label: "Stopped", icon: "container", filter: (r) => r.state !== "running", indent: true },
+      ...[...new Set(rows.map((r) => r.stack))].sort().map((st) => ({ label: st, icon: "stack", filter: (r) => r.stack === st, indent: true })),
     ],
-    columns: [["name", "NAME"], ["state", "STATE"], ["image", "IMAGE"], ["status", "STATUS"], ["ports", "PORTS"], ["short", "ID"]],
+    groupBy: "stack",
+    columns: [["name", "NAME"], ["state", "STATE"], ["stack", "STACK"], ["cpu", "CPU"], ["mem", "MEMORY"], ["image", "IMAGE"], ["status", "STATUS"], ["ports", "PORTS"], ["short", "ID"]],
     async load() {
-      return (await invoke("docker_list")).map((c) => ({
-        id: c.ID, short: c.ID.slice(0, 12), name: c.Names, state: c.State, image: c.Image, status: c.Status, ports: c.Ports, running: c.State === "running",
+      // stats failing (e.g. engine busy) must not hide the container list
+      const [list, stats] = await Promise.all([invoke("docker_list"), invoke("docker_stats").catch(() => [])]);
+      const byId = new Map(stats.map((x) => [x.ID, x]));
+      return list.map((c) => ({
+        cpu: byId.get(c.ID)?.CPUPerc ?? "", mem: byId.get(c.ID) ? `${byId.get(c.ID).MemUsage} (${byId.get(c.ID).MemPerc})` : "",
+        id: c.ID, short: c.ID.slice(0, 12), name: c.Names, state: c.State, stack: composeProject(c.Labels) || NO_STACK,
+        image: c.Image.startsWith("sha256:") ? c.Image.slice(0, 19) : c.Image, status: c.Status, ports: c.Ports, running: c.State === "running",
       }));
     },
-    enabled: (c, act) => ({ start: !c.running, stop: c.running, restart: c.running }[act] ?? false),
+    enabled: (c, act) => ({ start: !c.running, stop: c.running, restart: c.running, terminal: c.running, logs: true }[act] ?? false),
     confirm: {
       stop: (c) => `Stop container ${c.name}?`,
       restart: (c) => `Restart container ${c.name}?`,
     },
     act: (c, act) => invoke("docker_action", { id: c.id, action: act }),
+    logs: (c) => invoke("docker_logs", { id: c.id, tail: 500 }),
     status: (rows) => `${rows.length} containers, ${rows.filter((r) => r.running).length} running`,
   },
   networks: {
@@ -65,7 +73,6 @@ const VIEWS = {
       { label: "Network adapters", icon: "net", filter: (r) => r.type === "adapter" },
       { label: "NAT networks", icon: "net", filter: (r) => r.type === "nat" },
     ],
-    defaultNode: 0,
     columns: [["name", "NAME"], ["state", "STATE"], ["detail", "DETAIL"], ["ipv4", "IPV4 / PREFIX"], ["mac", "MAC"], ["speed", "SPEED"]],
     async load() {
       const n = await invoke("networks");
@@ -90,9 +97,20 @@ const VIEWS = {
   },
 };
 
+const NO_STACK = "(no stack)";
+
+/// docker ps prints labels as "k=v,k=v"; values may contain '=' but compose project names cannot contain ','.
+function composeProject(labels) {
+  for (const kv of (labels || "").split(",")) {
+    const i = kv.indexOf("=");
+    if (kv.slice(0, i) === "com.docker.compose.project") return kv.slice(i + 1);
+  }
+  return "";
+}
+
 let view = "machines";
 let rows = [];
-let node = 0;            // selected tree node index
+let node = null;         // selected tree node label (null = first)
 let selected = null;     // selected row id
 let sort = { key: "name", dir: 1 };
 let auto = true;
@@ -104,16 +122,19 @@ function el(tag, props = {}, children = []) {
 }
 
 const V = () => VIEWS[view];
+const treeNodes = () => (typeof V().tree === "function" ? V().tree(rows) : V().tree);
+const currentNode = () => treeNodes().find((t) => t.label === node) || treeNodes()[0];
 const current = () => rows.find((r) => r.id === selected);
 const enabled = (act) => { const r = current(); return !!r && V().enabled(r, act); };
 
 function renderTree() {
-  const items = V().tree.map((t, i) => {
+  const cur = currentNode();
+  const items = treeNodes().map((t) => {
     const count = t.filter ? rows.filter(t.filter).length : rows.length;
-    const row = el("div", { className: i === node ? "sel" : "", tabIndex: 0 });
+    const row = el("div", { className: t === cur ? "sel" : "", tabIndex: 0 });
     row.innerHTML = svg(t.icon);
     row.append(el("span", { textContent: t.label }), el("span", { className: "count", textContent: `(${count})` }));
-    row.onclick = () => { node = i; selected = null; render(); };
+    row.onclick = () => { node = t.label; selected = null; render(); };
     row.onkeydown = (e) => { if (e.key === "Enter") row.onclick(); };
     const li = el("li", { role: "treeitem" }, [row]);
     if (t.indent) li.style.paddingLeft = "16px";
@@ -134,9 +155,11 @@ function renderHead() {
 
 function visibleRows() {
   const q = $("search").value.trim().toLowerCase();
-  const f = V().tree[node]?.filter;
+  const f = currentNode()?.filter;
   let out = rows.filter((r) => (!f || f(r)) && r.name.toLowerCase().includes(q));
-  if (!V().noSort) out = out.sort((a, b) => String(a[sort.key] ?? "").localeCompare(String(b[sort.key] ?? ""), undefined, { numeric: true }) * sort.dir);
+  const cmp = (k, a, b) => String(a[k] ?? "").localeCompare(String(b[k] ?? ""), undefined, { numeric: true });
+  const g = V().groupBy;
+  if (!V().noSort) out = out.sort((a, b) => (g ? cmp(g, a, b) : 0) || cmp(sort.key, a, b) * sort.dir);
   return out;
 }
 
@@ -147,7 +170,20 @@ function renderRows() {
     $("rows").replaceChildren(el("tr", { className: "empty" }, [el("td", { colSpan: cols.length, textContent: "Nothing to show." })]));
     return;
   }
-  $("rows").replaceChildren(...list.map((r) => {
+  const g = V().groupBy;
+  const out = [];
+  list.forEach((r, i) => {
+    if (g && (i === 0 || list[i - 1][g] !== r[g])) {
+      const n = list.filter((x) => x[g] === r[g]).length;
+      out.push(el("tr", { className: "group-row" }, [el("td", { colSpan: cols.length, textContent: `${r[g]} (${n})` })]));
+    }
+    out.push(rowEl(r, cols));
+  });
+  $("rows").replaceChildren(...out);
+}
+
+function rowEl(r, cols) {
+  {
     const cells = cols.map(([key], i) => {
       const td = el("td");
       if (i === 0) td.innerHTML = svg(V().icon);
@@ -158,11 +194,11 @@ function renderRows() {
     const tr = el("tr", { className: r.id === selected ? "sel" : "", tabIndex: 0 }, cells);
     tr.dataset.id = r.id;
     tr.onclick = () => select(r.id);
-    tr.ondblclick = () => run("terminal");
+    tr.ondblclick = () => { select(r.id); run("terminal"); };
     tr.onkeydown = (e) => { if (e.key === "Enter") run("terminal"); if (e.key === "Delete") run("delete"); };
     tr.oncontextmenu = (e) => { e.preventDefault(); select(r.id); openMenu(e.clientX, e.clientY); };
     return tr;
-  }));
+  }
 }
 
 function renderSelection() {
@@ -193,9 +229,131 @@ function openMenu(x, y) {
   m.style.top = Math.min(y, innerHeight - m.offsetHeight - 4) + "px";
 }
 
+// Bottom dock: container logs or an interactive shell, one at a time.
+let dock = null; // { mode, id, view, sid?, term?, fit?, ro? }
+const early = new Map(); // terminal output that arrived before term_open returned its sid
+
+async function copyText(text) {
+  try { await invoke("clipboard_write", { text }); } catch (e) { showError(`Copy failed: ${e}`); }
+}
+
+async function pasteInto(term) {
+  try { term.paste(await invoke("clipboard_read")); } catch (e) { showError(`Paste failed: ${e}`); }
+}
+
+function openDock(mode, r, title) {
+  closeDock();
+  dock = { mode, id: r.id, view };
+  $("dock-title").textContent = title;
+  $("logs-text").hidden = mode !== "logs";
+  $("term").hidden = mode !== "term";
+  $("dock").hidden = false;
+}
+
+function closeDock() {
+  if (!dock) return;
+  const d = dock;
+  dock = null;
+  $("dock").hidden = true;
+  if (d.sid) invoke("term_close", { sid: d.sid }).catch(() => {});
+  d.ro?.disconnect();
+  d.term?.dispose();
+  $("term").replaceChildren();
+  $("logs-text").textContent = "";
+}
+
+async function loadLogs() {
+  const d = dock;
+  const r = rows.find((x) => x.id === d?.id);
+  if (!r || !V().logs || d.view !== view) return closeDock();
+  try {
+    const pre = $("logs-text");
+    const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+    const text = (await V().logs(r)) || "(no output)";
+    if (dock !== d) return;
+    // keep the user's text selection: don't replace content they are copying from
+    const sel = getSelection();
+    if (sel && !sel.isCollapsed && pre.contains(sel.anchorNode)) return;
+    pre.textContent = text;
+    if (atEnd) pre.scrollTop = pre.scrollHeight; // follow unless the user scrolled up
+  } catch (e) {
+    if (dock === d) $("logs-text").textContent = String(e);
+  }
+}
+
+function openLogs(r) {
+  openDock("logs", r, `Logs: ${r.name} (last 500 lines)`);
+  $("logs-text").textContent = "Loading…";
+  loadLogs();
+}
+
+async function openTerminal(r) {
+  openDock("term", r, `${view === "docker" ? "Shell" : "Terminal"}: ${r.name}`);
+  const d = dock;
+  const term = new Terminal({
+    fontSize: 12, fontFamily: 'Consolas, "Cascadia Mono", monospace', cursorBlink: true, scrollback: 5000,
+    theme: { background: "#1e1e1e", selectionBackground: "#264f78" },
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open($("term"));
+  fit.fit();
+  Object.assign(d, { term, fit });
+
+  // Clipboard: Ctrl+C copies a selection (else interrupts), Ctrl+Shift+C always copies, Ctrl+V / Ctrl+Shift+V paste.
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== "keydown" || !e.ctrlKey || e.altKey) return true;
+    const k = e.key.toLowerCase();
+    if (k === "c" && (e.shiftKey || term.hasSelection())) {
+      e.preventDefault();
+      copyText(term.getSelection());
+      term.clearSelection();
+      return false;
+    }
+    if (k === "v") {
+      e.preventDefault(); // stop the browser's own paste event so text isn't pasted twice
+      pasteInto(term);
+      return false;
+    }
+    return true;
+  });
+  $("term").oncontextmenu = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (term.hasSelection()) { copyText(term.getSelection()); term.clearSelection(); } else pasteInto(term);
+  };
+  term.onData((data) => { if (d.sid) invoke("term_write", { sid: d.sid, data }).catch(() => {}); });
+  term.onResize(({ cols, rows }) => { if (d.sid) invoke("term_resize", { sid: d.sid, cols, rows }).catch(() => {}); });
+  d.ro = new ResizeObserver(() => { try { fit.fit(); } catch {} });
+  d.ro.observe($("term"));
+  term.focus();
+  try {
+    const sid = await invoke("term_open", { kind: view === "docker" ? "docker" : "wsl", id: r.id, cols: term.cols, rows: term.rows });
+    if (dock !== d) return invoke("term_close", { sid }); // closed while opening
+    d.sid = sid;
+    // resizes during opening were dropped (no sid yet): sync the final size now
+    invoke("term_resize", { sid, cols: term.cols, rows: term.rows }).catch(() => {});
+    for (const t of early.get(sid) || []) term.write(t);
+    early.delete(sid);
+  } catch (e) {
+    term.writeln(`\x1b[31m${e}\x1b[0m`);
+  }
+}
+
+window.__TAURI__.event.listen("term-data", ({ payload: [sid, text] }) => {
+  if (dock?.sid === sid) dock.term.write(text);
+  else early.set(sid, [...(early.get(sid) || []), text]);
+});
+window.__TAURI__.event.listen("term-exit", ({ payload: sid }) => {
+  if (dock?.sid === sid) dock.term.writeln("\r\n\x1b[90m[process exited]\x1b[0m");
+  early.delete(sid);
+});
+
 async function run(act) {
   const r = current();
   if (!r || !enabled(act)) return;
+  if (act === "logs") return openLogs(r);
+  if (act === "terminal") return openTerminal(r);
   const ask = V().confirm?.[act];
   if (ask && !confirm(ask(r))) return;
   $("status").textContent = `${act} ${r.name}…`;
@@ -226,13 +384,15 @@ async function refresh() {
     showError(e);
   }
   render();
+  if (dock?.mode === "logs") loadLogs();
 }
 
 function switchView(v) {
   if (v === view) return;
+  closeDock();
   view = v;
   rows = [];
-  node = VIEWS[v].defaultNode ?? 0;
+  node = null;
   selected = null;
   sort = { key: "name", dir: 1 };
   $("search").value = "";
@@ -264,6 +424,15 @@ $("toggle-pane").addEventListener("click", (e) => toggle(e.currentTarget, (on) =
 $("toggle-status").addEventListener("click", (e) => toggle(e.currentTarget, (on) => document.body.classList.toggle("no-status", !on)));
 $("toggle-auto").addEventListener("click", (e) => toggle(e.currentTarget, (on) => { auto = on; }));
 $("search").addEventListener("input", renderRows);
+$("dock-close").addEventListener("click", closeDock);
+$("dock-copy").addEventListener("click", () => {
+  if (dock?.term) { dock.term.selectAll(); copyText(dock.term.getSelection()); dock.term.clearSelection(); }
+  else copyText($("logs-text").textContent);
+});
+// Ctrl+A in the log selects only the log, not the whole window
+$("logs-text").addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === "a") { e.preventDefault(); getSelection().selectAllChildren($("logs-text")); }
+});
 for (const id of ["refresh", "refresh-view"]) $(id).addEventListener("click", () => { $("error").hidden = true; refresh(); });
 document.querySelectorAll(".rb[data-act]").forEach((b) => b.addEventListener("click", () => run(b.dataset.act)));
 $("ctxmenu").addEventListener("click", (e) => { const a = e.target.dataset.act; if (a) run(a); });

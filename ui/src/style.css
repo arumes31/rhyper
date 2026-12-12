@@ -62,9 +62,10 @@ button:focus-visible, [tabindex]:focus-visible, input:focus-visible { outline: 2
 .grid th[aria-sort="ascending"]::after { content: " \2193"; }
 .grid th[aria-sort="descending"]::after { content: " \2191"; }
 .grid td { padding: 3px 10px; white-space: nowrap; }
-.grid td:first-child { display: flex; align-items: center; gap: 6px; }
+.grid tr:not(.group-row) td:first-child { display: flex; align-items: center; gap: 6px; }
 .grid tbody tr:hover { background: var(--accent-light); }
 .grid tbody tr.sel { background: #cce0f5; }
+.grid tr.group-row td { display: table-cell; background: var(--chrome); color: var(--accent); font-weight: 600; padding: 5px 10px; border-top: 1px solid var(--line); }
 .grid .empty td { color: var(--muted); padding: 14px 10px; }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #9a9a9a; margin-right: 6px; }
 .dot.on { background: #2e9d57; }
@@ -75,6 +76,15 @@ button:focus-visible, [tabindex]:focus-visible, input:focus-visible { outline: 2
 .ctxmenu li.disabled { color: #a5a5a5; }
 .ctxmenu .sep { height: 1px; padding: 0; margin: 3px 0; background: var(--line); }
 
+.content { position: relative; }
+.dock { position: sticky; bottom: 0; margin-top: auto; height: 45%; min-height: 160px; display: flex; flex-direction: column; border-top: 2px solid var(--accent); background: #1e1e1e; color: #d4d4d4; }
+.dock-actions { display: flex; gap: 2px; }
+.term { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
+.dock header { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 4px 10px; background: var(--chrome); color: var(--text); border-bottom: 1px solid var(--line); }
+.icon-btn { border: 0; background: none; padding: 3px; cursor: pointer; display: grid; place-items: center; }
+.icon-btn svg { width: 14px; height: 14px; fill: none; stroke: var(--text); stroke-width: 2; }
+.icon-btn:hover { background: var(--accent-hover); }
+.dock pre { flex: 1; margin: 0; padding: 8px 10px; overflow: auto; font: 12px/1.4 Consolas, "Cascadia Mono", monospace; user-select: text; white-space: pre-wrap; word-break: break-all; }
 .status { height: 24px; padding: 4px 10px; border-top: 1px solid var(--line); background: var(--chrome); color: var(--muted); font-size: 11.5px; }
 .error { color: #b3261e; margin: 8px 10px; }
 
