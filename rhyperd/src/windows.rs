@@ -404,7 +404,7 @@ fn ps(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
 
 /// Image names in the ISO's install.wim/esd (from the WIM header's XML resource).
 pub fn editions(iso: &Path) -> Result<Vec<String>, String> {
-    let drive = ps("$i = Mount-DiskImage -ImagePath $env:RHYPER_ISO -Access ReadOnly -StorageType ISO -PassThru; ($i | Get-Volume).DriveLetter", &[("RHYPER_ISO", iso)])?;
+    let drive = ps("$i = Mount-DiskImage -ImagePath $env:RHYPER_ISO -Access ReadOnly -StorageType ISO -PassThru -ErrorAction Stop; $l = ($i | Get-Volume).DriveLetter; if (-not $l) { throw 'the ISO has no drive letter after mounting' }; $l", &[("RHYPER_ISO", iso)]).map_err(|e| format!("cannot mount {}: {e}", iso.display()))?;
     let r = (|| {
         let root = PathBuf::from(format!("{}:\\sources", drive.lines().last().unwrap_or("").trim()));
         let p = ["install.wim", "install.esd"].iter().map(|f| root.join(f)).find(|p| p.is_file()).ok_or("no sources\\install.wim or install.esd on the ISO")?;
