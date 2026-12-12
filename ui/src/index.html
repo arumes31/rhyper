@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>rhyper</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <nav class="side">
+    <div class="brand">rhyper</div>
+    <button class="nav active">Machines</button>
+    <button class="nav" disabled>Networks</button>
+    <button class="nav" disabled>Docker</button>
+    <button class="nav" disabled>Host</button>
+  </nav>
+  <main>
+    <header>
+      <h1>Machines</h1>
+      <div class="actions">
+        <button id="refresh" class="icon" title="Refresh" aria-label="Refresh">&#x21bb;</button>
+        <button class="primary" disabled title="Available once rhyperd runs">New VM</button>
+      </div>
+    </header>
+    <p id="error" class="error" hidden></p>
+    <ul id="vms" class="grid" aria-live="polite"></ul>
+  </main>
+</body>
+</html>
