@@ -41,7 +41,7 @@ const VIEWS = {
       ];
     },
     enabled(v, act) {
-      if (v.kind === "rhyper") return { settings: true, start: !v.running, stop: v.running, restart: v.running, pause: v.running && !v.paused, resume: !!v.paused, shutdown: v.running && v.agent && !v.paused, checkpoint: !v.running && !!v.disk, delete: !v.running, logs: true }[act] ?? false;
+      if (v.kind === "rhyper") return { console: v.running && !v.node && v.cfg.vnc_port != null, settings: true, start: !v.running, stop: v.running, restart: v.running, pause: v.running && !v.paused, resume: !!v.paused, shutdown: v.running && v.agent && !v.paused, checkpoint: !v.running && !!v.disk, delete: !v.running, logs: true }[act] ?? false;
       return { start: !v.running, stop: v.running, restart: v.running, terminal: true, default: !v.default, delete: !v.protected }[act] ?? false;
     },
     confirm: {
@@ -306,6 +306,9 @@ function openDock(mode, r, title) {
   $("dock-title").textContent = title;
   $("logs-text").hidden = mode !== "logs";
   $("term").hidden = mode !== "term";
+  $("vnc").hidden = mode !== "vnc";
+  document.querySelectorAll(".vnc-only").forEach((b) => { b.hidden = mode !== "vnc"; });
+  $("dock-copy").hidden = mode === "vnc";
   $("dock").hidden = false;
   renderDetails();
 }
@@ -319,6 +322,9 @@ function closeDock() {
   if (d.sid) invoke("term_close", { sid: d.sid }).catch(() => {});
   d.ro?.disconnect();
   d.term?.dispose();
+  d.rfb?.disconnect();
+  if (document.body.classList.contains("console-full")) setFullscreen(false);
+  $("vnc").replaceChildren();
   $("term").replaceChildren();
   $("logs-text").textContent = "";
 }
@@ -410,6 +416,37 @@ window.__TAURI__.event.listen("term-exit", ({ payload: sid }) => {
   early.delete(sid);
 });
 
+// Graphical console: noVNC over the app's WebSocket-to-TCP bridge to the VM's VNC port.
+async function openConsole(r) {
+  openDock("vnc", r, `Console: ${r.name}`);
+  const d = dock;
+  try {
+    const url = await invoke("vnc_open", { name: r.name });
+    if (dock !== d) return;
+    d.rfb = new RFB($("vnc"), url);
+    d.rfb.scaleViewport = $("vnc-scale").getAttribute("aria-pressed") === "true";
+    d.rfb.addEventListener("disconnect", () => { if (dock === d) $("dock-title").textContent = `Console: ${r.name} (disconnected)`; });
+  } catch (e) {
+    if (dock === d) $("vnc").textContent = String(e);
+  }
+}
+
+function setFullscreen(on) {
+  $("vnc-full").setAttribute("aria-pressed", on);
+  document.body.classList.toggle("console-full", on);
+  appWindow.setFullscreen(on).catch(showError);
+}
+
+async function screenshot() {
+  const d = dock;
+  if (!d?.rfb) return;
+  try {
+    const blob = await new Promise((res) => d.rfb.toBlob(res, "image/png"));
+    d.shot = await invoke("save_screenshot", { name: d.id.split(":").pop(), png: [...new Uint8Array(await blob.arrayBuffer())] });
+    $("status").textContent = `Screenshot saved: ${d.shot}`;
+  } catch (e) { showError(`Screenshot failed: ${e}`); }
+}
+
 async function run(act) {
   if (act === "new") return enabled("new") && openNewVm();
   if (act === "addnode") return enabled("addnode") && openAddNode();
@@ -424,6 +461,7 @@ async function run(act) {
   if (!r || !enabled(act)) return;
   if (act === "logs") return openLogs(r);
   if (act === "terminal") return openTerminal(r);
+  if (act === "console") return openConsole(r);
   if (act === "checkpoint") return openCheckpoints(r);
   if (act === "settings") return openSettings(r).catch(showError);
   const ask = V().confirm?.[act];
@@ -501,6 +539,10 @@ $("toggle-status").addEventListener("click", (e) => toggle(e.currentTarget, (on)
 $("toggle-auto").addEventListener("click", (e) => toggle(e.currentTarget, (on) => { auto = on; }));
 $("search").addEventListener("input", renderRows);
 $("dock-close").addEventListener("click", closeDock);
+$("vnc-cad").addEventListener("click", () => dock?.rfb?.sendCtrlAltDel());
+$("vnc-shot").addEventListener("click", screenshot);
+$("vnc-scale").addEventListener("click", (e) => toggle(e.currentTarget, (on) => { if (dock?.rfb) dock.rfb.scaleViewport = on; }));
+$("vnc-full").addEventListener("click", (e) => setFullscreen(e.currentTarget.getAttribute("aria-pressed") !== "true"));
 $("dock-copy").addEventListener("click", () => {
   if (dock?.term) { dock.term.selectAll(); copyText(dock.term.getSelection()); dock.term.clearSelection(); }
   else copyText($("logs-text").textContent);

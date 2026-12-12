@@ -130,3 +130,6 @@ body.no-status .status { display: none; }
 .det-body .hint { color: var(--muted); margin: 6px 0 0; }
 .legend-sub { color: var(--muted); font-size: 11.5px; }
 .cp-list li input[type=number] { width: 80px; }
+.vnc { flex: 1; min-height: 0; background: #000; color: #d4d4d4; }
+.icon-btn[aria-pressed="true"] { background: var(--accent-hover); }
+body.console-full .dock { position: fixed; inset: 0; height: auto; z-index: 100; }
