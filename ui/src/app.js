@@ -424,11 +424,37 @@ async function openConsole(r) {
     const url = await invoke("vnc_open", { name: r.name });
     if (dock !== d) return;
     d.rfb = new RFB($("vnc"), url);
+    splash(d);
     d.rfb.scaleViewport = $("vnc-scale").getAttribute("aria-pressed") === "true";
     d.rfb.addEventListener("disconnect", () => { if (dock === d) $("dock-title").textContent = `Console: ${r.name} (disconnected)`; });
   } catch (e) {
     if (dock === d) $("vnc").textContent = String(e);
   }
+}
+
+// UEFI draws nothing until the guest shows something (and nothing at all without a boot device):
+// cover the black canvas with an rhyper splash until the first non-black frame.
+function splash(d) {
+  const el = document.createElement("div");
+  el.className = "vnc-splash";
+  el.innerHTML = '<img src="logo.svg" alt=""><div class="spinner" aria-hidden="true"></div><p>Waiting for the VM display…</p>';
+  $("vnc").append(el);
+  const probe = document.createElement("canvas");
+  probe.width = probe.height = 16;
+  const started = Date.now();
+  const timer = setInterval(() => {
+    if (dock !== d || !el.isConnected) return clearInterval(timer);
+    const c = $("vnc").querySelector("canvas");
+    if (c && c.width > 1) {
+      const g = probe.getContext("2d", { willReadFrequently: true });
+      g.drawImage(c, 0, 0, 16, 16);
+      if (g.getImageData(0, 0, 16, 16).data.some((v, i) => i % 4 !== 3 && v > 8)) { el.remove(); return clearInterval(timer); }
+    }
+    if (Date.now() - started > 20000 && !el.classList.contains("idle")) {
+      el.classList.add("idle");
+      el.querySelector("p").textContent = "No picture yet. The VM may have nothing to boot: UEFI shows nothing without a boot device. Check its serial console.";
+    }
+  }, 500);
 }
 
 function setFullscreen(on) {

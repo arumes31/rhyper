@@ -133,3 +133,14 @@ body.no-status .status { display: none; }
 .vnc { flex: 1; min-height: 0; background: #000; color: #d4d4d4; }
 .icon-btn[aria-pressed="true"] { background: var(--accent-hover); }
 body.console-full .dock { position: fixed; inset: 0; height: auto; z-index: 100; }
+
+.vnc { position: relative; }
+.vnc-splash { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; background: radial-gradient(circle at 50% 45%, #10345c, #05121f 70%); color: #cfe3f7; text-align: center; padding: 16px; }
+.vnc-splash { overflow: hidden; }
+.vnc-splash img { height: min(45%, 180px); width: auto; min-height: 0; filter: drop-shadow(0 0 18px rgba(43, 179, 232, .45)); animation: vnc-breathe 2.4s ease-in-out infinite; }
+.vnc-splash .spinner { width: 28px; height: 28px; border-radius: 50%; border: 3px solid rgba(255, 255, 255, .15); border-top-color: #2bb3e8; animation: vnc-spin .9s linear infinite; }
+.vnc-splash.idle .spinner { display: none; }
+.vnc-splash p { margin: 0; max-width: 420px; }
+@keyframes vnc-spin { to { transform: rotate(360deg); } }
+@keyframes vnc-breathe { 50% { transform: scale(1.05); filter: drop-shadow(0 0 28px rgba(43, 179, 232, .7)); } }
+@media (prefers-reduced-motion: reduce) { .vnc-splash img, .vnc-splash .spinner { animation: none; } }

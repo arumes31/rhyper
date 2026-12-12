@@ -51,6 +51,7 @@ try {
   check("console buttons shown, Copy all hidden", await js(`[...document.querySelectorAll('.vnc-only')].every(b => !b.hidden && b.title) && document.getElementById('dock-copy').hidden`));
   check("noVNC connects", await until(`dock?.rfb?._rfbConnectionState === 'connected'`, 30000), await js(`document.getElementById('vnc').textContent`));
   check("canvas shows the BIOS screen (non-blank pixels)", await until(nonBlank, 60000));
+  check("boot splash gone once the VM draws", await until(`!document.querySelector('#vnc .vnc-splash')`, 5000));
 
   // Screenshot to PNG
   await js(`document.getElementById('vnc-shot').click()`);
@@ -83,6 +84,15 @@ try {
   await js(`document.getElementById('dock-close').click()`);
   check("close clears the console", await js(`document.getElementById('dock').hidden && document.getElementById('vnc').childElementCount === 0 && dock === null`));
   check("closing in fullscreen is not needed to restore layout", await js(`!document.body.classList.contains('console-full')`));
+
+  // UEFI with nothing to boot draws nothing: the rhyper splash covers the black canvas, then explains
+  await js(`rhyper('vm_stop', { name: '${VM}' }).then(() => rhyper('vm_configure', { name: '${VM}', firmware: 'uefi' })).then(() => rhyper('vm_start', { name: '${VM}' })).then(() => refresh())`);
+  check("UEFI VM running", await until(async () => (await cell(VM, 1)) === "Running", 30000));
+  await until(async () => !(await btn("console")), 10000);
+  await js(`document.querySelector('.rb[data-act=console]').click()`);
+  check("UEFI: splash with logo and spinner while the display is black", await until(`!!document.querySelector('#vnc .vnc-splash img[src="logo.svg"]') && !!document.querySelector('#vnc .vnc-splash .spinner') && document.querySelector('#vnc .vnc-splash img').naturalWidth > 0`, 10000));
+  check("UEFI: splash explains after 20 s without a picture", await until(`document.querySelector('#vnc .vnc-splash.idle')?.textContent.includes('nothing to boot')`, 40000));
+  await js(`document.getElementById('dock-close').click()`);
 } finally {
   await js(`rhyper('vm_stop', { name: '${VM}' }).catch(() => {})`);
   await js(`rhyper('vm_delete', { name: '${VM}' }).catch(() => {}).then(() => refresh())`);
