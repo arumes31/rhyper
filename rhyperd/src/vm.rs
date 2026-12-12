@@ -60,27 +60,46 @@ pub fn running(name: &str) -> bool {
     }
 }
 
-/// Working set (bytes) and uptime (seconds) of a running VM's OpenVMM process.
-pub fn process_stats(name: &str) -> Option<(u64, u64)> {
+/// Last CPU-time sample of each running VM's OpenVMM process: (pid, CPU time in 100 ns, when, last percentage).
+static CPU: Mutex<Option<HashMap<String, (u32, u64, std::time::Instant, Option<f64>)>>> = Mutex::new(None);
+
+/// Working set (bytes), uptime (seconds) and CPU % of a running VM's OpenVMM process.
+/// CPU % is the process's CPU time since the previous call, per virtual processor (100 = all `cpus` busy);
+/// None on the first sample of a VM start.
+pub fn process_stats(name: &str, cpus: u32) -> Option<(u64, u64, Option<f64>)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetProcessTimes;
     let g = VMS.lock().unwrap();
-    let h = g.as_ref()?.get(name)?.as_raw_handle();
+    let child = g.as_ref()?.get(name)?;
+    let (h, pid) = (child.as_raw_handle(), child.id());
     let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     // SAFETY: h is the live process handle owned by the Child, held under the lock
     if unsafe { K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } == 0 { return None; }
     let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let (mut created, mut a, mut b, mut c) = (z, z, z, z);
-    let up = if unsafe { GetProcessTimes(h, &mut created, &mut a, &mut b, &mut c) } != 0 {
-        // FILETIME: 100 ns ticks since 1601
-        let t = ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64) / 10_000_000;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        now.saturating_sub(t.saturating_sub(11_644_473_600))
-    } else { 0 };
-    Some((pmc.WorkingSetSize as u64, up))
+    let (mut created, mut a, mut kernel, mut user) = (z, z, z, z);
+    let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    if unsafe { GetProcessTimes(h, &mut created, &mut a, &mut kernel, &mut user) } == 0 { return Some((pmc.WorkingSetSize as u64, 0, None)); }
+    drop(g);
+    // FILETIME: 100 ns ticks since 1601
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let up = now.saturating_sub((ft(created) / 10_000_000).saturating_sub(11_644_473_600));
+    let (cpu, t) = (ft(kernel) + ft(user), std::time::Instant::now());
+    let mut samples = CPU.lock().unwrap();
+    let map = samples.get_or_insert_with(HashMap::new);
+    let pct = match map.get(name) {
+        // several clients poll vm_list: very close calls reuse the last value instead of a noisy short interval
+        Some(&(p, _, at, last)) if p == pid && t.duration_since(at).as_millis() < 500 => return Some((pmc.WorkingSetSize as u64, up, last)),
+        Some(&(p, c, at, _)) if p == pid => {
+            let wall = t.duration_since(at).as_nanos() as f64 / 100.0 * cpus.max(1) as f64;
+            Some((cpu.saturating_sub(c) as f64 / wall * 100.0).clamp(0.0, 100.0))
+        }
+        _ => None,
+    };
+    map.insert(name.to_string(), (pid, cpu, t, pct));
+    Some((pmc.WorkingSetSize as u64, up, pct.map(|p| (p * 10.0).round() / 10.0)))
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -168,6 +187,10 @@ pub struct Settings {
     pub auto_start_delay_s: u32,
     /// When the daemon stops: "turn_off" (default) or "shut_down" (through the guest agent, then turn off).
     pub auto_stop_action: String,
+    /// Free labels for grouping and filtering in the UI, e.g. "prod", "web".
+    pub tags: Vec<String>,
+    /// Inventory folder, "/" between levels, e.g. "Production/Web"; empty: none.
+    pub folder: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -234,6 +257,15 @@ impl Settings {
         let u = &self.smbios_uuid;
         let guid = u.len() == 36 && u.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() });
         if !u.is_empty() && u != "random" && !guid { return Err("smbios_uuid must be a GUID like 12345678-9abc-def0-1234-56789abcdef0 or \"random\"".into()); }
+        if self.tags.len() > 16 { return Err("at most 16 tags".into()); }
+        for (i, t) in self.tags.iter().enumerate() {
+            if t.is_empty() || t.len() > 32 || !t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return Err(format!("tag {t:?}: 1-32 letters, digits, '-', '_' or '.'")); }
+            if self.tags[..i].contains(t) { return Err(format!("tag {t} given twice")); }
+        }
+        let seg_ok = |p: &str| !p.is_empty() && p.trim() == p && p.chars().all(|c| c.is_ascii_alphanumeric() || " -_.".contains(c));
+        if !self.folder.is_empty() && (self.folder.len() > 128 || !self.folder.split('/').all(seg_ok)) {
+            return Err("folder: up to 128 characters, levels separated by '/', each of letters, digits, spaces, '-', '_' or '.'".into());
+        }
         if !self.port_forwards.is_empty() && !self.network { return Err("port_forwards need network: true (rhyper NAT)".into()); }
         if !self.mac.is_empty() && !self.network && self.switch.is_empty() { return Err("mac needs a network adapter (network or switch)".into()); }
         if !self.switch.is_empty() { crate::switch::get(&self.switch)?; }
@@ -458,7 +490,13 @@ impl Store {
 
     pub fn configure(&self, name: &str, settings: Settings, cpus: Option<u32>, memory_mb: Option<u32>) -> Result<(), String> {
         let mut vm = self.load(name)?;
-        if running(name) { return Err(format!("{name} is running; stop it first")); }
+        if running(name) {
+            // tags and folder are inventory labels: they may change while the VM runs
+            let rest = Settings { tags: vm.settings.tags.clone(), folder: vm.settings.folder.clone(), ..settings.clone() };
+            if rest != vm.settings || cpus.is_some_and(|c| c != vm.cpus) || memory_mb.is_some_and(|m| m != vm.memory_mb) {
+                return Err(format!("{name} is running; stop it first (only tags and folder change while it runs)"));
+            }
+        }
         settings.validate(vm.kernel.is_some())?;
         if settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         if let Some(c) = cpus { if !(1..=64).contains(&c) { return Err("cpus must be 1-64".into()); } vm.cpus = c; }
@@ -661,6 +699,47 @@ impl Store {
         let mut p = PAUSED.lock().unwrap();
         if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
         Ok(())
+    }
+
+    /// Number of checkpoints of a VM (vm_list).
+    pub fn checkpoint_count(&self, name: &str) -> usize {
+        fs::read_dir(self.dir(name).join("checkpoints")).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".disk")).count()).unwrap_or(0)
+    }
+
+    /// Copies a stopped VM to `new_name`. Full: every writable disk is copied into the new VM's folder.
+    /// Linked: the clone shares the source's files, so only VMs without writable disks (Linux direct boot) qualify.
+    /// The clone gets no static MAC, no host port forwards and its own VNC port, so it can run beside the source.
+    pub fn clone_vm(&self, name: &str, new_name: &str, linked: bool) -> Result<(), String> {
+        let src = self.load(name)?;
+        valid_name(new_name)?;
+        if running(name) { return Err(format!("{name} is running; stop it first")); }
+        if self.exists(new_name) { return Err(format!("VM {new_name} already exists")); }
+        let writable = src.disk.is_some() || src.settings.drives.iter().any(|d| !d.dvd && !d.read_only);
+        // shortcut: no linked clones of disks: OpenVMM cannot boot a differencing chain (disk_create flattens them)
+        if linked && writable { return Err("a linked clone would share writable disks, and OpenVMM cannot boot differencing disks; make a full copy".into()); }
+        let dir = self.vm_dir(new_name);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut vm = VmConfig { name: new_name.to_string(), pid: None, ..src.clone() };
+        vm.settings.mac.clear();
+        vm.settings.port_forwards.clear();
+        let copy = |from: &str, to: &str| -> Result<String, String> {
+            let ext = Path::new(from).extension().and_then(|x| x.to_str()).unwrap_or("img");
+            let dest = dir.join(format!("{to}.{ext}"));
+            fs::copy(from, &dest).map_err(|e| format!("copying {from}: {e}"))?;
+            Ok(dest.display().to_string())
+        };
+        let r = (|| {
+            if !linked {
+                if let Some(d) = &src.disk { vm.disk = Some(copy(d, "disk")?); }
+                for (i, d) in vm.settings.drives.iter_mut().enumerate() {
+                    if !d.dvd && !d.read_only { d.path = copy(&d.path, &format!("drive{i}"))?; }
+                }
+            }
+            if vm.settings.vnc_port.is_some() { vm.settings.vnc_port = Some(crate::agent::free_port()?); }
+            self.create(vm)
+        })();
+        if r.is_err() { let _ = fs::remove_dir_all(&dir); }
+        r
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {

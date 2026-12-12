@@ -5,7 +5,7 @@ Regenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.
 
 ## `vm_list`
 
-List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s.
+List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -27,8 +27,10 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
 | `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `disk` | string |  |  |
+| `disk_size_gb` | integer |  | Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `folder` | string |  | Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs |
 | `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
 | `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
 | `initrd` | string |  |  |
@@ -54,6 +56,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
 | `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `tags` | array |  | Labels for grouping and filtering (at most 16; letters, digits, - _ .). Can change while the VM runs |
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
@@ -199,6 +202,17 @@ Resume a paused VM.
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 
+## `vm_clone`
+
+Copy a stopped VM to a new name. Full (default): its writable disks are copied into the new VM's folder; DVDs and read-only drives are shared. linked: share the source's files instead, only for VMs without writable disks (Linux direct boot), as OpenVMM cannot boot differencing disks. The clone gets no static MAC and no port forwards, and a new VNC port if the source has one.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `linked` | boolean |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `new_name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
 ## `vm_configure`
 
 Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.
@@ -214,6 +228,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `folder` | string |  | Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs |
 | `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
 | `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
@@ -237,6 +252,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
 | `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `tags` | array |  | Labels for grouping and filtering (at most 16; letters, digits, - _ .). Can change while the VM runs |
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
@@ -320,6 +336,15 @@ Read the last lines of a VM's serial console.
 | `lines` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_open_folder`
+
+Open a VM's folder (its vm.json, logs and copied disks) in Explorer on this machine, and return the folder's path. Local only.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `open` | boolean |  | false: only return the path |
 
 ## `node_info`
 

@@ -18,6 +18,8 @@ fn tools() -> Value {
     }
     let s = json!({ "type": "string" });
     list.as_array_mut().unwrap().extend(json!([
+        { "name": "vm_open_folder", "description": "Open a VM's folder (its vm.json, logs and copied disks) in Explorer on this machine, and return the folder's path. Local only.",
+          "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "open": { "type": "boolean", "default": true, "description": "false: only return the path" } } } },
         { "name": "node_info", "description": "This machine's node identity for pairing: TLS certificate fingerprint and remote token (secret). Remote access is on only when the daemon runs with --listen.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "node_add", "description": "Add another rhyper node. Connects over TLS, checks the certificate fingerprint and the token, then saves it.",
           "inputSchema": { "type": "object", "required": ["name", "address", "fingerprint", "token"], "properties": { "name": name, "address": { "type": "string", "description": "host:port" }, "fingerprint": s, "token": s } } },
@@ -70,14 +72,16 @@ fn settings_schema(name: &Value) -> Value {
         "uefi_console": { "type": "string", "enum": ["default", "com1", "com2", "none"], "description": "UEFI console mode" },
         "start_order": { "type": "integer", "minimum": 0, "description": "Auto-start VMs start in ascending order (then by name)" },
         "auto_start_delay_s": { "type": "integer", "minimum": 0, "maximum": 3600, "description": "Seconds to wait before this VM auto-starts" },
-        "auto_stop_action": { "type": "string", "enum": ["turn_off", "shut_down"], "description": "When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk" }
+        "auto_stop_action": { "type": "string", "enum": ["turn_off", "shut_down"], "description": "When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk" },
+        "tags": { "type": "array", "items": s, "description": "Labels for grouping and filtering (at most 16; letters, digits, - _ .). Can change while the VM runs" },
+        "folder": { "type": "string", "description": "Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs" }
     })
 }
 
 fn vm_tools(name: &Value) -> Value {
     let fmt = json!({ "type": "string", "enum": crate::disk::FORMATS.map(|(n, _)| n), "default": "vhd" });
     json!([
-        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_create", "description": "Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
@@ -104,6 +108,8 @@ fn vm_tools(name: &Value) -> Value {
             "new_name": { "type": "string", "description": "rename: the new checkpoint name" }, "notes": { "type": "string", "description": "notes, or create: the checkpoint's description" } } } },
         { "name": "vm_pause", "description": "Pause a running VM (its processors stop; memory is kept).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_resume", "description": "Resume a paused VM.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_clone", "description": "Copy a stopped VM to a new name. Full (default): its writable disks are copied into the new VM's folder; DVDs and read-only drives are shared. linked: share the source's files instead, only for VMs without writable disks (Linux direct boot), as OpenVMM cannot boot differencing disks. The clone gets no static MAC and no port forwards, and a new VNC port if the source has one.",
+          "inputSchema": { "type": "object", "required": ["name", "new_name"], "properties": { "name": name, "new_name": name, "linked": { "type": "boolean", "default": false } } } },
         { "name": "vm_configure", "description": "Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": settings_schema(name) } },
         { "name": "switch_create", "description": "Create a virtual switch like Hyper-V's: private (VMs only), internal (VMs and this host), nat (DHCP, DNS and NAT, like the Default Switch) or external (bridged to a physical adapter; the host's connection on it is shared). Attach VMs with the switch setting.",
@@ -140,8 +146,9 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     let name = || s("name").ok_or_else(|| "missing argument: name".to_string());
     match tool {
         "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| {
-            let st = if r { crate::vm::process_stats(&vm.name) } else { None };
-            json!({ "paused": r && crate::vm::paused(&vm.name), "vm": vm, "running": r, "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1) })
+            let st = if r { crate::vm::process_stats(&vm.name, vm.cpus) } else { None };
+            json!({ "paused": r && crate::vm::paused(&vm.name), "checkpoints": store.checkpoint_count(&vm.name), "vm": vm, "running": r,
+                "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1), "cpu_percent": st.and_then(|x| x.2) })
         }).collect::<Vec<_>>()).unwrap()),
         "vm_create" => {
             let vm = VmConfig {
@@ -240,6 +247,20 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             crate::switch::delete(&n, users).map(|_| format!("deleted switch {n}"))
         }
         "vm_delete" => store.delete(&name()?).map(|_| "deleted".into()),
+        "vm_clone" => {
+            let (n, new) = (name()?, s("new_name").ok_or("missing argument: new_name")?);
+            store.clone_vm(&n, &new, a.get("linked").and_then(Value::as_bool).unwrap_or(false)).map(|_| format!("cloned {n} to {new}"))
+        }
+        "vm_open_folder" => {
+            let n = name()?;
+            store.load(&n)?;
+            let dir = store.vm_dir(&n);
+            if a.get("open").and_then(Value::as_bool).unwrap_or(true) {
+                // a folder, never a file path (Explorer would run a file)
+                std::process::Command::new("explorer.exe").arg(&dir).spawn().map_err(|e| e.to_string())?;
+            }
+            Ok(dir.display().to_string())
+        }
         "vm_exec" => {
             let cmd = s("command").ok_or("missing argument: command")?;
             let t = a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600);
@@ -275,7 +296,7 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             // node and WSL tools act on this machine only and are never forwarded or served remotely
-            let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_");
+            let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_") || tool == "vm_open_folder";
             let result = match (local, args.get("node").and_then(Value::as_str)) {
                 (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
                 (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),

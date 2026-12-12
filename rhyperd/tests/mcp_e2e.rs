@@ -83,7 +83,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -832,5 +832,74 @@ fn host_settings_memory_check_and_vm_dir() {
     assert!(!err, "{t}");
     assert!(!m.tool("vm_delete", json!({ "name": "big" })).1);
     assert!(!alt.join("big").exists());
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+}
+
+#[test]
+fn tags_folder_cpu_clone_open_folder() {
+    if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-inv-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (k, i) = (format!(r"{PKG}\vmlinux"), format!(r"{PKG}\initrd"));
+    let disk = home.join("d.vhd").display().to_string();
+    assert!(!m.tool("disk_create", json!({ "path": disk, "size_gb": 1 })).1);
+    let (t, err) = m.tool("vm_create", json!({ "name": "inv", "memory_mb": 256, "kernel": k, "initrd": i, "disk": disk, "tags": ["prod", "web"], "folder": "Production/Web", "vnc_port": null }));
+    assert!(!err, "{t}");
+    let entry = |m: &mut Mcp, n: &str| { let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap(); l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == n).cloned().unwrap() };
+    let e = entry(&mut m, "inv");
+    assert_eq!((e["vm"]["tags"].clone(), e["vm"]["folder"].as_str(), e["checkpoints"].as_u64()), (json!(["prod", "web"]), Some("Production/Web"), Some(0)), "{e}");
+    for bad in [json!({ "tags": ["has space"] }), json!({ "tags": ["a", "a"] }), json!({ "folder": "/lead" }), json!({ "folder": "a//b" })] {
+        let mut a = bad.clone(); a["name"] = json!("inv");
+        assert!(m.tool("vm_configure", a).1, "{bad} accepted");
+    }
+    assert!(!m.tool("vm_checkpoint", json!({ "name": "inv", "op": "create", "checkpoint": "c1" })).1);
+    assert_eq!(entry(&mut m, "inv")["checkpoints"], 1);
+
+    // tags and folder change while the VM runs; nothing else does
+    let (t, err) = m.tool("vm_start", json!({ "name": "inv", "force": true }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_configure", json!({ "name": "inv", "folder": "Archive", "tags": ["dev"] }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_configure", json!({ "name": "inv", "cpus": 3 }));
+    assert!(err && t.contains("running"), "{t}");
+    let e = entry(&mut m, "inv");
+    assert_eq!((e["vm"]["folder"].as_str(), e["vm"]["tags"].clone()), (Some("Archive"), json!(["dev"])));
+    assert!(e.get("cpu_percent").is_some(), "{e}");
+    std::thread::sleep(Duration::from_secs(2));
+    let p = entry(&mut m, "inv")["cpu_percent"].as_f64();
+    assert!(p.is_some_and(|p| (0.0..=100.0).contains(&p)), "cpu_percent {p:?}");
+    assert!(m.tool("vm_clone", json!({ "name": "inv", "new_name": "inv2" })).1, "clone while running must fail");
+    assert!(!m.tool("vm_stop", json!({ "name": "inv" })).1);
+    assert!(entry(&mut m, "inv")["cpu_percent"].is_null());
+
+    // clones: full copies the disk; linked refuses writable disks; Linux direct boot without disks links
+    assert!(m.tool("vm_clone", json!({ "name": "inv", "new_name": "inv", })).1);
+    assert!(m.tool("vm_clone", json!({ "name": "inv", "new_name": "../x" })).1);
+    let (t, err) = m.tool("vm_clone", json!({ "name": "inv", "new_name": "inv-l", "linked": true }));
+    assert!(err && t.contains("full copy"), "{t}");
+    assert!(!home.join("vms").join("inv-l").exists());
+    let (t, err) = m.tool("vm_clone", json!({ "name": "inv", "new_name": "inv-f" }));
+    assert!(!err, "{t}");
+    let c = entry(&mut m, "inv-f");
+    let cd = c["vm"]["disk"].as_str().unwrap().to_string();
+    assert!(Path::new(&cd).starts_with(home.join("vms").join("inv-f")) && Path::new(&cd).is_file(), "{c}");
+    assert_eq!((c["vm"]["folder"].as_str(), c["checkpoints"].as_u64()), (Some("Archive"), Some(0)));
+    let (t, err) = m.tool("vm_create", json!({ "name": "lx", "memory_mb": 256, "kernel": k, "initrd": i }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_clone", json!({ "name": "lx", "new_name": "lx2", "linked": true }));
+    assert!(!err, "{t}");
+    assert_eq!(entry(&mut m, "lx2")["vm"]["kernel"].as_str(), Some(k.as_str()));
+    let (t, err) = m.tool("vm_start", json!({ "name": "inv-f", "force": true }));
+    assert!(!err, "the full clone boots: {t}");
+    assert!(!m.tool("vm_stop", json!({ "name": "inv-f" })).1);
+
+    // open folder: the VM's folder, local only
+    let (t, err) = m.tool("vm_open_folder", json!({ "name": "inv-f", "open": false }));
+    assert!(!err && Path::new(&t) == home.join("vms").join("inv-f"), "{t}");
+    assert!(m.tool("vm_open_folder", json!({ "name": "ghost", "open": false })).1);
+    let tools = m.rpc("tools/list", json!({}));
+    let of = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "vm_open_folder").unwrap().clone();
+    assert!(of["inputSchema"]["properties"].get("node").is_none(), "not forwarded to nodes");
     assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
 }
