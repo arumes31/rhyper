@@ -235,11 +235,32 @@ impl Settings {
         let guid = u.len() == 36 && u.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() });
         if !u.is_empty() && u != "random" && !guid { return Err("smbios_uuid must be a GUID like 12345678-9abc-def0-1234-56789abcdef0 or \"random\"".into()); }
         if !self.port_forwards.is_empty() && !self.network { return Err("port_forwards need network: true (rhyper NAT)".into()); }
+        self.ports_free()?;
         if !self.mac.is_empty() && !self.network && self.switch.is_empty() { return Err("mac needs a network adapter (network or switch)".into()); }
         if !self.switch.is_empty() { crate::switch::get(&self.switch)?; }
         if let Some(p) = self.vnc_port {
             if p < 1024 { return Err("vnc_port must be 1024-65535".into()); }
             if linux { return Err("the graphical console needs UEFI or BIOS firmware".into()); }
+        }
+        Ok(())
+    }
+}
+
+impl Settings {
+    /// Refuses port forwards to host ports something already listens on (OpenVMM would fail later).
+    pub fn ports_free(&self) -> Result<(), String> {
+        for f in &self.port_forwards {
+            let host = f.split('-').next().unwrap_or("");
+            let (proto, rest) = host.split_once(':').unwrap_or(("", ""));
+            let (addr, port) = rest.rsplit_once(':').unwrap_or(("", rest));
+            let addr = addr.trim_matches(|c| c == '[' || c == ']');
+            let Ok(port) = port.parse::<u16>() else { return Err(format!("port forward {f:?}: bad host port")) };
+            // check the wildcard and loopback: on Windows either can hold the port
+            let addrs = if addr.is_empty() { vec!["0.0.0.0", "127.0.0.1"] } else { vec![addr] };
+            for a in addrs {
+                let free = if proto == "udp" { std::net::UdpSocket::bind((a, port)).is_ok() } else { std::net::TcpListener::bind((a, port)).is_ok() };
+                if !free { return Err(format!("port forward {f:?}: host port {proto} {port} is already in use")); }
+            }
         }
         Ok(())
     }
@@ -309,6 +330,7 @@ impl Store {
         }
         vm.settings.validate(vm.kernel.is_some())?;
         if vm.settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
+        self.mac_unique(&vm.name, &vm.settings.mac)?;
         if vm.agent && vm.initrd.is_none() {
             return Err("agent needs Linux direct boot with an initrd".into());
         }
@@ -418,6 +440,29 @@ impl Store {
         Ok(a)
     }
 
+    /// Refuses a static MAC another VM in this store already has.
+    fn mac_unique(&self, name: &str, mac: &str) -> Result<(), String> {
+        if mac.is_empty() { return Ok(()); }
+        match self.list().into_iter().find(|(o, _)| o.name != name && o.settings.mac.eq_ignore_ascii_case(mac)) {
+            Some((o, _)) => Err(format!("MAC {mac} is already used by VM {}", o.name)),
+            None => Ok(()),
+        }
+    }
+
+    /// The guest's IPv4 addresses: through the agent when it is connected, else from DHCP leases.
+    pub fn guest_ips(&self, vm: &VmConfig) -> Vec<String> {
+        let connected = vm.agent && AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).get(&vm.name).is_some_and(|e| e.1.is_some());
+        if connected {
+            if let Ok((0, out, _)) = self.exec(&vm.name, "ip -4 -o addr show scope global", std::time::Duration::from_secs(3)) {
+                let ips: Vec<String> = out.split_whitespace().skip_while(|w| *w != "inet").filter_map(|w| w.split_once('/').map(|(ip, _)| ip.to_string())).collect();
+                if !ips.is_empty() { return ips; }
+            }
+        }
+        // shortcut: leases are keyed by MAC, so a dynamic-MAC VM without the agent shows none; record OpenVMM's MAC to lift
+        if vm.settings.mac.is_empty() { return vec![]; }
+        crate::dhcp::lease_of(&vm.settings.mac).into_iter().collect()
+    }
+
     /// Changes a stopped VM's settings (Hyper-V's Settings dialog).
     /// Every disk file a VM refers to (boot disk and drives), with the VM's name and whether it runs.
     fn disk_refs(&self) -> Vec<(PathBuf, String, bool)> {
@@ -461,6 +506,7 @@ impl Store {
         if running(name) { return Err(format!("{name} is running; stop it first")); }
         settings.validate(vm.kernel.is_some())?;
         if settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
+        self.mac_unique(name, &settings.mac)?;
         if let Some(c) = cpus { if !(1..=64).contains(&c) { return Err("cpus must be 1-64".into()); } vm.cpus = c; }
         if let Some(m) = memory_mb { if !(128..=1_048_576).contains(&m) { return Err("memory_mb must be 128-1048576".into()); } vm.memory_mb = m; }
         vm.settings = settings;
@@ -500,6 +546,7 @@ impl Store {
                 return Err(format!("not enough host memory: {name} needs {} MB plus a {reserve} MB host reserve, {avail} MB available; pass force: true to start anyway", vm.memory_mb));
             }
         }
+        vm.settings.ports_free()?;
         let mut args: Vec<String> = vec!["-p".into(), vm.cpus.to_string(), "-m".into(), format!("{}M", vm.memory_mb)];
         let mut agent_port = None;
         if let Some(k) = &vm.kernel {

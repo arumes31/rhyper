@@ -5,7 +5,7 @@ Regenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.
 
 ## `vm_list`
 
-List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s.
+List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s, and guest IPv4 addresses (ips: from the agent when connected, else DHCP leases of rhyper switches).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -27,6 +27,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
 | `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `disk` | string |  |  |
+| `disk_size_gb` | integer |  | Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
 | `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |

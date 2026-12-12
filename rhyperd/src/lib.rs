@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod daemon;
+pub mod dhcp;
 pub mod disk;
 pub mod host;
 pub mod mcp;

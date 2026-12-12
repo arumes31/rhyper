@@ -700,6 +700,8 @@ fn virtual_switches() {
     };
     assert!(m.tool("vm_create", json!({ "name": "bad", "kernel": k, "switch": "nope" })).0.contains("unknown switch"));
     vm(&mut m, "va", &p, "00-15-5D-77-00-02");
+    let (t, err) = m.tool("vm_create", json!({ "name": "vdup", "kernel": k, "switch": p, "mac": "00-15-5d-77-00-02" }));
+    assert!(err && t.contains("already used by VM va"), "duplicate MAC is refused: {t}");
     vm(&mut m, "vb", &p, "00-15-5D-77-00-03");
     vm(&mut m, "vi", &i, "00-15-5D-77-01-0A");
     let exec = |m: &mut Mcp, name: &str, cmd: &str| {
@@ -745,12 +747,48 @@ fn virtual_switches() {
     // nat: the VM reaches its gateway (the host) and through WinNAT the internet
     mk(&mut m, &n, "nat", Some("192.168.232.0/24"));
     vm(&mut m, "vn", &n, "00-15-5D-77-02-0B");
-    let (err, out, code) = exec(&mut m, "vn", &format!("{}ip route add default via 192.168.232.1; ping -c 2 -W 2 192.168.232.1 && ping -c 2 -W 3 1.1.1.1", up("192.168.232.10")));
-    assert!(!err && code == 0, "nat switch: gateway and internet: {out}");
+    // a lease from rhyperd's DHCP server (.100-.199, gateway .1), then the gateway and through WinNAT the internet
+    let dhcp = "for i in $(seq 50); do [ -e /sys/class/net/eth0 ] && break; sleep 0.2; done; ip link set eth0 up; mkdir -p /tmp; \
+        printf '#!/bin/sh\\n[ \"$1\" = bound ] && ip addr add $ip/24 dev $interface && ip route add default via 192.168.232.1\\nexit 0\\n' > /tmp/dh.sh; chmod +x /tmp/dh.sh; \
+        udhcpc -i eth0 -n -q -t 10 -s /tmp/dh.sh && ping -c 2 -W 2 192.168.232.1 && ping -c 2 -W 3 1.1.1.1";
+    // Tailscale's WFP filter drops the address-less DHCP request (docs/TROUBLESHOOTING.md): there the guest
+    // takes a static address and the lease check is skipped
+    let tailscale = std::process::Command::new("sc").args(["query", "Tailscale"]).output().is_ok_and(|o| o.status.success());
+    let stat = "for i in $(seq 50); do [ -e /sys/class/net/eth0 ] && break; sleep 0.2; done; ip link set eth0 up; \
+        ip addr add 192.168.232.2/24 dev eth0 && ip route add default via 192.168.232.1 && ping -c 2 -W 2 192.168.232.1 && ping -c 2 -W 3 1.1.1.1";
+    if tailscale { eprintln!("Tailscale present: DHCP lease step skipped, static guest IP used"); }
+    let (err, out, code) = exec(&mut m, "vn", if tailscale { stat } else { dhcp });
+    assert!(!err && code == 0, "nat switch: address, gateway and internet: {out}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    let ips = l[0]["ips"].as_array().unwrap();
+    assert!(tailscale || ips.iter().any(|ip| ip.as_str().unwrap().strip_prefix("192.168.232.").and_then(|h| h.parse::<u8>().ok()).is_some_and(|h| (100..200).contains(&h))), "vm_list shows the leased IP: {l}");
     assert!(!m.tool("vm_stop", json!({ "name": "vn" })).1);
     assert!(!m.tool("vm_delete", json!({ "name": "vn" })).1);
     let (t, err) = m.tool("switch_delete", json!({ "name": n }));
     assert!(!err, "{t}");
+}
+
+#[test]
+fn port_forward_conflicts() {
+    if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: test kernel not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-ports-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let k = format!(r"{PKG}\vmlinux");
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let (t, err) = m.tool("vm_create", json!({ "name": "pf", "kernel": k, "network": true, "port_forwards": [format!("tcp::{port}-:22")] }));
+    assert!(err && t.contains("already in use"), "create refuses a bound port: {t}");
+    drop(busy);
+    let (t, err) = m.tool("vm_create", json!({ "name": "pf", "kernel": k, "network": true, "port_forwards": [format!("tcp::{port}-:22")] }));
+    assert!(!err, "{t}");
+    let busy = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (t, err) = m.tool("vm_start", json!({ "name": "pf" }));
+    assert!(err && t.contains("already in use"), "start refuses a bound port: {t}");
+    let (t, err) = m.tool("vm_configure", json!({ "name": "pf", "network": true, "port_forwards": [format!("tcp::{port}-:22")] }));
+    assert!(err && t.contains("already in use"), "configure refuses a bound port: {t}");
+    drop(busy);
+    assert!(!m.tool("vm_delete", json!({ "name": "pf" })).1);
 }
 
 #[test]

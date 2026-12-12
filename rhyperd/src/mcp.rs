@@ -77,7 +77,7 @@ fn settings_schema(name: &Value) -> Value {
 fn vm_tools(name: &Value) -> Value {
     let fmt = json!({ "type": "string", "enum": crate::disk::FORMATS.map(|(n, _)| n), "default": "vhd" });
     json!([
-        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s, and guest IPv4 addresses (ips: from the agent when connected, else DHCP leases of rhyper switches).", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_create", "description": "Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
@@ -141,7 +141,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     match tool {
         "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| {
             let st = if r { crate::vm::process_stats(&vm.name) } else { None };
-            json!({ "paused": r && crate::vm::paused(&vm.name), "vm": vm, "running": r, "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1) })
+            json!({ "paused": r && crate::vm::paused(&vm.name), "ips": if r { store.guest_ips(&vm) } else { vec![] }, "vm": vm, "running": r, "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1) })
         }).collect::<Vec<_>>()).unwrap()),
         "vm_create" => {
             let vm = VmConfig {
