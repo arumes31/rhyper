@@ -65,7 +65,7 @@ impl Read for Waiting {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
             match self.0.read(buf)? {
-                0 => continue,
+                0 => std::thread::sleep(std::time::Duration::from_millis(10)), // no busy loop if the timeouts did not apply
                 n => return Ok(n),
             }
         }

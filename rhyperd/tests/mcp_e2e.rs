@@ -165,6 +165,12 @@ fn guest_agent_exec_over_mcp() {
     let (t, err) = m.tool("vm_create", json!({ "name": "ag", "memory_mb": 512, "kernel": k, "initrd": i, "agent": true }));
     assert!(!err, "{t}");
     assert!(home.join("vms").join("ag").join("initrd.rhyper").exists());
+    assert!(home.join("vms").join("ag").join("agent.key").exists(), "per-VM agent key");
+    // disk-booted VMs take the agent on COM2 (installed in the guest), so COM2 cannot be the UEFI console
+    let (t, err) = m.tool("vm_create", json!({ "name": "fw", "disk_size_gb": 1, "agent": true }));
+    assert!(!err && home.join("vms").join("fw").join("agent.key").exists(), "{t}");
+    assert!(m.tool("vm_create", json!({ "name": "fw2", "disk_size_gb": 1, "agent": true, "uefi_console": "com2" })).0.contains("COM2"));
+    assert!(m.tool("vm_agent_install", json!({ "name": "ag", "os": "linux", "method": "media" })).0.contains("vm_create agent: true"));
     assert!(!m.tool("vm_create", json!({ "name": "plain", "memory_mb": 512, "kernel": k, "initrd": i })).1);
 
     assert!(m.tool("vm_exec", json!({ "name": "ag", "command": "true" })).0.contains("not running"));
