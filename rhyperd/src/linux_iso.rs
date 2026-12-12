@@ -348,6 +348,8 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         let disk = dir.join("disk.img").display().to_string();
         crate::disk::create(&disk, gb, "raw", None, "")?;
         let seed = dir.join("seed.iso");
+        // a placeholder until the VM exists: create checks drive paths, and the seed needs the key create makes
+        std::fs::write(&seed, b"").map_err(|e| e.to_string())?;
         settings.drives.push(Drive { path: iso.clone(), dvd: true, read_only: true, ..Default::default() });
         settings.drives.push(Drive { path: seed.display().to_string(), dvd: true, read_only: true, ..Default::default() });
         settings.notes = format!("unattended {d:?} install from {iso} (vm_install_linux)");
