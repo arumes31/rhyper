@@ -151,7 +151,9 @@ pub fn status(store: &Store, name: &str) -> Result<String, String> {
     if !store.exists(name) || !crate::vm::running(name) {
         // a failed start is stale once the VM runs (e.g. started by hand afterwards)
         if let Some((true, m)) = &j { if m.starts_with("failed") { return Ok(json!({ "phase": "failed", "detail": m }).to_string()); } }
-        store.load(name)?; return Ok(json!({ "phase": "stopped", "detail": j.map(|x| x.1) }).to_string()); }
+        store.load(name)?;
+        return Ok(json!({ "phase": "stopped", "detail": j.map(|x| x.1) }).to_string());
+    }
     match store.exec(name, "cloud-init status 2>/dev/null | sed -n 's/^status: //p'; hostname; hostname -I", Duration::from_secs(10)) {
         Err(e) => Ok(json!({ "phase": "booting", "detail": format!("the agent does not answer yet ({e})") }).to_string()),
         Ok((_, out, _)) => {
