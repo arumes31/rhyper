@@ -32,6 +32,9 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5"/></symbol>
     <symbol id="i-vm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="i-disk" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="1.5"/><path d="M17 12h.01M7 12h6"/></symbol>
+    <symbol id="i-convert" viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></symbol>
+    <symbol id="i-switch" viewBox="0 0 24 24"><rect x="3" y="9" width="18" height="6" rx="1"/><path d="M7 12h.01M11 12h.01M15 12h.01M6 15v4M12 15v4M18 15v4M12 9V5"/></symbol>
     <symbol id="i-host" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="1"/><rect x="4" y="14" width="16" height="7" rx="1"/><path d="M8 6.5h.01M8 17.5h.01"/></symbol>
   </svg>
 
@@ -75,6 +78,7 @@
         <button class="rb" data-act="new" disabled><svg><use href="#i-new"/></svg>New<br>VM</button>
         <button class="rb" data-act="addnode" disabled><svg><use href="#i-host"/></svg>Add<br>node</button>
         <button class="rb" data-act="rmnode" disabled><svg><use href="#i-delete"/></svg>Remove<br>node</button>
+        <button class="rb" data-act="newswitch" disabled><svg><use href="#i-switch"/></svg>New<br>switch</button>
       </div>
       <div class="glabel">Create</div>
     </div>
@@ -108,6 +112,13 @@
     </div>
     <div class="group">
       <div class="buttons">
+        <button class="rb" id="newdisk"><svg><use href="#i-disk"/></svg>New<br>disk</button>
+        <button class="rb" id="convdisk"><svg><use href="#i-convert"/></svg>Convert<br>disk</button>
+      </div>
+      <div class="glabel">Disks</div>
+    </div>
+    <div class="group">
+      <div class="buttons">
         <button class="rb" id="refresh"><svg><use href="#i-refresh"/></svg>Refresh</button>
       </div>
       <div class="glabel">View</div>
@@ -121,6 +132,7 @@
       <nav class="sections">
         <button class="section active" data-view="machines">Machines</button>
         <button class="section" data-view="networks">Networks</button>
+        <button class="section" data-view="switches">Virtual switches</button>
         <button class="section" data-view="docker">Docker</button>
         <button class="section" data-view="host">Host</button>
       </nav>
@@ -219,6 +231,7 @@
       </fieldset>
       <fieldset class="col"><legend>Network adapter</legend>
         <label class="inline"><input type="checkbox" name="network"> Connected to NAT</label>
+        <label>Virtual switch <select name="switch"><option value="">None</option></select></label>
         <label>MAC address (empty = dynamic) <input name="mac" placeholder="00-15-5D-01-02-03"></label>
         <label>Port forwards, one per line <textarea name="port_forwards" rows="2" placeholder="tcp::2222-:22"></textarea></label>
       </fieldset>
@@ -262,6 +275,57 @@
       <div class="buttons-row">
         <button type="button" id="addnode-cancel">Cancel</button>
         <button type="submit" class="primary" id="addnode-ok">Add</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="newdisk-dlg" aria-labelledby="newdisk-title">
+    <form id="newdisk-form" method="dialog">
+      <h2 id="newdisk-title">New virtual disk</h2>
+      <label>Path <input name="path" required placeholder="C:\path\disk.vhd"></label>
+      <div class="row">
+        <label>Size (GB) <input name="size_gb" type="number" min="1" value="16" required></label>
+        <label>Format <select name="format"><option>vhd</option><option>vhdx</option><option>vmdk</option><option>qcow2</option><option>vdi</option><option>parallels</option><option>raw</option></select></label>
+      </div>
+      <p class="hint">VHD is created fixed-size, which VMs boot directly.</p>
+      <p class="error" id="newdisk-error" hidden></p>
+      <div class="buttons-row">
+        <button type="button" id="newdisk-cancel">Cancel</button>
+        <button type="submit" class="primary" id="newdisk-ok">Create</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="convdisk-dlg" aria-labelledby="convdisk-title">
+    <form id="convdisk-form" method="dialog">
+      <h2 id="convdisk-title">Convert virtual disk</h2>
+      <label>Source disk <input name="source" required placeholder="C:\path\disk.vmdk"></label>
+      <button type="button" id="convdisk-inspect">Inspect source</button>
+      <pre class="disk-info" id="convdisk-info" hidden></pre>
+      <label>Destination <input name="dest" required placeholder="C:\path\disk.vhdx"></label>
+      <label>Format <select name="format"><option>vhd</option><option>vhdx</option><option>vmdk</option><option>qcow2</option><option>vdi</option><option>parallels</option><option>raw</option></select></label>
+      <p class="error" id="convdisk-error" hidden></p>
+      <div class="buttons-row">
+        <button type="button" id="convdisk-cancel">Cancel</button>
+        <button type="submit" class="primary" id="convdisk-ok">Convert</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="newswitch-dlg" aria-labelledby="newswitch-title">
+    <form id="newswitch-form" method="dialog">
+      <h2 id="newswitch-title">New virtual switch</h2>
+      <label>Name <input name="name" required pattern="[A-Za-z0-9_-]{1,64}" title="1-64 letters, digits, - or _"></label>
+      <label>Type <select name="type">
+        <option value="private">Private (VMs only)</option>
+        <option value="internal">Internal (VMs and this computer)</option>
+        <option value="nat">NAT (DHCP, DNS and NAT, like the Default Switch)</option>
+        <option value="external">External (bridged to a physical adapter)</option>
+      </select></label>
+      <label data-sw="subnet" hidden>Subnet (empty = automatic) <input name="subnet" placeholder="192.168.50.0/24"></label>
+      <label data-sw="adapter" hidden>Physical adapter <select name="adapter"></select></label>
+      <p class="error" id="newswitch-error" hidden></p>
+      <div class="buttons-row">
+        <button type="button" id="newswitch-cancel">Cancel</button>
+        <button type="submit" class="primary" id="newswitch-ok">Create</button>
       </div>
     </form>
   </dialog>

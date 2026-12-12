@@ -113,3 +113,4 @@ dialog [data-boot] { display: flex; flex-direction: column; gap: 10px; }
 .rb.toggle[aria-pressed="true"] { background: var(--accent-hover); border-color: #b5cfe8; }
 body.no-pane .pane { display: none; }
 body.no-status .status { display: none; }
+.disk-info { margin: 0; padding: 6px 8px; border: 1px solid var(--line); font: 12px/1.4 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; user-select: text; }
