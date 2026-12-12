@@ -1034,6 +1034,8 @@ fn screen_keyboard_mouse_over_mcp() {
         viewer.write_all(&[1]).unwrap();
         let mut si = [0u8; 24]; viewer.read_exact(&mut si).unwrap();
         let mut name = vec![0u8; u32::from_be_bytes([si[20], si[21], si[22], si[23]]) as usize]; viewer.read_exact(&mut name).unwrap();
+        // DesktopSize (-223): OpenVMM drops viewers without it when the guest changes resolution, as BIOS does at boot
+        viewer.write_all(&[2, 0, 0, 1, 0xff, 0xff, 0xff, 0x21]).unwrap();
     }
 
     let px = until_drawn(&mut m, "bs", 1500, 60);
