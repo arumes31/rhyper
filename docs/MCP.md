@@ -373,6 +373,7 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `domain_users` | array |  | DOMAIN\user accounts added to local Administrators |
 | `edition` | string |  | image name in the ISO's install.wim/esd, exact or a unique part (e.g. "Datacenter (Desktop Experience)"); default: Windows 11 Pro, or Standard (Desktop Experience) on a Server ISO |
 | `features` | array |  | Windows features before the apps: friendly names (windows_catalog) or raw optional-feature / server-feature names |
+| `force` | boolean |  | start despite the host memory check (see vm_start) |
 | `iso` | string | yes | Windows 10/11 ISO path |
 | `locale` | string |  |  |
 | `memory_mb` | integer |  |  |

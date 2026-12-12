@@ -32,7 +32,8 @@ pub fn tools() -> Value {
             "tpm": { "type": "boolean", "default": true, "description": "virtual TPM (Windows 11 needs it; Server 2019 does not)" },
             "vnc_port": { "type": "integer", "default": 5950 },
             "ssh_port_forward": { "type": "integer", "description": "host port forwarded to the guest's SSH port 22 (tcp::<port>-:22)" },
-            "start": { "type": "boolean", "default": true, "description": "false: create only" } } } },
+            "start": { "type": "boolean", "default": true, "description": "false: create only" },
+            "force": { "type": "boolean", "default": false, "description": "start despite the host memory check (see vm_start)" } } } },
         { "name": "vm_install_apps", "description": "Install catalog apps and Windows features on a running Windows VM over SSH (OpenSSH Server, as set up by vm_install_windows), with the same installer logic. Returns at once; follow it with vm_install_status. Features that need a reboot are reported, not rebooted.",
           "inputSchema": { "type": "object", "required": ["name", "user", "password"], "properties": { "name": name,
             "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget ids" }, "features": { "type": "array", "items": s },
@@ -560,7 +561,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
     if a.get("start").and_then(Value::as_bool).unwrap_or(true) {
-        let pid = store.start(&name, false).inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
+        let pid = store.start(&name, a.get("force").and_then(Value::as_bool).unwrap_or(false)).inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
         tap_keys(vnc);
         msg += &format!("; started (openvmm pid {pid}), VNC on 127.0.0.1:{vnc}; follow it with vm_install_status");
     }
