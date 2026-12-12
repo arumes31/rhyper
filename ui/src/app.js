@@ -16,7 +16,7 @@ const VIEWS = {
         label: `Node ${n.name}${n.online ? "" : " (offline)"}`, icon: "host", nodeName: n.name, filter: (r) => r.node === n.name,
       })),
     ],
-    columns: [["name", "NAME"], ["state", "STATE"], ["kindLabel", "TYPE"], ["nodeLabel", "NODE"], ["version", "VERSION"], ["defaultLabel", "DEFAULT"], ["protectedLabel", "PROTECTED"], ["cpus", "CPUS"], ["memory", "MEMORY"]],
+    columns: [["name", "NAME"], ["state", "STATE"], ["kindLabel", "TYPE"], ["nodeLabel", "NODE"], ["version", "VERSION"], ["defaultLabel", "DEFAULT"], ["protectedLabel", "PROTECTED"], ["cpus", "CPUS"], ["memory", "MEMORY"], ["usage", "MEMORY USAGE"]],
     async load() {
       const [wsl, rh, nl] = await Promise.all([
         invoke("list_vms"),
@@ -29,13 +29,14 @@ const VIEWS = {
       return [
         ...wsl.map((v) => ({
           ...v, id: v.name, state: v.running ? "Running" : "Stopped", kindLabel: v.kind.toUpperCase(), nodeLabel: "This computer",
-          defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected), cpus: "", memory: "",
+          defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected), cpus: "", memory: "", usage: "",
         })),
-        ...[...rh, ...remote.flat()].map(({ vm, running, paused, node }) => ({
+        ...[...rh, ...remote.flat()].map(({ vm, running, paused, node, memory_bytes, uptime_s }) => ({
           id: vmId(vm.name, node), name: vm.name, node, nodeLabel: node || "This computer",
           kind: "rhyper", running, paused, state: paused ? "Paused" : running ? "Running" : "Stopped", kindLabel: "RHYPER",
           version: vm.kernel ? "Linux" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
           cpus: vm.cpus, memory: `${vm.memory_mb} MB`, agent: vm.agent, disk: vm.disk, cfg: vm,
+          usage: memory_bytes == null ? "" : `${Math.round(memory_bytes / 1048576)} MB`, uptime_s,
         })),
       ];
     },
@@ -172,6 +173,7 @@ const V = () => VIEWS[view];
 const treeNodes = () => (typeof V().tree === "function" ? V().tree(rows) : V().tree);
 const currentNode = () => treeNodes().find((t) => t.label === node) || treeNodes()[0];
 const current = () => rows.find((r) => r.id === selected);
+const det = { tab: "summary", guest: null, cps: null, guestBusy: false }; // details pane state
 let busy = false; // an action is running: no second action may interleave with it (e.g. Stop inside a Restart)
 const enabled = (act) => {
   if (busy) return false;
@@ -272,6 +274,7 @@ function render() {
   renderHead();
   renderRows();
   renderSelection();
+  renderDetails();
   $("status").textContent = V().status(rows);
 }
 
@@ -304,6 +307,7 @@ function openDock(mode, r, title) {
   $("logs-text").hidden = mode !== "logs";
   $("term").hidden = mode !== "term";
   $("dock").hidden = false;
+  renderDetails();
 }
 
 function closeDock() {
@@ -311,6 +315,7 @@ function closeDock() {
   const d = dock;
   dock = null;
   $("dock").hidden = true;
+  renderDetails();
   if (d.sid) invoke("term_close", { sid: d.sid }).catch(() => {});
   d.ro?.disconnect();
   d.term?.dispose();
@@ -617,13 +622,13 @@ async function loadCheckpoints() {
   try { list = JSON.parse(await rhyper("vm_checkpoint", { ...vmArgs(cpVm), op: "list" })); } catch (err) { $("cp-error").textContent = String(err); $("cp-error").hidden = false; }
   $("cp-list").replaceChildren(...(list.length ? list.map((c) => {
     const apply = el("button", { type: "button", textContent: "Apply" });
-    apply.onclick = () => confirm(`Apply checkpoint ${c} to ${cpVm.name}? The disk's current contents are replaced.`) && cpRun("restore", c);
+    apply.onclick = () => confirm(`Apply checkpoint ${c.name} to ${cpVm.name}? The disk's current contents are replaced.`) && cpRun("restore", c.name);
     const del = el("button", { type: "button", textContent: "Delete" });
-    del.onclick = () => confirm(`Delete checkpoint ${c}?`) && cpRun("delete", c);
-    return el("li", {}, [el("span", { textContent: c }), apply, del]);
+    del.onclick = () => confirm(`Delete checkpoint ${c.name}?`) && cpRun("delete", c.name);
+    return el("li", {}, [el("span", { textContent: c.name }), apply, del]);
   }) : [el("li", { className: "none", textContent: "No checkpoints yet." })]));
 }
-$("cp-close").addEventListener("click", () => $("cp").close());
+$("cp-close").addEventListener("click", () => { $("cp").close(); det.cps = null; renderDetails(); });
 $("cp-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   await cpRun("create", e.target.cp.value.trim());
@@ -640,8 +645,26 @@ function driveRow(d = { path: "", dvd: false, read_only: false }) {
   const rm = el("button", { type: "button", textContent: "Remove" });
   const li = el("li", {}, [path, el("label", { className: "inline" }, [dvd, " DVD"]), el("label", { className: "inline" }, [ro, " Read-only"]), rm]);
   rm.onclick = () => li.remove();
+  // a DVD is always read-only
+  dvd.onchange = () => { ro.disabled = dvd.checked; };
+  dvd.onchange();
   return li;
 }
+// Port forward "proto:[host_addr]:host_port-[guest_addr]:guest_port" (OpenVMM's hostfwd) as an editable row
+function fwdRow(text = "tcp::-:") {
+  const m = /^(tcp|udp):(.*):(\d*)-(.*):(\d*)$/.exec(text) || [, "tcp", "", "", "", ""];
+  const proto = el("select", {}, ["tcp", "udp"].map((p) => el("option", { value: p, textContent: p.toUpperCase() })));
+  proto.value = m[1]; proto.dataset.k = "proto";
+  const addr = el("input", { type: "text", value: m[2], placeholder: "any address" }); addr.dataset.k = "addr";
+  const host = el("input", { type: "number", min: 1, max: 65535, value: m[3], required: true, placeholder: "2222" }); host.dataset.k = "host";
+  const guest = el("input", { type: "number", min: 1, max: 65535, value: m[5], required: true, placeholder: "22" }); guest.dataset.k = "guest";
+  const rm = el("button", { type: "button", textContent: "Remove" });
+  const li = el("li", {}, [proto, addr, el("span", { className: "inline", textContent: "port" }), host, el("span", { className: "inline", textContent: "to guest port" }), guest, rm]);
+  li.dataset.guestAddr = m[4];
+  rm.onclick = () => li.remove();
+  return li;
+}
+const fwdText = (li) => { const v = (k) => li.querySelector(`[data-k=${k}]`).value.trim(); return `${v("proto")}:${v("addr")}:${v("host")}-${li.dataset.guestAddr}:${v("guest")}`; };
 async function openSettings(v) {
   setVm = v;
   const c = v.cfg, f = $("vmset-form");
@@ -654,7 +677,7 @@ async function openSettings(v) {
   for (const k of ["nested_virt", "secure_boot", "tpm", "network", "auto_start"]) f[k].checked = !!c[k];
   for (const k of ["firmware", "secure_boot_template", "mac", "on_guest_reset", "notes"]) f[k].value = c[k] ?? "";
   f.boot_order.value = (c.boot_order || []).join(",");
-  f.port_forwards.value = (c.port_forwards || []).join("\n");
+  $("vmset-fwd").replaceChildren(...(c.port_forwards || []).map(fwdRow));
   f.vnc_port.value = c.vnc_port ?? "";
   // firmware applies to disk-booted VMs; Linux direct boot has none
   document.querySelector("#vmset [data-fw]").hidden = !!c.kernel;
@@ -670,6 +693,7 @@ async function openSettings(v) {
   if (setVm === v && f.switch.value === (c.switch ?? "")) fillSwitches(sw); // not if the user already changed it
 }
 $("vmset-add-drive").addEventListener("click", () => $("vmset-drives").append(driveRow()));
+$("vmset-add-fwd").addEventListener("click", () => $("vmset-fwd").append(fwdRow()));
 $("vmset-cancel").addEventListener("click", () => $("vmset").close());
 $("vmset-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -678,7 +702,7 @@ $("vmset-form").addEventListener("submit", async (e) => {
   const args = {
     ...vmArgs(setVm), cpus: +f.cpus.value, memory_mb: +f.memory_mb.value,
     nested_virt: f.nested_virt.checked, network: f.network.checked, switch: f.switch.value, auto_start: f.auto_start.checked,
-    mac: f.mac.value.trim(), port_forwards: list(f.port_forwards.value, "\n"), notes: f.notes.value, on_guest_reset: f.on_guest_reset.value,
+    mac: f.mac.value.trim(), port_forwards: [...document.querySelectorAll("#vmset-fwd li")].map(fwdText), notes: f.notes.value, on_guest_reset: f.on_guest_reset.value,
     vnc_port: f.vnc_port.value ? +f.vnc_port.value : null,
     drives: [...document.querySelectorAll("#vmset-drives li")].map((li) => ({
       path: li.querySelector("[data-k=path]").value.trim(), dvd: li.querySelector("[data-k=dvd]").checked, read_only: li.querySelector("[data-k=read_only]").checked,
@@ -755,3 +779,77 @@ formDialog("newswitch", async (f) => {
   selected = args.name;
   await refresh();
 });
+
+// Details pane below the grid (Hyper-V Manager's bottom pane): Summary, Networking, Checkpoints of the selected rhyper VM.
+const fmtUptime = (s) => s == null ? "" : `${Math.floor(s / 86400) ? Math.floor(s / 86400) + "d " : ""}${String(Math.floor(s / 3600) % 24).padStart(2, "0")}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(Math.floor(s) % 60).padStart(2, "0")}`;
+const dl = (pairs) => el("dl", {}, pairs.filter(([, v]) => v !== undefined).flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: String(v) })]));
+function detError(e) { $("det-error").textContent = e ? String(e) : ""; $("det-error").hidden = !e; }
+function renderDetails() {
+  const r = view === "machines" ? current() : null;
+  const show = r?.kind === "rhyper" && !dock;
+  $("details").hidden = !show;
+  if (!show) return;
+  if (det.id !== r.id) Object.assign(det, { id: r.id, guest: null, cps: null }), detError(null);
+  document.querySelectorAll("[data-det]").forEach((b) => b.setAttribute("aria-selected", b.dataset.det === det.tab));
+  const c = r.cfg;
+  let body;
+  if (det.tab === "summary") {
+    // guest info through the agent: once per VM start, one call at a time
+    const key = `${r.id}:${c.pid}`;
+    if (r.running && r.agent && !r.paused && !busy && det.guest?.key !== key && !det.guestBusy) {
+      det.guestBusy = true;
+      det.guest = { key, text: "Asking the guest agent…" };
+      rhyper("vm_guest_info", vmArgs(r)).then((t) => ({ key, info: JSON.parse(t) }), (e) => ({ key, text: String(e) }))
+        .then((g) => { det.guestBusy = false; if (det.guest?.key === key) { det.guest = g; renderDetails(); } });
+    }
+    const g = r.running && r.agent && det.guest?.key === key ? det.guest : null;
+    body = dl([
+      ["State", r.state], ["Firmware", c.kernel ? "Linux direct boot" : c.firmware === "bios" ? "BIOS (Generation 1)" : "UEFI (Generation 2)"],
+      ["Processors", c.cpus], ["Assigned memory", `${c.memory_mb} MB`], ["Memory usage", r.usage || "—"], ["Uptime", r.running ? fmtUptime(r.uptime_s) : "—"],
+      ["Notes", c.notes || "—"],
+      ...(!c.agent ? [["Guest agent", "Not installed"]] : !g ? [["Guest agent", r.running ? (r.paused ? "VM paused" : "—") : "VM not running"]]
+        : g.info ? [["Guest OS", g.info.os], ["Guest kernel", g.info.kernel], ["Guest host name", g.info.hostname], ["Guest uptime", fmtUptime(g.info.uptime_s)]]
+        : [["Guest agent", g.text]]),
+    ]);
+  } else if (det.tab === "net") {
+    const fw = c.port_forwards || [];
+    body = dl([
+      ["Virtual switch", c.switch || "None"], ["rhyper NAT", c.network ? "Connected" : "Not connected"],
+      ["MAC address", c.network || c.switch ? c.mac || "Dynamic" : "—"],
+      ["Port forwards", fw.length ? fw.join("\n") : "None"],
+    ]);
+  } else {
+    if (!det.cps) loadDetCheckpoints(r);
+    const list = det.cps?.list || [];
+    const act = (label, fn, off) => { const b = el("button", { type: "button", textContent: label, disabled: !!off || busy }); b.onclick = () => fn(); return b; };
+    body = el("div", {}, [
+      !c.disk ? el("p", { className: "hint", textContent: "This VM has no disk, so it has no checkpoints." })
+      : !list.length ? el("p", { className: "hint", textContent: det.cps ? "No checkpoints yet. Create one with Checkpoint in the ribbon while the VM is stopped." : "Loading…" })
+      : el("table", {}, [el("thead", {}, [el("tr", {}, ["NAME", "CREATED", "NOTES", ""].map((h) => el("th", { textContent: h })))]),
+        el("tbody", {}, list.map((cp) => el("tr", {}, [
+          el("td", { textContent: cp.name }), el("td", { textContent: cp.created ? new Date(cp.created * 1000).toLocaleString() : "" }),
+          el("td", { className: "notes", textContent: cp.notes }),
+          el("td", {}, [
+            act("Apply", () => confirm(`Apply checkpoint ${cp.name} to ${r.name}? The disk's current contents are replaced.`) && detCp(r, { op: "restore", checkpoint: cp.name }), r.running),
+            act("Rename", () => { const n = prompt(`New name for checkpoint ${cp.name}:`, cp.name); if (n && n.trim() !== cp.name) detCp(r, { op: "rename", checkpoint: cp.name, new_name: n.trim() }); }),
+            act("Notes", () => { const n = prompt(`Notes for checkpoint ${cp.name}:`, cp.notes); if (n !== null) detCp(r, { op: "notes", checkpoint: cp.name, notes: n }); }),
+            act("Delete", () => confirm(`Delete checkpoint ${cp.name}?`) && detCp(r, { op: "delete", checkpoint: cp.name }), r.running),
+          ]),
+        ])))]),
+      c.disk ? el("p", { className: "hint", textContent: "Checkpoints are full copies of the disk, without a parent chain. Apply and Delete need the VM stopped." }) : "",
+    ]);
+  }
+  $("det-body").replaceChildren(body);
+}
+async function loadDetCheckpoints(r) {
+  det.cps = { id: r.id, list: null };
+  if (!r.cfg.disk) return;
+  try { det.cps.list = JSON.parse(await rhyper("vm_checkpoint", { ...vmArgs(r), op: "list" })); } catch (e) { detError(e); det.cps.list = []; }
+  if (det.id === r.id) renderDetails();
+}
+async function detCp(r, args) {
+  detError(null);
+  try { await rhyper("vm_checkpoint", { ...vmArgs(r), ...args }); } catch (e) { detError(e); }
+  await loadDetCheckpoints(r);
+}
+document.querySelectorAll("[data-det]").forEach((b) => b.addEventListener("click", () => { det.tab = b.dataset.det; if (det.tab === "cp") det.cps = null; detError(null); renderDetails(); }));

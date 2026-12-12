@@ -17,4 +17,6 @@ node ../tests/uitest.mjs         # WSL actions on a throwaway distro "rhyper-tes
 - `uitest-vms.mjs` boots OpenVMM's test kernel (`cargo xflowey restore-packages` in the OpenVMM tree).
 - `uitest.mjs` needs a distro named `rhyper-test` (e.g. `wsl --import rhyper-test <dir> alpine-minirootfs.tar.gz`);
   it starts/stops it and switches the default distro to it and back to `Ubuntu`.
+- Debug builds take `RHYPER_WEBVIEW_DATA` (a WebView2 profile folder), so a test instance runs beside
+  another one without WebView2 error 0x8007139F.
 - Suites save and restore the clipboard. Stop the test daemon afterwards (pid in `$t\run\daemon.json`).

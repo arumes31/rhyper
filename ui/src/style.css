@@ -114,3 +114,19 @@ dialog [data-boot] { display: flex; flex-direction: column; gap: 10px; }
 body.no-pane .pane { display: none; }
 body.no-status .status { display: none; }
 .disk-info { margin: 0; padding: 6px 8px; border: 1px solid var(--line); font: 12px/1.4 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; user-select: text; }
+
+.details { border-top: 2px solid var(--accent); background: var(--bg); margin-top: auto; min-height: 150px; }
+.det-tabs { display: flex; background: var(--chrome); border-bottom: 1px solid var(--line); }
+.det-tabs button { border: 0; background: none; padding: 6px 14px; cursor: pointer; }
+.det-tabs button[aria-selected="true"] { background: var(--bg); color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
+.det-body { padding: 8px 12px; user-select: text; }
+.det-body dl { display: grid; grid-template-columns: 140px 1fr; gap: 3px 12px; margin: 0; }
+.det-body dt { color: var(--muted); } .det-body dd { margin: 0; white-space: pre-wrap; }
+.det-body table { border-collapse: collapse; width: 100%; }
+.det-body th { text-align: left; font-weight: normal; color: var(--accent); font-size: 11.5px; padding: 3px 8px; border-bottom: 1px solid var(--line); }
+.det-body td { padding: 3px 8px; vertical-align: top; } .det-body td.notes { white-space: pre-wrap; color: var(--muted); }
+.det-body td button, .cp-list li button { padding: 2px 8px; border: 1px solid var(--line); background: var(--chrome); cursor: pointer; }
+.det-body td button:hover:not(:disabled) { background: var(--accent-hover); }
+.det-body .hint { color: var(--muted); margin: 6px 0 0; }
+.legend-sub { color: var(--muted); font-size: 11.5px; }
+.cp-list li input[type=number] { width: 80px; }

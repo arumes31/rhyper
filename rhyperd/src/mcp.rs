@@ -61,7 +61,7 @@ fn settings_schema(name: &Value) -> Value {
 fn vm_tools(name: &Value) -> Value {
     let fmt = json!({ "type": "string", "enum": crate::disk::FORMATS.map(|(n, _)| n), "default": "vhd" });
     json!([
-        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process) and uptime_s.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_create", "description": "Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
@@ -76,8 +76,9 @@ fn vm_tools(name: &Value) -> Value {
           "inputSchema": { "type": "object", "required": ["source", "dest", "format"], "properties": { "source": { "type": "string" }, "dest": { "type": "string" }, "format": fmt } } },
         { "name": "disk_info", "description": "Format, virtual size and allocation of a disk file, and its parent (backing-filename) if it is a differencing disk.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
         { "name": "disk_merge", "description": "Merge a differencing disk's changes into its parent (qemu-img commit). Stop VMs using either first.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
-        { "name": "vm_checkpoint", "description": "Checkpoints of a stopped VM's disk: op create, restore, delete or list. Restore replaces the VM's current disk contents.",
-          "inputSchema": { "type": "object", "required": ["name", "op"], "properties": { "name": name, "op": { "type": "string", "enum": ["create", "restore", "delete", "list"] }, "checkpoint": { "type": "string" } } } },
+        { "name": "vm_checkpoint", "description": "Checkpoints of a VM's disk: op create, restore, delete (VM stopped), rename, notes or list. Restore replaces the VM's current disk contents. list returns name, created (unix seconds) and notes of each. Checkpoints are flat full copies: there is no parent chain.",
+          "inputSchema": { "type": "object", "required": ["name", "op"], "properties": { "name": name, "op": { "type": "string", "enum": ["create", "restore", "delete", "rename", "notes", "list"] }, "checkpoint": { "type": "string" },
+            "new_name": { "type": "string", "description": "rename: the new checkpoint name" }, "notes": { "type": "string", "description": "notes, or create: the checkpoint's description" } } } },
         { "name": "vm_pause", "description": "Pause a running VM (its processors stop; memory is kept).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_resume", "description": "Resume a paused VM.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_configure", "description": "Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.",
@@ -115,7 +116,10 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     let name = || s("name").ok_or_else(|| "missing argument: name".to_string());
     match tool {
-        "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| json!({ "paused": r && crate::vm::paused(&vm.name), "vm": vm, "running": r })).collect::<Vec<_>>()).unwrap()),
+        "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| {
+            let st = if r { crate::vm::process_stats(&vm.name) } else { None };
+            json!({ "paused": r && crate::vm::paused(&vm.name), "vm": vm, "running": r, "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1) })
+        }).collect::<Vec<_>>()).unwrap()),
         "vm_create" => {
             let vm = VmConfig {
                 name: name()?,
@@ -141,7 +145,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         }
         "disk_info" => crate::disk::info(&s("path").ok_or("missing argument: path")?).map(|v| serde_json::to_string_pretty(&v).unwrap()),
         "disk_merge" => { let p = s("path").ok_or("missing argument: path")?; crate::disk::merge(&p).map(|_| format!("merged {p} into its parent")) }
-        "vm_checkpoint" => store.checkpoint(&name()?, &s("op").ok_or("missing argument: op")?, s("checkpoint").as_deref()),
+        "vm_checkpoint" => store.checkpoint(&name()?, &s("op").ok_or("missing argument: op")?, s("checkpoint").as_deref(), s("new_name").as_deref(), s("notes").as_deref()),
         "vm_pause" => store.pause(&name()?, true).map(|_| "paused".into()),
         "vm_resume" => store.pause(&name()?, false).map(|_| "resumed".into()),
         "vm_configure" => {
