@@ -42,7 +42,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     }
 }
 
-fn handle(store: &Store, req: &Value) -> Option<Value> {
+pub fn handle(store: &Store, req: &Value) -> Option<Value> {
     let id = req.get("id")?.clone(); // notifications get no reply
     let params = req.get("params").cloned().unwrap_or(Value::Null);
     let result = match req.get("method").and_then(Value::as_str).unwrap_or("") {
@@ -63,18 +63,30 @@ fn handle(store: &Store, req: &Value) -> Option<Value> {
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-pub fn serve(store: &Store) {
+/// `rhyperd mcp`: relays MCP stdio to the daemon, starting it if needed, so VMs outlive this process.
+pub fn relay() {
+    let exe = std::env::current_exe().expect("current exe");
+    let mut client = match crate::daemon::Client::connect_or_start(&exe) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rhyperd mcp: {e}");
+            std::process::exit(1);
+        }
+    };
     let stdout = std::io::stdout();
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         if line.trim().is_empty() { continue; }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(req) => handle(store, &req),
-            Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })),
-        };
-        if let Some(r) = reply {
-            let mut out = stdout.lock();
-            let _ = writeln!(out, "{r}");
-            let _ = out.flush();
+        match client.raw(&line) {
+            Ok(Some(reply)) => {
+                let mut out = stdout.lock();
+                let _ = writeln!(out, "{reply}");
+                let _ = out.flush();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("rhyperd mcp: daemon connection lost: {e}");
+                std::process::exit(1);
+            }
         }
     }
 }

@@ -13,7 +13,7 @@ struct Mcp { child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout>, id
 impl Mcp {
     fn start(home: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rhyperd"))
-            .arg("mcp").env("RHYPER_HOME", home)
+            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run"))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -76,6 +76,10 @@ fn create_boot_stop_delete_over_mcp() {
     let (log, _) = m.tool("vm_serial", json!({ "name": "e2e", "lines": 500 }));
     assert!(log.contains("Linux version"));
 
+    // The VM belongs to the daemon: it survives the MCP process that started it.
+    drop(m);
+    std::thread::sleep(Duration::from_secs(2));
+    let mut m = Mcp::start(&home);
     let (list, _) = m.tool("vm_list", json!({}));
     let list: Value = serde_json::from_str(&list).unwrap();
     assert_eq!(list[0]["vm"]["name"], "e2e");
@@ -90,6 +94,20 @@ fn create_boot_stop_delete_over_mcp() {
     let (t, err) = m.tool("vm_delete", json!({ "name": "e2e" }));
     assert!(!err, "{t}");
     assert_eq!(m.tool("vm_list", json!({})).0, "[]");
-    assert!(!home.join("e2e").exists());
+    assert!(!home.join("vms").join("e2e").exists());
+
+    // Wrong token is rejected by the daemon
+    let ep: Value = serde_json::from_str(&std::fs::read_to_string(home.join("run").join("daemon.json")).unwrap()).unwrap();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", ep["port"].as_u64().unwrap() as u16)).unwrap();
+    writeln!(s, "not-the-token").unwrap();
+    writeln!(s, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buf = String::new();
+    let n = BufReader::new(s).read_line(&mut buf).unwrap_or(0);
+    assert_eq!(n, 0, "daemon answered without a valid token: {buf}");
+
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+    drop(m);
+    std::thread::sleep(Duration::from_millis(500));
     let _ = std::fs::remove_dir_all(&home);
 }
