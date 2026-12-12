@@ -22,8 +22,8 @@ pub fn host_key() -> Result<SigningKey, String> {
 }
 
 pub fn agent_binary() -> PathBuf {
-    // shortcut: dev default in this source tree; ship the agent beside rhyperd.exe in the installer.
-    std::env::var_os("RHYPER_AGENT").map(Into::into).unwrap_or_else(|| {
+    // installed: beside rhyperd.exe; otherwise the dev build in this source tree
+    std::env::var_os("RHYPER_AGENT").map(Into::into).or_else(|| crate::beside_exe("rhyper-agent")).unwrap_or_else(|| {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent")
     })
 }

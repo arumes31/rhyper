@@ -1,18 +1,19 @@
-//! Secrets at rest, protected with DPAPI for the current user (CryptProtectData).
+//! Secrets at rest, protected with DPAPI (CryptProtectData): for the current user, or machine-wide in the
+//! service's runtime folder (LocalSystem; that folder's ACL admits only SYSTEM, Administrators and the installing user).
 //! Protected files start with MAGIC; older plaintext files are read as-is and rewritten protected.
 
 use std::path::Path;
 use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
 pub(crate) const MAGIC: &[u8] = b"rhyper-dpapi1\n";
 
-fn run(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+fn run(data: &[u8], protect: bool, machine: bool) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
     let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
     let ok = unsafe {
         if protect {
-            CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN | if machine { CRYPTPROTECT_LOCAL_MACHINE } else { 0 }, &mut out)
         } else {
             CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
         }
@@ -24,12 +25,16 @@ fn run(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
 }
 
 pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
-    run(data, true).map(|b| [MAGIC, &b].concat())
+    protect_scope(data, crate::daemon::machine_scope())
+}
+
+fn protect_scope(data: &[u8], machine: bool) -> Result<Vec<u8>, String> {
+    run(data, true, machine).map(|b| [MAGIC, &b].concat())
 }
 
 /// Plaintext (unprotected legacy data) passes through unchanged.
 pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
-    match data.strip_prefix(MAGIC) { Some(b) => run(b, false), None => Ok(data.to_vec()) }
+    match data.strip_prefix(MAGIC) { Some(b) => run(b, false, false), None => Ok(data.to_vec()) }
 }
 
 pub fn write(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -42,6 +47,21 @@ pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
     let plain = unprotect(&raw).map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
     if !raw.starts_with(MAGIC) { let _ = write(path, &plain); }
     Ok(plain)
+}
+
+/// Copies the files of runtime folder `from` that `to` lacks, re-sealing secrets machine-wide (for the service).
+/// Runs as the user who owns `from`; the endpoint file and logs stay behind.
+pub fn migrate(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for e in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?.flatten() {
+        let (name, dest) = (e.file_name(), to.join(e.file_name()));
+        let n = name.to_string_lossy();
+        if !e.path().is_file() || dest.exists() || n.starts_with("daemon.") || n.starts_with("diagnostics-") { continue; }
+        let raw = std::fs::read(e.path()).map_err(|e| e.to_string())?;
+        let out = if raw.starts_with(MAGIC) { protect_scope(&unprotect(&raw)?, true)? } else { raw };
+        std::fs::write(&dest, out).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

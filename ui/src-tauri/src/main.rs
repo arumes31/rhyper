@@ -308,8 +308,8 @@ async fn term_close(terms: State<'_, Terms>, sid: u32) -> Result<(), String> {
 struct Daemon(Mutex<Option<rhyperd::daemon::Client>>);
 
 fn rhyperd_exe() -> std::path::PathBuf {
-    // shortcut: dev default next to this source tree; ship rhyperd.exe beside rhyper-ui.exe in the installer.
-    std::env::var_os("RHYPERD_EXE").map(Into::into).unwrap_or_else(|| {
+    // installed: beside rhyper-ui.exe; otherwise the dev build next to this source tree
+    std::env::var_os("RHYPERD_EXE").map(Into::into).or_else(|| rhyperd::beside_exe("rhyperd.exe")).unwrap_or_else(|| {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rhyperd/target/debug/rhyperd.exe")
     })
 }
