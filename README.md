@@ -105,6 +105,31 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
 - **VM identity:** `smbios_manufacturer`, `smbios_product`, `smbios_serial` and `smbios_uuid` (a GUID or
   `random`); BIOS VMs take only serial and UUID. `vm_guest_info` returns the guest's OS, kernel,
   hostname, uptime and memory (`mem_total_mb`, `mem_available_mb`) through the agent.
+- **Machines view:**
+  - **Ctrl+K** opens a command palette. It fuzzy-searches the ribbon actions for the selected VM,
+    the views, machines, virtual switches and the VIEW settings. Other modules add entries with
+    `window.rhyperUI.addCommands([...])`.
+  - **Right-click** a VM, or press **Menu** or **Shift+F10**, for its context menu: Connect console,
+    power actions, Checkpoint, **Revert to** (a checkpoint), **Clone** (linked, full copy, or to a
+    node), **Move to node**, folder, tags, **Copy IP address**, **Open folder**, Settings and Delete.
+  - **Filter chips:** All, Running, Off, Windows, Linux and Has checkpoints. rhyperd has no guest
+    OS field, so the OS is guessed from tags, boot mode, the Secure Boot template and the name.
+  - VIEW has **Group by** (state, node, tag or folder), with collapsible group headers, and
+    **Zebra rows**.
+  - The grid adds a **CPU (5 MIN)** sparkline column and a **TAGS** column.
+  - The inventory lists nodes with health dots, a folder tree and tags. Drag a VM onto a folder to
+    move it there.
+  - The details pane shows checkpoints as a timeline.
+- **Machines over MCP:**
+  - `vm_list` adds `cpu_percent` (the OpenVMM process's CPU time since the last call, per virtual
+    processor) and `checkpoints` (a count).
+  - Settings take `tags` and `folder`, and `vm_configure` changes both while the VM runs.
+  - `vm_clone` copies a stopped VM. A full copy duplicates its writable disks. A linked clone works
+    only without writable disks, because OpenVMM can't boot differencing disks.
+  - `vm_open_folder` opens the VM's folder in Explorer. It is local only.
+  - `vm_guest_info` also returns `ipv4`.
+  - Cloning or moving to a node defines the VM there with the same file paths, so it needs shared
+    storage.
 - **Host memory and paths:** `host_settings` reads and sets `reserve_mb` (RAM kept for the host,
   default 2048), `vm_dir` (folder for new VMs; default `RHYPER_HOME`) and `disk_dir` (folder for
   relative `disk_create` paths), stored in `host_settings.json` in the runtime folder. `vm_start`

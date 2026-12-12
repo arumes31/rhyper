@@ -121,7 +121,7 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_exec", "description": "Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key). Returns exit code, stdout and stderr.",
           "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 } } } },
-        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname, uptime and memory (mem_total_mb, mem_available_mb) of a running VM, through the rhyper guest agent.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_serial", "description": "Read the last lines of a VM's serial console.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 50 } } } }
     ])
 }
@@ -268,12 +268,12 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 .map(|(code, out, err)| serde_json::to_string_pretty(&json!({ "exit_code": code, "stdout": out, "stderr": err })).unwrap())
         }
         "vm_guest_info" => {
-            let sh = "([ -r /etc/os-release ] && . /etc/os-release; echo \"${PRETTY_NAME:-$(uname -s)}\"); uname -r; cat /proc/sys/kernel/hostname; cut -d' ' -f1 /proc/uptime; while read k v u; do case $k in MemTotal:|MemAvailable:) echo $v;; esac; done < /proc/meminfo";
+            let sh = "([ -r /etc/os-release ] && . /etc/os-release; echo \"${PRETTY_NAME:-$(uname -s)}\"); uname -r; cat /proc/sys/kernel/hostname; cut -d' ' -f1 /proc/uptime; while read k v u; do case $k in MemTotal:|MemAvailable:) echo $v;; esac; done < /proc/meminfo; ip -4 -o addr show scope global 2>/dev/null | while read i d f a r; do echo ${a%/*}; done";
             let (code, out, err) = store.exec(&name()?, sh, std::time::Duration::from_secs(30))?;
             let l: Vec<&str> = out.lines().collect();
             if code != 0 || l.len() < 4 { return Err(format!("guest info failed ({code}): {err}{out}")); }
             let mb = |i: usize| l.get(i).and_then(|v| v.trim().parse::<u64>().ok()).map(|kb| kb / 1024);
-            Ok(serde_json::to_string_pretty(&json!({ "os": l[0], "kernel": l[1], "hostname": l[2], "uptime_s": l[3].parse::<f64>().unwrap_or(0.0), "mem_total_mb": mb(4), "mem_available_mb": mb(5) })).unwrap())
+            Ok(serde_json::to_string_pretty(&json!({ "os": l[0], "kernel": l[1], "hostname": l[2], "uptime_s": l[3].parse::<f64>().unwrap_or(0.0), "mem_total_mb": mb(4), "mem_available_mb": mb(5), "ipv4": l.get(6).map(|s| s.trim()).filter(|s| !s.is_empty()) })).unwrap())
         }
         "vm_serial" => store.serial(&name()?, a.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize),
         _ => Err(format!("unknown tool: {tool}")),

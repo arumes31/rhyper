@@ -320,7 +320,7 @@ Run a shell command inside a running VM through the rhyper guest agent (commands
 
 ## `vm_guest_info`
 
-Guest OS name, kernel, hostname, uptime and memory (mem_total_mb, mem_available_mb) of a running VM, through the rhyper guest agent.
+Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|

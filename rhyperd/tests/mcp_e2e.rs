@@ -183,6 +183,7 @@ fn guest_agent_exec_over_mcp() {
     assert!(!g["os"].as_str().unwrap().is_empty() && g["kernel"].as_str().unwrap().contains('.') && !g["hostname"].as_str().unwrap().is_empty() && g["uptime_s"].as_f64().unwrap() > 0.0, "{t}");
     let (total, avail) = (g["mem_total_mb"].as_u64().unwrap_or(0), g["mem_available_mb"].as_u64().unwrap_or(0));
     assert!(total > 300 && total <= 512 && avail > 0 && avail <= total, "{t}");
+    assert!(g.get("ipv4").is_some_and(|v| v.is_null() || v.as_str().is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())), "{t}");
 
     let (t, _) = m.tool("vm_exec", json!({ "name": "ag", "command": "echo oops >&2; exit 7" }));
     let r: Value = serde_json::from_str(&t).unwrap();
