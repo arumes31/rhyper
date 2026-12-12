@@ -38,7 +38,7 @@ fn watch_for_halt(name: String, log: PathBuf, pid: u32) {
         let mut g = VMS.lock().unwrap();
         let Some(child) = g.get_or_insert_with(HashMap::new).get_mut(&name) else { return };
         if child.id() != pid || !matches!(child.try_wait(), Ok(None)) { return } // stopped, or restarted
-        if fs::read_to_string(&log).map(|l| l.contains("guest halted")).unwrap_or(false) {
+        if fs::read_to_string(&log).is_ok_and(|l| halted(&l)) {
             let _ = child.kill();
             let _ = child.wait();
             g.as_mut().unwrap().remove(&name);
@@ -47,6 +47,12 @@ fn watch_for_halt(name: String, log: PathBuf, pid: u32) {
             return;
         }
     });
+}
+
+/// The guest stays halted: OpenVMM's vm_controller logs "guest halted" on every halt event, reboots included,
+/// and its REPL logs "guest halted" again only when the VM stays stopped (halt action, or a reset that failed).
+fn halted(log: &str) -> bool {
+    log.lines().any(|l| l.contains("guest halted") && !l.contains("vm_controller"))
 }
 
 /// True while the OpenVMM process this daemon started for `name` has not exited.
@@ -754,6 +760,12 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reboot_is_not_halt() {
+        let reboot = "INFO openvmm_entry::vm_controller:  guest halted reason=Reset\nINFO openvmm_entry::vm_controller:  resetting VM on guest power event\n";
+        assert!(!halted(reboot));
+        assert!(halted(&format!("{reboot}INFO openvmm_entry::vm_controller:  guest halted reason=PowerOff\nINFO openvmm_entry::repl:  guest halted reason=\"PowerOff\"\n")));
+    }
     #[test]
     fn names() {
         assert!(valid_name("web-01_a").is_ok());

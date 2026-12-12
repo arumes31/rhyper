@@ -102,7 +102,8 @@ fn run(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 "drag" => {
                     let (tx, ty) = pt(num("to_x")?, num("to_y")?);
                     c.pointer(b, x, y)?;
-                    for i in 1..=10 { c.pointer(b, x + ((tx as f64 - x as f64) * i as f64 / 10.0) as u16, y + ((ty as f64 - y as f64) * i as f64 / 10.0) as u16)?; }
+                    let lerp = |a: u16, z: u16, i: u16| (a as f64 + (z as f64 - a as f64) * i as f64 / 10.0) as u16;
+                    for i in 1..=10 { c.pointer(b, lerp(x, tx, i), lerp(y, ty, i))?; }
                     c.pointer(b, tx, ty)?;
                     c.pointer(0, tx, ty)?;
                 }
@@ -119,7 +120,7 @@ pub fn parse_combo(combo: &str) -> Result<Vec<u32>, String> {
     let parts: Vec<String> = combo.split('+').map(|p| p.trim().to_ascii_lowercase()).collect();
     // "ctrl++" means ctrl and the + key
     let parts: Vec<&str> = if combo.ends_with("++") { parts[..parts.len() - 2].iter().map(String::as_str).chain(["+"]).collect() } else { parts.iter().map(String::as_str).collect() };
-    parts.iter().map(|p| {
+    let mut syms = parts.iter().map(|p| {
         Ok(match *p {
             "ctrl" | "control" => 0xffe3, "alt" => 0xffe9, "shift" => 0xffe1, "win" | "super" | "meta" | "cmd" => 0xffe7,
             "enter" | "return" => 0xff0d, "esc" | "escape" => 0xff1b, "tab" => 0xff09, "space" => ' ' as u32, "backspace" => 0xff08,
@@ -129,7 +130,16 @@ pub fn parse_combo(combo: &str) -> Result<Vec<u32>, String> {
             k if k.len() == 1 && (' '..='~').contains(&k.chars().next().unwrap()) => k.chars().next().unwrap() as u32,
             _ => return Err(format!("unknown key {p:?} in {combo:?}")),
         })
-    }).collect()
+    }).collect::<Result<Vec<u32>, String>>()?;
+    // OpenVMM releases a held shift for unshifted characters: send the shifted one (US layout) instead
+    if syms.contains(&0xffe1) {
+        if let Some(k) = syms.last_mut().filter(|k| (' ' as u32..0x7f).contains(k)) {
+            let c = char::from_u32(*k).unwrap();
+            let shifted = "`1234567890-=[]\\;',./".find(c).map(|i| "~!@#$%^&*()_+{}|:\"<>?".chars().nth(i).unwrap()).unwrap_or(c.to_ascii_uppercase());
+            *k = shifted as u32;
+        }
+    }
+    Ok(syms)
 }
 
 /// Minimal blocking RFB 3.8 client: no auth, raw encoding, 32-bit BGRX pixels.
@@ -303,6 +313,9 @@ mod tests {
         assert_eq!(parse_combo("f12").unwrap(), [0xffc9]);
         assert_eq!(parse_combo("ctrl++").unwrap(), [0xffe3, '+' as u32]);
         assert_eq!(parse_combo("shift+tab").unwrap(), [0xffe1, 0xff09]);
+        assert_eq!(parse_combo("win+shift+s").unwrap(), [0xffe7, 0xffe1, 'S' as u32]);
+        assert_eq!(parse_combo("shift+1").unwrap(), [0xffe1, '!' as u32]);
+        assert_eq!(parse_combo("shift+/").unwrap(), [0xffe1, '?' as u32]);
         for bad in ["f13", "hyper+x", "", "ctrl+"] { assert!(parse_combo(bad).is_err(), "{bad}"); }
     }
 

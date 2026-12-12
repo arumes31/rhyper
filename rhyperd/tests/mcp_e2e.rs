@@ -273,6 +273,8 @@ fn manage_vms_on_another_node_over_tls() {
     let (t, err) = m.tool("vm_exec", n(json!({ "command": "echo from-node" })));
     assert!(!err && t.contains("from-node"), "{t}");
     assert!(m.tool("vm_serial", n(json!({ "lines": 400 }))).0.contains("Linux version"));
+    // screen tools forward too (a direct-boot VM has no display)
+    assert!(m.tool("vm_screenshot", n(json!({}))).0.contains("no vnc_port"));
     let l: Value = serde_json::from_str(&m.tool("vm_list", json!({ "node": "n1" })).0).unwrap();
     assert_eq!(l[0]["running"], true);
 
@@ -980,15 +982,19 @@ fn screen_keyboard_mouse_over_mcp() {
     }
     let (t, err) = m.tool("vm_keys", json!({ "name": "bs", "keys": ["ctrl+alt+del"] }));
     assert!(!err && t.contains("ctrl+alt+del"), "{t}");
-    // the blank-disk BIOS guest stops after ctrl+alt+del here (the VM process exits; cause not investigated)
-    let _ = m.tool("vm_stop", json!({ "name": "bs" }));
+    // the guest reboots and the VM keeps running (it is not mistaken for a power-off)
+    std::thread::sleep(Duration::from_secs(3));
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l[0]["running"], true, "{}", std::fs::read_to_string(home.join("vms").join("bs").join("openvmm.log")).unwrap_or_default());
+    until_drawn(&mut m, "bs", 1500, 60);
+    assert!(!m.tool("vm_stop", json!({ "name": "bs" })).1);
 
     // UEFI booting the Ubuntu server ISO: GRUB menu
     if !Path::new(UBUNTU_ISO).exists() { eprintln!("skipped GRUB part: {UBUNTU_ISO} missing"); return; }
     assert!(!m.tool("disk_create", json!({ "path": disk("u.vhd"), "size_gb": 4, "format": "vhd" })).1);
     let (t, err) = m.tool("vm_create", json!({ "name": "ub", "memory_mb": 2048, "disk": disk("u.vhd"), "vnc_port": port(), "drives": [{ "path": UBUNTU_ISO, "dvd": true }] }));
     assert!(!err, "{t}");
-    let (t, err) = m.tool("vm_start", json!({ "name": "ub" }));
+    let (t, err) = m.tool("vm_start", json!({ "name": "ub", "force": true })); // host memory checks are not under test
     assert!(!err, "{t}");
     until_drawn(&mut m, "ub", 5000, 120);
     std::thread::sleep(Duration::from_secs(5)); // GRUB draws its menu
@@ -1008,5 +1014,19 @@ fn screen_keyboard_mouse_over_mcp() {
     std::thread::sleep(Duration::from_secs(1));
     let (_, _, e) = screenshot(&mut m, "ub", "grub-edit");
     assert!(e != c, "e did not open the GRUB editor");
+    assert!(!m.tool("vm_keys", json!({ "name": "ub", "keys": ["shift+a", "shift+1", "z"] })).1);
+    std::thread::sleep(Duration::from_secs(1));
+    screenshot(&mut m, "ub", "grub-shift");
+    let (t, _) = m.tool("vm_wait_screen", json!({ "name": "ub", "until_changed": false, "timeout_s": 20 }));
+    assert!(t.ends_with("(settled)"), "{t}");
+    let (t, _) = m.tool("vm_wait_screen", json!({ "name": "ub", "timeout_s": 3 }));
+    assert!(t.ends_with("(timed out)"), "{t}");
+    assert!(!m.tool("vm_keys", json!({ "name": "ub", "keys": ["esc", "down", "down", "enter"] })).1);
+    std::thread::sleep(Duration::from_secs(8));
+    screenshot(&mut m, "ub", "frontpage");
+    assert!(!m.tool("vm_mouse", json!({ "name": "ub", "x": 448, "y": 505 })).1, "click Restart now");
+    // UEFI has no pointer: OpenVMM's mouse is the VMBus synthetic one, which the firmware does not drive
+    let (t, _) = m.tool("vm_wait_screen", json!({ "name": "ub", "timeout_s": 10 }));
+    assert!(t.ends_with("(timed out)"), "the UEFI front page reacted to the mouse: update the docs ({t})");
     assert!(!m.tool("vm_stop", json!({ "name": "ub" })).1);
 }
