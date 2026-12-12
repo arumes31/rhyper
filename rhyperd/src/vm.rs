@@ -361,9 +361,11 @@ impl Store {
             }
         } else {
             if !linux {
-                let fw = self.openvmm.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
-                    .map(|r| r.join(".packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd"))
-                    .ok_or("cannot locate UEFI firmware")?;
+                let root = self.openvmm.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).ok_or("cannot locate UEFI firmware")?;
+                // mu_msvm's Patina DXE core (default since v26.0.56) never binds ConOut to synthvid, so pre-OS screens stay
+                // black; prefer the C-core "-legacy" build when installed (see CONTRIBUTING.md)
+                let legacy = root.join(".packages/mu_msvm-legacy/MSVM.fd");
+                let fw = if legacy.is_file() { legacy } else { root.join(".packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd") };
                 let mut uefi = format!("firmware={}", fw.display());
                 if st.disable_frontpage { uefi.push_str(",disable_frontpage"); }
                 if !st.uefi_console.is_empty() { uefi.push_str(&format!(",console={}", st.uefi_console)); }
