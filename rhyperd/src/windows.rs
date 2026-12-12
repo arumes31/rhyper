@@ -17,7 +17,7 @@ pub fn tools() -> Value {
         { "name": "vm_install_windows", "description": "Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM, NAT network, VNC) that installs itself unattended from a Windows ISO, then runs C:\\rhyper\\setup.ps1: local users, OpenSSH Server, winget apps, optional Tailscale login, Windows Update until none are left, then it shuts down. Follow it with vm_install_status. The answer media holds the passwords: it stays in the VM's folder with an ACL for the current user only and is deleted after setup finishes or with the VM. A domain join only works when the guest can reach a domain controller over the NAT network.",
           "inputSchema": { "type": "object", "required": ["name", "iso", "admin_user", "admin_password"], "properties": {
             "name": name, "iso": { "type": "string", "description": "Windows 10/11 ISO path" },
-            "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 4096 }, "disk_size_gb": { "type": "integer", "default": 64 },
+            "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 8192 }, "disk_size_gb": { "type": "integer", "default": 64 },
             "edition": { "type": "string", "description": "image name in the ISO's install.wim/esd, exact or a unique part (e.g. \"Datacenter (Desktop Experience)\"); default: Windows 11 Pro, or Standard (Desktop Experience) on a Server ISO" },
             "locale": { "type": "string", "default": "en-US" }, "timezone": { "type": "string", "default": "UTC", "description": "Windows time zone id, e.g. W. Europe Standard Time" },
             "computer_name": { "type": "string", "description": "default: the VM name (15 characters at most)" },
@@ -533,7 +533,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             nested_virt: needs_nested(&strs_of(a, "apps"), &strs_of(a, "features")),
             ..Default::default()
         };
-        store.create(VmConfig { name: name.clone(), cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 4096) as u32, disk: Some(disk), settings, ..Default::default() })
+        store.create(VmConfig { name: name.clone(), cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 8192) as u32, disk: Some(disk), settings, ..Default::default() })
     })();
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
