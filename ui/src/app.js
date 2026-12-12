@@ -452,7 +452,7 @@ function splash(d) {
     }
     if (Date.now() - started > 20000 && !el.classList.contains("idle")) {
       el.classList.add("idle");
-      el.querySelector("p").textContent = "No picture yet. This OpenVMM build does not draw UEFI firmware screens or boot menus: the display appears once the OS has loaded. If nothing boots, check the serial console. To see boot menus, use BIOS (Generation 1) firmware in Settings.";
+      el.querySelector("p").textContent = "No picture yet. If the VM has nothing to boot or its OS has no display, check its serial console.";
     }
   }, 500);
 }
@@ -602,11 +602,8 @@ function openNewVm() {
 function syncBoot() {
   const mode = $("newvm-form").boot.value;
   document.querySelectorAll("#newvm [data-boot]").forEach((d) => { d.hidden = !d.dataset.boot.split(" ").includes(mode); });
-  $("newvm-fw-hint").hidden = $("newvm-form").firmware.value === "bios";
 }
 $("newvm-form").addEventListener("change", (e) => {
-  // installs default to BIOS, whose boot menus the console shows; existing disks to UEFI as before
-  if (e.target.name === "boot") $("newvm-form").firmware.value = e.target.value === "iso" ? "bios" : "";
   if (e.target.name === "boot" || e.target.name === "firmware") syncBoot();
 });
 $("newvm-cancel").addEventListener("click", () => $("newvm").close());

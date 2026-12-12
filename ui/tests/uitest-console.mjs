@@ -91,7 +91,8 @@ try {
   await until(async () => !(await btn("console")), 10000);
   await js(`document.querySelector('.rb[data-act=console]').click()`);
   check("UEFI: splash with logo and spinner while the display is black", await until(`!!document.querySelector('#vnc .vnc-splash img[src="logo.svg"]') && !!document.querySelector('#vnc .vnc-splash .spinner') && document.querySelector('#vnc .vnc-splash img').naturalWidth > 0`, 10000));
-  check("UEFI: splash explains after 20 s without a picture", await until(`document.querySelector('#vnc .vnc-splash.idle')?.textContent.includes('does not draw UEFI')`, 40000));
+  check("UEFI: firmware screen drawn (no boot device page)", await until(nonBlank, 40000));
+  check("UEFI: splash gone once the firmware draws", await until(`!document.querySelector('#vnc .vnc-splash')`, 10000));
   await js(`document.getElementById('dock-close').click()`);
 
   // New VM > Install from ISO: new disk + ISO on a DVD drive, BIOS by default, NAT, console opens by itself
@@ -104,17 +105,14 @@ try {
   check("New VM offers Install from ISO", await js(`!!document.querySelector('#newvm input[name=boot][value=iso]')`));
   await js(`{ const f = document.getElementById('newvm-form'); f.name.value = '${ISO_VM}'; f.querySelector('input[name=boot][value=iso]').click();
     f.iso.value = ${JSON.stringify(iso)}; f.disk_size_gb.value = '2'; }`);
-  check("ISO install defaults to BIOS, no UEFI warning", await js(`{ const f = document.getElementById('newvm-form'); f.firmware.value === 'bios' && document.getElementById('newvm-fw-hint').hidden && !f.querySelector('[data-boot~=iso]').hidden && f.network.checked }`));
-  await js(`{ const f = document.getElementById('newvm-form'); f.firmware.value = ''; f.firmware.dispatchEvent(new Event('change', { bubbles: true })); }`);
-  check("choosing UEFI shows the boot-screen warning", await js(`!document.getElementById('newvm-fw-hint').hidden`));
-  await js(`{ const f = document.getElementById('newvm-form'); f.firmware.value = 'bios'; f.firmware.dispatchEvent(new Event('change', { bubbles: true })); }`);
+  check("ISO install defaults to UEFI with network", await js(`{ const f = document.getElementById('newvm-form'); f.firmware.value === '' && !f.querySelector('[data-boot~=iso]').hidden && f.network.checked }`));
   await js(`document.getElementById('newvm-create').click()`);
   check("ISO VM created and running", await until(async () => (await cell(ISO_VM, 1)) === "Running", 40000), await js(`document.getElementById('newvm-error').textContent`));
   const cfg = await js(`rhyper('vm_list', {}).then(t => JSON.parse(t)).then(l => l.find(v => v.vm.name === '${ISO_VM}')?.vm)`);
-  check("ISO on a read-only DVD, new disk, BIOS, NAT, VNC", cfg && cfg.firmware === "bios" && cfg.drives?.[0]?.dvd && cfg.drives[0].path === iso && /disk\.vhd$/.test(cfg.disk) && cfg.network && cfg.vnc_port > 0, cfg);
-  check("grid shows BIOS", (await cell(ISO_VM, 4)) === "BIOS", await cell(ISO_VM, 4));
+  check("ISO on a read-only DVD, new disk, UEFI, NAT, VNC", cfg && cfg.firmware !== "bios" && cfg.drives?.[0]?.dvd && cfg.drives[0].path === iso && /disk\.vhd$/.test(cfg.disk) && cfg.network && cfg.vnc_port > 0, cfg);
+  check("grid shows UEFI", (await cell(ISO_VM, 4)) === "UEFI", await cell(ISO_VM, 4));
   check("console opened by itself", await until(`document.getElementById('dock-title').textContent === 'Console: ${ISO_VM}'`, 10000));
-  check("installer screen visible (BIOS draws)", await until(nonBlank, 60000));
+  check("installer screen visible (UEFI draws)", await until(nonBlank, 60000));
   await js(`document.getElementById('dock-close').click()`);
   await js(`rhyper('vm_stop', { name: '${ISO_VM}' }).catch(() => {})`);
   await js(`rhyper('vm_delete', { name: '${ISO_VM}' }).catch(() => {}).then(() => refresh())`);

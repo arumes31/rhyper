@@ -227,8 +227,8 @@
         <p class="hint">The ISO is attached as a DVD drive next to a new empty disk, and the console opens after start so you can follow the installer.</p>
       </div>
       <div data-boot="iso disk" hidden>
-        <label>Firmware <select name="firmware"><option value="bios">BIOS (Generation 1): boot menus visible in the console</option><option value="">UEFI (Generation 2)</option></select></label>
-        <p class="hint" id="newvm-fw-hint">UEFI boot screens (firmware, boot menu, "Press any key to boot from CD") are not drawn by this OpenVMM build: the console shows the OS only once it has loaded. Use BIOS to see and answer them, or UEFI for Secure Boot, TPM and Windows 11.</p>
+        <label>Firmware <select name="firmware"><option value="">UEFI (Generation 2)</option><option value="bios">BIOS (Generation 1)</option></select></label>
+        <p class="hint" id="newvm-fw-hint">Use UEFI for Secure Boot, TPM and Windows 11; BIOS for older systems.</p>
       </div>
       <div data-boot="disk" hidden>
         <label>Disk <input name="disk" placeholder="C:\path\disk.vmdk"></label>
