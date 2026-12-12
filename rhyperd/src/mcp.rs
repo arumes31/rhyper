@@ -44,6 +44,9 @@ fn settings_schema(name: &Value) -> Value {
         "boot_order": { "type": "array", "items": { "type": "string", "enum": ["optical", "hdd", "net", "floppy"] }, "description": "BIOS boot order" },
         "auto_start": { "type": "boolean", "description": "Start when the rhyper daemon starts" },
         "on_guest_reset": { "type": "string", "enum": ["reset", "halt"] },
+        "smbios_manufacturer": { "type": "string", "description": "SMBIOS system manufacturer (sys_vendor); empty = default" },
+        "smbios_product": { "type": "string", "description": "SMBIOS product name" }, "smbios_serial": { "type": "string", "description": "SMBIOS serial number" },
+        "smbios_uuid": { "type": "string", "description": "SMBIOS system UUID: a GUID or \"random\"" },
         "notes": s
     })
 }
@@ -79,6 +82,7 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_exec", "description": "Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key). Returns exit code, stdout and stderr.",
           "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 } } } },
+        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname and uptime of a running VM, through the rhyper guest agent.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_serial", "description": "Read the last lines of a VM's serial console.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 50 } } } }
     ])
 }
@@ -150,6 +154,13 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             let t = a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600);
             store.exec(&name()?, &cmd, std::time::Duration::from_secs(t))
                 .map(|(code, out, err)| serde_json::to_string_pretty(&json!({ "exit_code": code, "stdout": out, "stderr": err })).unwrap())
+        }
+        "vm_guest_info" => {
+            let sh = "([ -r /etc/os-release ] && . /etc/os-release; echo \"${PRETTY_NAME:-$(uname -s)}\"); uname -r; cat /proc/sys/kernel/hostname; cut -d' ' -f1 /proc/uptime";
+            let (code, out, err) = store.exec(&name()?, sh, std::time::Duration::from_secs(30))?;
+            let l: Vec<&str> = out.lines().collect();
+            if code != 0 || l.len() < 4 { return Err(format!("guest info failed ({code}): {err}{out}")); }
+            Ok(serde_json::to_string_pretty(&json!({ "os": l[0], "kernel": l[1], "hostname": l[2], "uptime_s": l[3].parse::<f64>().unwrap_or(0.0) })).unwrap())
         }
         "vm_serial" => store.serial(&name()?, a.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize),
         _ => Err(format!("unknown tool: {tool}")),

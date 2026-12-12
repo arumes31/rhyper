@@ -112,6 +112,12 @@ pub struct Settings {
     pub auto_start: bool,
     /// "reset" (default) or "halt" when the guest asks to reboot.
     pub on_guest_reset: String,
+    /// SMBIOS (DMI) system identity; empty: OpenVMM's default.
+    pub smbios_manufacturer: String,
+    pub smbios_product: String,
+    pub smbios_serial: String,
+    /// GUID like 12345678-9abc-def0-1234-56789abcdef0, or "random".
+    pub smbios_uuid: String,
     pub notes: String,
 }
 
@@ -152,6 +158,13 @@ impl Settings {
             let ok = (f.starts_with("tcp:") || f.starts_with("udp:")) && f.contains('-') && !f.contains(',') && f.chars().all(|c| c.is_ascii_alphanumeric() || ":.-[]".contains(c));
             if !ok { return Err(format!("port forward {f:?} must look like tcp::2222-:22")); }
         }
+        for (k, v) in [("smbios_manufacturer", &self.smbios_manufacturer), ("smbios_product", &self.smbios_product), ("smbios_serial", &self.smbios_serial)] {
+            // ',' and '=' would split OpenVMM's --smbios key=value list
+            if v.len() > 64 || v.chars().any(|c| !(' '..='~').contains(&c) || ",=:\"".contains(c)) { return Err(format!("{k}: at most 64 printable ASCII characters, without , = : or \"")); }
+        }
+        let u = &self.smbios_uuid;
+        let guid = u.len() == 36 && u.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() });
+        if !u.is_empty() && u != "random" && !guid { return Err("smbios_uuid must be a GUID like 12345678-9abc-def0-1234-56789abcdef0 or \"random\"".into()); }
         if !self.port_forwards.is_empty() && !self.network { return Err("port_forwards need network: true (rhyper NAT)".into()); }
         if !self.mac.is_empty() && !self.network && self.switch.is_empty() { return Err("mac needs a network adapter (network or switch)".into()); }
         if !self.switch.is_empty() { crate::switch::get(&self.switch)?; }
@@ -276,6 +289,12 @@ impl Store {
                 push(&["--vmbus-scsi", "id=scsi0"]);
                 for (p, dvd, ro) in &drives { push(&["--disk", &format!("file:{p}{},on=scsi0", flags(*dvd, *ro))]); }
             }
+        }
+        let smbios: Vec<String> = [("manufacturer", &st.smbios_manufacturer), ("product", &st.smbios_product), ("serial", &st.smbios_serial), ("uuid", &st.smbios_uuid)]
+            .iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!(",{k}={v}")).collect();
+        if !smbios.is_empty() {
+            if bios && smbios.iter().any(|x| x.starts_with(",manufacturer") || x.starts_with(",product")) { return Err("BIOS firmware takes only smbios_serial and smbios_uuid".into()); }
+            push(&["--smbios", &format!("type=1{}", smbios.concat())]);
         }
         if !st.switch.is_empty() {
             let sw = crate::switch::get(&st.switch)?;

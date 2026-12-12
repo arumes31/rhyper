@@ -78,7 +78,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_delete", "vm_delete", "vm_exec", "vm_serial", "node_info", "node_add", "node_list", "node_remove"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_convert", "disk_info", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -168,6 +168,10 @@ fn guest_agent_exec_over_mcp() {
     assert_eq!(r["exit_code"], 0, "{t}");
     assert!(out.contains("hi-2") && out.contains("Linux") && out.contains("rdinit=/rhyper/init"), "{out}");
     assert!(out.trim_end().ends_with('0'), "agent runs as root: {out}");
+    let (t, err) = m.tool("vm_guest_info", json!({ "name": "ag" }));
+    assert!(!err, "{t}");
+    let g: Value = serde_json::from_str(&t).unwrap();
+    assert!(!g["os"].as_str().unwrap().is_empty() && g["kernel"].as_str().unwrap().contains('.') && !g["hostname"].as_str().unwrap().is_empty() && g["uptime_s"].as_f64().unwrap() > 0.0, "{t}");
 
     let (t, _) = m.tool("vm_exec", json!({ "name": "ag", "command": "echo oops >&2; exit 7" }));
     let r: Value = serde_json::from_str(&t).unwrap();
@@ -367,6 +371,7 @@ fn vm_settings() {
         json!({ "network": true, "mac": "zz" }), json!({ "port_forwards": ["tcp::1-:2"] }),
         json!({ "network": true, "port_forwards": ["tcp::1-:2,hostfwd=tcp::3-:4"] }), json!({ "boot_order": ["hdd"] }),
         json!({ "drives": [{ "path": "C:\\no\\such.iso", "dvd": true }] }), json!({ "on_guest_reset": "explode" }),
+        json!({ "smbios_product": "a,uuid=random" }), json!({ "smbios_serial": "x:y" }), json!({ "smbios_uuid": "not-a-guid" }),
     ];
     for b in bad {
         let mut a = json!({ "name": "lv", "kernel": k, "initrd": i, "memory_mb": 512 });
@@ -377,7 +382,8 @@ fn vm_settings() {
 
     // Linux VM: NAT network with a static MAC, a DVD and a data disk on SCSI
     let (t, err) = m.tool("vm_create", json!({ "name": "lv", "kernel": k, "initrd": i, "memory_mb": 512, "agent": true, "network": true, "mac": "00-15-5D-12-34-56",
-        "drives": [{ "path": f("data.img") }, { "path": f("cd.iso"), "dvd": true }], "notes": "test VM" }));
+        "drives": [{ "path": f("data.img") }, { "path": f("cd.iso"), "dvd": true }], "notes": "test VM",
+        "smbios_manufacturer": "Contoso", "smbios_product": "Rhyper Test VM", "smbios_serial": "SN-12345", "smbios_uuid": "12345678-9abc-def0-1234-56789abcdef0" }));
     assert!(!err, "{t}");
     // vm_configure: partial update keeps the rest; refused while running
     let (t, err) = m.tool("vm_configure", json!({ "name": "lv", "on_guest_reset": "halt", "cpus": 3 }));
@@ -389,11 +395,12 @@ fn vm_settings() {
     let (t, err) = m.tool("vm_start", json!({ "name": "lv" }));
     assert!(!err, "{t}");
     assert!(m.tool("vm_configure", json!({ "name": "lv", "notes": "x" })).0.contains("running"));
-    let cmd = "for i in $(seq 50); do [ -b /dev/sr0 ] && break; sleep 0.2; done; ls /sys/class/net; cat /sys/class/net/eth0/address; head -c 16 /dev/sda; echo; head -c 16 /dev/sr0; echo; ls /dev/sd* /dev/sr*";
+    let cmd = "for i in $(seq 50); do [ -b /dev/sr0 ] && break; sleep 0.2; done; ls /sys/class/net; cat /sys/class/net/eth0/address; head -c 16 /dev/sda; echo; head -c 16 /dev/sr0; echo; ls /dev/sd* /dev/sr*; cd /sys/class/dmi/id && cat sys_vendor product_name product_serial product_uuid";
     let (t, err) = m.tool("vm_exec", json!({ "name": "lv", "command": cmd }));
     let out = serde_json::from_str::<Value>(&t).map(|v| v["stdout"].as_str().unwrap_or("").to_string()).unwrap_or(t.clone());
     assert!(!err && out.contains("eth0") && out.contains("00:15:5d:12:34:56"), "network adapter with the static MAC: {out}");
     assert!(out.contains("DATADISK-0000001") && out.contains("OPTICAL-00000001"), "data disk and DVD visible: {out}");
+    assert!(out.contains("Contoso\nRhyper Test VM\nSN-12345\n12345678-9abc-def0-1234-56789abcdef0"), "SMBIOS identity: {out}");
     assert!(!m.tool("vm_stop", json!({ "name": "lv" })).1);
 
     // UEFI (Generation 2) with Secure Boot, TPM and a VNC console, booting an empty disk: firmware runs
