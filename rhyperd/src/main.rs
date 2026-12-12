@@ -1,4 +1,8 @@
 fn main() {
+    // OpenSSH asks for the vm_agent_install SSH password through SSH_ASKPASS = this program
+    if let (Ok(p), Some(a)) = (std::env::var("RHYPER_ASKPASS"), std::env::args().nth(1)) {
+        if a != "serve" && a != "mcp" { println!("{p}"); return; }
+    }
     match std::env::args().nth(1).as_deref() {
         Some("serve") => {
             // --listen ADDR (or RHYPER_LISTEN): accept other rhyper nodes' clients over TLS

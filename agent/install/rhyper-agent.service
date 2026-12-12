@@ -1,0 +1,11 @@
+[Unit]
+Description=rhyper Guest Agent
+After=dev-ttyS1.device
+
+[Service]
+ExecStart=/usr/local/bin/rhyper-agent /dev/ttyS1 /etc/rhyper/agent.pub
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

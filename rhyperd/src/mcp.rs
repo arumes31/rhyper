@@ -83,13 +83,13 @@ fn settings_schema(name: &Value) -> Value {
 fn vm_tools(name: &Value) -> Value {
     let fmt = json!({ "type": "string", "enum": crate::disk::FORMATS.map(|(n, _)| n), "default": "vhd" });
     json!([
-        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints. Guest IPv4 addresses: ips (from the agent when connected, else DHCP leases of rhyper switches).", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "vm_list", "description": "List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints. Guest IPv4 addresses: ips (from the agent when connected, else DHCP leases of rhyper switches); agent_connected tells whether the guest agent has answered (after the first vm_exec or vm_guest_info).", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_create", "description": "Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": {
             "name": name, "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 1024 },
             "kernel": { "type": "string" }, "initrd": { "type": "string" }, "cmdline": { "type": "string" }, "disk": { "type": "string" }, "disk_size_gb": { "type": "integer", "description": "Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives" },
             "template": { "type": "string", "description": "Clone this stopped VM's disk into the new VM's folder as a fixed VHD (firmware boot, no disk or kernel given); settings are not copied" },
-            "agent": { "type": "boolean", "default": false, "description": "Inject the rhyper guest agent so vm_exec works (needs kernel + initrd)" } } } },
+            "agent": { "type": "boolean", "default": false, "description": "The rhyper guest agent, so vm_exec works: injected into the initrd for Linux direct boot (needs kernel + initrd); for disk-booted VMs COM2 is wired for an agent installed with vm_agent_install" } } } },
         { "name": "vm_start", "description": "Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb, plus .wslconfig's WSL memory while WSL runs) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "force": { "type": "boolean", "default": false, "description": "Start despite the host memory check" } } } },
         { "name": "vm_stop", "description": "Turn off a VM immediately (like pulling the power).", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
@@ -122,12 +122,17 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "switch_rename", "description": "Rename a virtual switch and update the VMs on it. Its VMs must be stopped.", "inputSchema": { "type": "object", "required": ["name", "new_name"], "properties": { "name": name, "new_name": name } } },
         { "name": "switch_delete", "description": "Delete a virtual switch no VM uses.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
-        { "name": "vm_exec", "description": "Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key), or with user and password over SSH (Windows guests). Returns exit code, stdout and stderr.",
+        { "name": "vm_exec", "description": "Run a command inside a running VM through the rhyper guest agent (commands are signed with the VM's agent key), or with user and password over SSH (Windows guests). Linux guests run it with /bin/sh, Windows guests with PowerShell (or cmd with shell: cmd). Returns exit code, stdout and stderr.",
           "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 },
+            "shell": { "type": "string", "enum": ["powershell", "cmd"], "description": "Windows guests only; default powershell" },
             "user": { "type": "string", "description": "Run over SSH instead (Windows guests: OpenSSH Server, cmd.exe shell) as this user, through the VM's port forward to guest port 22" },
             "password": { "type": "string", "description": "SSH password for user; used for this call only, never stored" },
             "ssh_port": { "type": "integer", "description": "SSH host port, if not a port_forwards entry to guest port 22" } } } },
-        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent. Windows guests also report ips and logged-on users.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_agent_install", "description": "Install the rhyper guest agent in a disk-booted Windows or Linux guest and set agent: true (COM2 becomes the agent channel; COM1 stays the console). media: build an ISO with the agent, the VM's public key and install.ps1 / install.sh, and attach it as a read-only DVD to the stopped VM; run the installer in the guest. ssh: copy and install over SSH through the VM's NAT port forward to guest port 22 (the VM must run; an administrator or a sudo-capable user). Credentials are used once and never stored.",
+          "inputSchema": { "type": "object", "required": ["name", "os", "method"], "properties": { "name": name, "os": { "type": "string", "enum": ["windows", "linux"] }, "method": { "type": "string", "enum": ["media", "ssh"] },
+            "ssh_user": { "type": "string" }, "ssh_password": { "type": "string", "description": "Secret; not stored" }, "ssh_key": { "type": "string", "description": "Path of a private key file on this host" },
+            "ssh_port": { "type": "integer", "description": "Host port; default: the port forward to guest port 22" } } } },
         { "name": "vm_serial", "description": "Read the last lines of a VM's serial console.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 50 } } } }
     ])
 }
@@ -154,7 +159,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     match tool {
         "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| {
             let st = if r { crate::vm::process_stats(&vm.name, vm.cpus) } else { None };
-            json!({ "paused": r && crate::vm::paused(&vm.name), "ips": if r { store.guest_ips(&vm) } else { vec![] }, "checkpoints": store.checkpoint_count(&vm.name), "vm": vm, "running": r,
+            json!({ "agent_connected": r && vm.agent && Store::agent_connected(&vm.name), "paused": r && crate::vm::paused(&vm.name), "ips": if r { store.guest_ips(&vm) } else { vec![] }, "checkpoints": store.checkpoint_count(&vm.name), "vm": vm, "running": r,
                 "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1), "cpu_percent": st.and_then(|x| x.2) })
         }).collect::<Vec<_>>()).unwrap()),
         "vm_create" => {
@@ -181,6 +186,8 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
                 let p = d.join("disk.vhd").display().to_string();
                 if let Err(e) = crate::disk::convert(&from, &p, "vhd") { let _ = std::fs::remove_dir_all(&d); return Err(e); }
+                // the clone's guest holds the template's agent public key: keep the key pair
+                let _ = std::fs::copy(store.vm_dir(&src).join("agent.key"), d.join("agent.key"));
                 vm.disk = Some(p);
                 return store.create(vm).map(|_| format!("created {n} from {src}")).inspect_err(|_| { let _ = std::fs::remove_dir_all(&d); });
             }
@@ -287,10 +294,21 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             if a.get("user").is_some() { return crate::screen::ssh_exec(store, a, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))); }
             let cmd = s("command").ok_or("missing argument: command")?;
             let t = a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600);
-            store.exec(&name()?, &cmd, std::time::Duration::from_secs(t))
+            let shell = match s("shell").as_deref() { None | Some("powershell") => "", Some("cmd") => "cmd", Some(x) => return Err(format!("shell must be powershell or cmd, not {x}")) };
+            store.agent_call(&name()?, "exec", &cmd, shell, std::time::Duration::from_secs(t))
                 .map(|(code, out, err)| serde_json::to_string_pretty(&json!({ "exit_code": code, "stdout": out, "stderr": err })).unwrap())
         }
+        "vm_agent_install" => crate::agent_media::install(store, a),
         "vm_guest_info" => {
+            // Windows agents answer the info op with JSON; Linux agents refuse it, and get the shell script below
+            match store.agent_call(&name()?, "info", "", "", std::time::Duration::from_secs(60)) {
+                Ok((_, out, err)) => {
+                    let v: Value = serde_json::from_str(out.trim()).map_err(|e| format!("guest info: {e}: {err}{out}"))?;
+                    return Ok(serde_json::to_string_pretty(&v).unwrap());
+                }
+                Err(e) if !e.contains("unknown op") => return Err(e),
+                Err(_) => {}
+            }
             let sh = "([ -r /etc/os-release ] && . /etc/os-release; echo \"${PRETTY_NAME:-$(uname -s)}\"); uname -r; cat /proc/sys/kernel/hostname; cut -d' ' -f1 /proc/uptime; while read k v u; do case $k in MemTotal:|MemAvailable:) echo $v;; esac; done < /proc/meminfo; ip -4 -o addr show scope global 2>/dev/null | while read i d f a r; do echo ${a%/*}; done";
             let (code, out, err) = store.exec(&name()?, sh, std::time::Duration::from_secs(30))?;
             let l: Vec<&str> = out.lines().collect();

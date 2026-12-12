@@ -5,7 +5,7 @@ Regenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.
 
 ## `vm_list`
 
-List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints. Guest IPv4 addresses: ips (from the agent when connected, else DHCP leases of rhyper switches).
+List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints. Guest IPv4 addresses: ips (from the agent when connected, else DHCP leases of rhyper switches); agent_connected tells whether the guest agent has answered (after the first vm_exec or vm_guest_info).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -17,7 +17,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `agent` | boolean |  | Inject the rhyper guest agent so vm_exec works (needs kernel + initrd) |
+| `agent` | boolean |  | The rhyper guest agent, so vm_exec works: injected into the initrd for Linux direct boot (needs kernel + initrd); for disk-booted VMs COM2 is wired for an agent installed with vm_agent_install |
 | `auto_start` | boolean |  | Start when the rhyper daemon starts |
 | `auto_start_delay_s` | integer |  | Seconds to wait before this VM auto-starts |
 | `auto_stop_action` | `"turn_off"`, `"shut_down"` |  | When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk |
@@ -310,7 +310,7 @@ Delete a stopped VM's definition and logs. Disk files given at create time are k
 
 ## `vm_exec`
 
-Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key), or with user and password over SSH (Windows guests). Returns exit code, stdout and stderr.
+Run a command inside a running VM through the rhyper guest agent (commands are signed with the VM's agent key), or with user and password over SSH (Windows guests). Linux guests run it with /bin/sh, Windows guests with PowerShell (or cmd with shell: cmd). Returns exit code, stdout and stderr.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -318,18 +318,34 @@ Run a shell command inside a running VM through the rhyper guest agent (commands
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `password` | string |  | SSH password for user; used for this call only, never stored |
+| `shell` | `"powershell"`, `"cmd"` |  | Windows guests only; default powershell |
 | `ssh_port` | integer |  | SSH host port, if not a port_forwards entry to guest port 22 |
 | `timeout_s` | integer |  |  |
 | `user` | string |  | Run over SSH instead (Windows guests: OpenSSH Server, cmd.exe shell) as this user, through the VM's port forward to guest port 22 |
 
 ## `vm_guest_info`
 
-Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent.
+Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent. Windows guests also report ips and logged-on users.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_agent_install`
+
+Install the rhyper guest agent in a disk-booted Windows or Linux guest and set agent: true (COM2 becomes the agent channel; COM1 stays the console). media: build an ISO with the agent, the VM's public key and install.ps1 / install.sh, and attach it as a read-only DVD to the stopped VM; run the installer in the guest. ssh: copy and install over SSH through the VM's NAT port forward to guest port 22 (the VM must run; an administrator or a sudo-capable user). Credentials are used once and never stored.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `method` | `"media"`, `"ssh"` | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `os` | `"windows"`, `"linux"` | yes |  |
+| `ssh_key` | string |  | Path of a private key file on this host |
+| `ssh_password` | string |  | Secret; not stored |
+| `ssh_port` | integer |  | Host port; default: the port forward to guest port 22 |
+| `ssh_user` | string |  |  |
 
 ## `vm_serial`
 

@@ -59,16 +59,26 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   and other clients: `vm_list`, `vm_create`, `vm_start`, `vm_stop`, `vm_delete`, `vm_serial`; it
   relays to the daemon and starts it if needed, so VMs outlive any client. The desktop app uses the
   same daemon. VMs stop when the daemon stops (until rhyperd uses OpenVMM's RPC control).
-- **Guest agent** (`agent/`): a static Linux binary. `vm_create` with `agent: true` appends it, the
-  host public key and a `/dev/null` node to the VM's initrd and boots `rdinit=/rhyper/init`, which
-  starts the agent and then the distro's own init. The agent listens on the VM's second serial port
-  (OpenVMM `--com2`, on a 127.0.0.1 port) and runs only commands signed with the per-user host
-  Ed25519 key (`%LOCALAPPDATA%\rhyper\host_key`), with a strictly increasing counter against replay.
-  MCP `vm_exec` runs a shell command in the guest and returns exit code, stdout and stderr.
-  Build: `docker run --rm -v "<repo>/agent:/src" -w /src rust:1-alpine sh -c "apk add musl-dev && cargo build --release"`.
-  Windows guests: `vm_exec` with `user` and `password` runs the command over SSH (OpenSSH Server in
-  the guest, reached through a `port_forwards` entry to guest port 22; the password is used for that
-  call only, passed to the host's `ssh.exe` through `SSH_ASKPASS`, never stored).
+- **Guest agent** (`agent/`): a static Linux binary and a Windows service from the same crate. It
+  listens on the VM's second serial port (OpenVMM `--com2`, on a 127.0.0.1 port; COM1 stays the
+  console) and runs only commands signed with the VM's Ed25519 key (`<vm dir>\agent.key`,
+  DPAPI-protected; only the public half goes into the guest), with a strictly increasing counter
+  against replay. VMs created before per-VM keys keep using the per-user host key
+  (`%LOCALAPPDATA%\rhyper\host_key`). MCP `vm_exec` runs a command in the guest (`/bin/sh` on Linux,
+  PowerShell or `cmd` on Windows) and returns exit code, stdout and stderr.
+  - Linux direct boot: `vm_create` with `agent: true` appends the agent, the public key and a
+    `/dev/null` node to the VM's initrd and boots `rdinit=/rhyper/init`, which starts the agent and
+    then the distro's own init.
+  - Disk-installed Windows and Linux guests: `vm_agent_install` with method `media` attaches an ISO
+    (agent, `agent.pub`, `install.ps1` or `install.sh` + `rhyper-agent.service`) as a read-only DVD,
+    or with method `ssh` copies and installs it through the VM's port forward to guest port 22. The
+    Windows agent runs as the service "rhyper Guest Agent" (`rhyper-agent`, automatic, LocalSystem)
+    and reads `C:\ProgramData\rhyper\agent.pub`; the Linux one as `rhyper-agent.service` with
+    `/etc/rhyper/agent.pub`. Both key folders are writable by administrators/root only.
+  - Windows guests can also run `vm_exec` with `user` and `password` over SSH (OpenSSH Server in the
+    guest, reached through a `port_forwards` entry to guest port 22; the password is used for that call
+    only, passed to the host's `ssh.exe` through `SSH_ASKPASS`, never stored).
+  Build: see `CONTRIBUTING.md`.
 - **Screen control over MCP** (VMs with a `vnc_port`): `vm_screenshot` (PNG image content, downscaled
   to `max_width`, default 1280), `vm_type`, `vm_keys` (combos like `ctrl+alt+del`, `win+r`, `alt+f4`),
   `vm_mouse` (move, click, double, right, drag in screenshot pixels) and `vm_wait_screen` (until the
@@ -93,7 +103,8 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
 cd rhyperd; cargo test          # MCP end-to-end: create, boot Linux to a shell, VM survives the
                                 # MCP client, wrong token rejected, stop, delete; guest agent exec;
                                 # a second daemon as TLS node (impostor cert and wrong token refused)
-cd agent; cargo test            # (in rust:1-alpine) signature, tamper and replay checks
+cd agent; cargo test            # (in rust:1-alpine, and with --target x86_64-pc-windows-msvc)
+                                # signature, tamper and replay checks; PowerShell/cmd exec, info
 cd ui/src-tauri; cargo test     # parsers, UTF-8 terminal stream splitting
 ```
 
