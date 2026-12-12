@@ -67,6 +67,7 @@ fn health(store: &Store) -> Value {
         "warning": hyperv.then_some("The Hyper-V role (Microsoft-Hyper-V-Hypervisor, vmms) is enabled: Hyper-V and rhyper VMs share the hypervisor; Hyper-V's own VMs and settings are managed separately."),
         "openvmm": store.openvmm.display().to_string(),
         "openvmm_exists": store.openvmm.is_file(),
+        "memory": memory(),
     })
 }
 
@@ -102,6 +103,16 @@ fn set_settings(a: &Value) -> Result<String, String> {
     std::fs::create_dir_all(runtime_dir()).map_err(|e| e.to_string())?;
     std::fs::write(settings_file(), serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
     Ok(serde_json::to_string_pretty(&s).unwrap())
+}
+
+/// Host physical memory and commit charge in MB (null if Windows cannot say).
+fn memory() -> Value {
+    use windows_sys::Win32::System::SystemInformation::*;
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return Value::Null; }
+    let mb = |b: u64| b / (1024 * 1024);
+    json!({ "total_mb": mb(m.ullTotalPhys), "available_mb": mb(m.ullAvailPhys), "commit_limit_mb": mb(m.ullTotalPageFile), "committed_mb": mb(m.ullTotalPageFile - m.ullAvailPageFile) })
 }
 
 /// Available physical memory of the host, in MB.

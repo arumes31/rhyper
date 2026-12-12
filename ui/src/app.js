@@ -142,6 +142,8 @@ const VIEWS = {
 
 const NO_STACK = "(no stack)";
 const rhyper = (tool, args = {}) => invoke("rhyper_tool", { tool, args });
+// shell.js hooks: task() shows progress and a success/failure notification; without the shell it is the bare promise
+const task = (label, p, opts) => (window.rhyperUI?.task ? window.rhyperUI.task(label, p, opts) : p);
 let nodes = []; // other rhyper nodes (node_list)
 let adapters = []; // physical adapters for external switches (switch_list)
 const vmId = (name, node) => (node ? `rhyper:${node}:${name}` : `rhyper:${name}`);
@@ -276,6 +278,7 @@ function render() {
   renderSelection();
   renderDetails();
   $("status").textContent = V().status(rows);
+  window.rhyperUI?.onRender?.();
 }
 
 function select(id) { selected = id; render(); }
@@ -470,6 +473,7 @@ async function screenshot() {
     const blob = await new Promise((res) => d.rfb.toBlob(res, "image/png"));
     d.shot = await invoke("save_screenshot", { name: d.id.split(":").pop(), png: [...new Uint8Array(await blob.arrayBuffer())] });
     $("status").textContent = `Screenshot saved: ${d.shot}`;
+    window.rhyperUI?.notify?.("success", `Screenshot saved: ${d.shot}`);
   } catch (e) { showError(`Screenshot failed: ${e}`); }
 }
 
@@ -480,7 +484,7 @@ async function run(act) {
   if (act === "rmnode") {
     const n = currentNode().nodeName;
     if (!enabled("rmnode") || !confirm(`Remove node ${n} from this computer? Its VMs keep running there.`)) return;
-    try { await rhyper("node_remove", { name: n }); node = null; } catch (e) { showError(e); }
+    try { await task(`Remove node ${n}`, rhyper("node_remove", { name: n })); node = null; } catch (e) { showError(e); }
     return refresh();
   }
   const r = current();
@@ -492,11 +496,13 @@ async function run(act) {
   if (act === "settings") return openSettings(r).catch(showError);
   const ask = V().confirm?.[act];
   if (ask && !confirm(ask(r))) return;
+  // the delete commits only after the shell's Undo window (a toast) passes
+  if (act === "delete" && window.rhyperUI?.undoWindow && !(await window.rhyperUI.undoWindow(`Delete ${r.name}`))) return;
   busy = true;
   render();
   $("status").textContent = `${act} ${r.name}…`;
   try {
-    await V().act(r, act);
+    await task(`${act[0].toUpperCase()}${act.slice(1)} ${r.name}`, V().act(r, act));
     if (act === "delete") selected = null;
   } catch (e) {
     showError(e);
@@ -582,7 +588,7 @@ document.querySelectorAll(".rb[data-act]").forEach((b) => b.addEventListener("cl
 $("ctxmenu").addEventListener("click", (e) => { const a = e.target.dataset.act; if (a) run(a); });
 $("wsl-shutdown").addEventListener("click", async () => {
   if (!confirm("Shut down WSL? Every distribution stops, including Docker Desktop's engine.")) return;
-  try { await invoke("wsl_shutdown"); } catch (e) { showError(e); }
+  try { await task("Shut down WSL", invoke("wsl_shutdown")); } catch (e) { showError(e); }
   await refresh();
 });
 document.addEventListener("click", () => { $("ctxmenu").hidden = true; });
@@ -663,7 +669,7 @@ $("addnode-form").addEventListener("submit", async (e) => {
   const args = { name: f.name.trim(), address: f.address.trim(), fingerprint: f.fingerprint.replace(/[\s:]/g, ""), token: f.token.trim() };
   $("addnode-ok").disabled = true;
   try {
-    await rhyper("node_add", args);
+    await task(`Add node ${args.name}`, rhyper("node_add", args));
     $("addnode").close();
     node = `Node ${args.name}`;
     await refresh();
@@ -688,7 +694,7 @@ async function openCheckpoints(v) {
 async function cpRun(op, checkpoint) {
   $("cp-error").hidden = true;
   try {
-    await rhyper("vm_checkpoint", { ...vmArgs(cpVm), op, checkpoint });
+    await task(`Checkpoint ${op} ${checkpoint}: ${cpVm.name}`, rhyper("vm_checkpoint", { ...vmArgs(cpVm), op, checkpoint }));
   } catch (err) {
     $("cp-error").textContent = String(err);
     $("cp-error").hidden = false;
@@ -829,8 +835,13 @@ function openForm(name) {
 // Disk tools: disk_create, disk_convert, disk_info
 $("newdisk").addEventListener("click", () => openForm("newdisk"));
 $("convdisk").addEventListener("click", () => { $("convdisk-info").hidden = true; openForm("convdisk"); });
-formDialog("newdisk", (f) => rhyper("disk_create", { path: f.path.trim(), size_gb: +f.size_gb, format: f.format }));
-formDialog("convdisk", (f) => rhyper("disk_convert", { source: f.source.trim(), dest: f.dest.trim(), format: f.format }));
+formDialog("newdisk", (f) => task(`Create disk ${f.path.trim()}`, rhyper("disk_create", { path: f.path.trim(), size_gb: +f.size_gb, format: f.format })));
+// long-running: the dialog closes at once, progress and the result go to the status bar and notifications
+formDialog("convdisk", (f) => { task(`Convert ${f.source.trim()} to ${f.format}`, rhyper("disk_convert", { source: f.source.trim(), dest: f.dest.trim(), format: f.format })).catch(() => {}); });
+$("compactdisk").addEventListener("click", () => {
+  const p = prompt("Compact which disk? Full path of the disk file (its VM must be stopped):");
+  if (p?.trim()) task(`Compact ${p.trim()}`, rhyper("disk_compact", { path: p.trim() })).catch(() => {});
+});
 $("convdisk-inspect").addEventListener("click", async () => {
   const info = $("convdisk-info");
   try { info.textContent = await rhyper("disk_info", { path: $("convdisk-form").source.value.trim() }); } catch (err) { info.textContent = String(err); }
@@ -853,7 +864,7 @@ formDialog("newswitch", async (f) => {
   const args = { name: f.name.trim(), type: f.type };
   if (["internal", "nat"].includes(f.type) && f.subnet.trim()) args.subnet = f.subnet.trim();
   if (f.type === "external") args.adapter = f.adapter;
-  await rhyper("switch_create", args);
+  await task(`Create switch ${args.name}`, rhyper("switch_create", args));
   selected = args.name;
   await refresh();
 });
@@ -927,7 +938,7 @@ async function loadDetCheckpoints(r) {
 }
 async function detCp(r, args) {
   detError(null);
-  try { await rhyper("vm_checkpoint", { ...vmArgs(r), ...args }); } catch (e) { detError(e); }
+  try { await task(`Checkpoint ${args.op} ${args.checkpoint}: ${r.name}`, rhyper("vm_checkpoint", { ...vmArgs(r), ...args })); } catch (e) { detError(e); }
   await loadDetCheckpoints(r);
 }
 document.querySelectorAll("[data-det]").forEach((b) => b.addEventListener("click", () => { det.tab = b.dataset.det; if (det.tab === "cp") det.cps = null; detError(null); renderDetails(); }));

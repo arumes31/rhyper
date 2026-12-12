@@ -93,6 +93,14 @@ UI suites (drive the real app): see `ui/tests/README.md`.
 See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP tool and
 `docs/TROUBLESHOOTING.md` for common problems.
 
+- **App shell:** Light Graphite by default; the VIEW tab picks Light or Dark theme, an accent (Graphite, Blue,
+  Teal, Purple), a density (Compact, Normal, Comfortable), an icon navigation rail and a task panel, all saved.
+  The title bar has the ribbon tabs, a quick access toolbar (Start, Stop, Restart, Checkpoint of the selected
+  machine, and starred Favorites) and a search box (Ctrl+K). Breadcrumbs sit above the grid, and a health banner
+  warns when host memory is over 85% committed (`host_health` now reports `memory`) or checkpoints are older than
+  30 days. Every action shows progress in the status bar and ends in a toast and the notification center (the bell).
+  Delete waits 5 s with **Undo**. **Compact disk** runs `disk_compact`. A 5-step tour runs once on first start
+  (VIEW > Tour replays it).
 - **Disks:** differencing disks (`disk_create` with `parent`, qcow2 only; `disk_merge`). OpenVMM can't
   read the chain, so a VM given a child disk boots from a flattened fixed-VHD copy. In the app:
   **New disk** and **Convert disk**, with **Inspect source**. `disk_compact` (rewrite in place),
