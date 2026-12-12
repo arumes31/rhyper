@@ -17,6 +17,10 @@
     <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M7 9l3 3-3 3M12 15h5"/></symbol>
     <symbol id="i-default" viewBox="0 0 24 24"><path d="M12 3l2.6 5.6 6 .7-4.5 4.1 1.2 6-5.3-3-5.3 3 1.2-6L3.4 9.3l6-.7z"/></symbol>
     <symbol id="i-shutdown" viewBox="0 0 24 24"><path d="M12 3v8M6.3 6.3a8 8 0 1 0 11.4 0"/></symbol>
+    <symbol id="i-pane" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M9 4v16"/></symbol>
+    <symbol id="i-statusbar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M3 16h18"/></symbol>
+    <symbol id="i-net" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-4h12v4"/></symbol>
+    <symbol id="i-container" viewBox="0 0 24 24"><path d="M3 8l9-4 9 4-9 4zM3 8v8l9 4 9-4V8M12 12v8"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5"/></symbol>
     <symbol id="i-vm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 21h8M12 17v4"/></symbol>
     <symbol id="i-host" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="1"/><rect x="4" y="14" width="16" height="7" rx="1"/><path d="M8 6.5h.01M8 17.5h.01"/></symbol>
@@ -34,12 +38,29 @@
   </header>
 
   <div class="tabs" role="tablist">
-    <button role="tab" class="tab active" aria-selected="true">HOME</button>
-    <button role="tab" class="tab" aria-selected="false" disabled>VIEW</button>
+    <button role="tab" class="tab active" data-ribbon="home" aria-selected="true">HOME</button>
+    <button role="tab" class="tab" data-ribbon="view" aria-selected="false">VIEW</button>
     <button role="tab" class="tab ctx" id="ctx-tab" aria-selected="false" hidden>MACHINE</button>
   </div>
 
-  <div class="ribbon">
+  <div class="ribbon" id="ribbon-view" hidden>
+    <div class="group">
+      <div class="buttons">
+        <button class="rb toggle" id="toggle-pane" aria-pressed="true"><svg><use href="#i-pane"/></svg>Inventory<br>pane</button>
+        <button class="rb toggle" id="toggle-status" aria-pressed="true"><svg><use href="#i-statusbar"/></svg>Status<br>bar</button>
+      </div>
+      <div class="glabel">Layout</div>
+    </div>
+    <div class="group">
+      <div class="buttons">
+        <button class="rb toggle" id="toggle-auto" aria-pressed="true"><svg><use href="#i-refresh"/></svg>Auto<br>refresh</button>
+        <button class="rb" id="refresh-view"><svg><use href="#i-refresh"/></svg>Refresh<br>now</button>
+      </div>
+      <div class="glabel">Refresh</div>
+    </div>
+  </div>
+
+  <div class="ribbon" id="ribbon-home">
     <div class="group">
       <div class="buttons">
         <button class="rb" data-act="new" disabled><svg><use href="#i-new"/></svg>New<br>VM</button>
@@ -79,30 +100,23 @@
 
   <div class="body">
     <aside class="pane">
-      <div class="pane-title">INVENTORY</div>
+      <div class="pane-title" id="pane-title">INVENTORY</div>
       <ul class="tree" id="tree" role="tree"></ul>
       <nav class="sections">
-        <button class="section active">Machines</button>
-        <button class="section" disabled>Networks</button>
-        <button class="section" disabled>Docker</button>
-        <button class="section" disabled>Host</button>
+        <button class="section active" data-view="machines">Machines</button>
+        <button class="section" data-view="networks">Networks</button>
+        <button class="section" data-view="docker">Docker</button>
+        <button class="section" data-view="host">Host</button>
       </nav>
     </aside>
 
     <main class="content">
       <div class="search">
-        <input id="search" type="search" placeholder="Type in an object name to search for" aria-label="Search machines">
+        <input id="search" type="search" placeholder="Type in an object name to search for" aria-label="Search">
       </div>
       <p id="error" class="error" hidden></p>
       <table class="grid">
-        <thead><tr>
-          <th data-sort="name" aria-sort="ascending">NAME</th>
-          <th data-sort="state">STATE</th>
-          <th data-sort="kind">TYPE</th>
-          <th data-sort="version">VERSION</th>
-          <th data-sort="default">DEFAULT</th>
-          <th data-sort="protected">PROTECTED</th>
-        </tr></thead>
+        <thead><tr id="head"></tr></thead>
         <tbody id="rows"></tbody>
       </table>
     </main>

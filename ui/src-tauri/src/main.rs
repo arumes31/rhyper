@@ -103,6 +103,85 @@ async fn wsl_action(name: String, action: String) -> Result<(), String> {
     }
 }
 
+/// Runs a program hidden and returns stdout as UTF-8.
+fn run(program: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// `docker ps --format json` prints one JSON object per line.
+fn parse_json_lines(s: &str) -> Vec<serde_json::Value> {
+    s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+#[tauri::command]
+async fn docker_list() -> Result<Vec<serde_json::Value>, String> {
+    run("docker", &["ps", "-a", "--no-trunc", "--format", "json"]).map(|s| parse_json_lines(&s))
+}
+
+#[tauri::command]
+async fn docker_action(id: String, action: String) -> Result<(), String> {
+    if !matches!(action.as_str(), "start" | "stop" | "restart") {
+        return Err(format!("unknown action: {action}"));
+    }
+    // only act on ids docker itself reports
+    let known = parse_json_lines(&run("docker", &["ps", "-a", "--no-trunc", "--format", "json"])?)
+        .iter()
+        .any(|c| c["ID"].as_str() == Some(id.as_str()));
+    if !known {
+        return Err(format!("unknown container: {id}"));
+    }
+    run("docker", &[action.as_str(), id.as_str()]).map(drop)
+}
+
+/// Fixed PowerShell scripts only; nothing from the UI is interpolated.
+fn ps_json(script: &str) -> Result<serde_json::Value, String> {
+    let out = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])?;
+    serde_json::from_str(&out).map_err(|e| format!("bad JSON from PowerShell: {e}"))
+}
+
+#[tauri::command]
+async fn networks() -> Result<serde_json::Value, String> {
+    ps_json(r#"
+$ip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue
+@{
+  adapters = @(Get-NetAdapter -IncludeHidden:$false | Sort-Object Name | ForEach-Object {
+    $a = $_
+    [pscustomobject]@{ Name = $a.Name; Description = $a.InterfaceDescription; Status = "$($a.Status)"; Mac = $a.MacAddress
+      Speed = $a.LinkSpeed; IPv4 = (($ip | Where-Object InterfaceIndex -eq $a.ifIndex | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" }) -join ', ') } })
+  nats = @(Get-NetNat -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Prefix = $_.InternalIPInterfaceAddressPrefix; Active = $_.Active } })
+} | ConvertTo-Json -Depth 4 -Compress
+"#)
+}
+
+#[tauri::command]
+async fn host_info() -> Result<serde_json::Value, String> {
+    let mut info = ps_json(r#"
+$cs = Get-CimInstance Win32_ComputerSystem; $os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+[ordered]@{
+  'Computer' = $cs.Name; 'Model' = $cs.Model
+  'Operating system' = "$($os.Caption) $($os.Version)"
+  'Processor' = $cpu.Name.Trim(); 'Cores / logical' = "$($cpu.NumberOfCores) / $($cs.NumberOfLogicalProcessors)"
+  'Memory' = '{0:N1} GB free of {1:N1} GB' -f ($os.FreePhysicalMemory/1MB), ($cs.TotalPhysicalMemory/1GB)
+  'Hypervisor running' = $cs.HypervisorPresent
+  'Uptime' = ((Get-Date) - $os.LastBootUpTime).ToString('d\.hh\:mm')
+} | ConvertTo-Json -Compress
+"#)?;
+    let first_line = |r: Result<String, String>| r.ok().and_then(|s| s.lines().next().map(|l| l.trim().to_string())).unwrap_or_else(|| "not available".into());
+    let wsl_version = wsl(&["--version"]).map(|s| s.lines().next().unwrap_or("").trim().to_string()).unwrap_or_else(|_| "not available".into());
+    info["WSL"] = wsl_version.into();
+    info["Docker engine"] = first_line(run("docker", &["version", "--format", "{{.Server.Version}}"])).into();
+    Ok(info)
+}
+
 #[tauri::command]
 async fn wsl_shutdown() -> Result<(), String> {
     wsl(&["--shutdown"]).map(drop)
@@ -110,7 +189,20 @@ async fn wsl_shutdown() -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![list_vms, wsl_action, wsl_shutdown])
+        .setup(|app| {
+            let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?;
+            // Debug builds only: RHYPER_DEVTOOLS_PORT opens a local CDP port for UI tests (Tauri ignores WebView2's env var).
+            #[cfg(debug_assertions)]
+            let builder = match std::env::var("RHYPER_DEVTOOLS_PORT") {
+                Ok(port) if port.parse::<u16>().is_ok() => builder.additional_browser_args(&format!(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"
+                )),
+                _ => builder,
+            };
+            builder.build()?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![list_vms, wsl_action, wsl_shutdown, docker_list, docker_action, networks, host_info])
         .run(tauri::generate_context!())
         .expect("error while running rhyper");
 }
@@ -118,6 +210,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_docker_json_lines() {
+        let rows = parse_json_lines("{\"ID\":\"abc\",\"State\":\"running\"}\n\n{\"ID\":\"def\"}\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["State"], "running");
+    }
 
     #[test]
     fn parses_wsl_list() {
