@@ -27,6 +27,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
 | `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `disk` | string |  |  |
+| `disk_size_gb` | integer |  | Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
 | `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
@@ -54,6 +55,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
 | `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
 | `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `template` | string |  | Clone this stopped VM's disk into the new VM's folder as a fixed VHD (firmware boot, no disk or kernel given); settings are not copied |
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |

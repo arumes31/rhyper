@@ -14,6 +14,7 @@ node ../tests/uitest-vms.mjs     # rhyper VMs: New VM dialog, serial console, po
 node ../tests/uitest-views.mjs   # views, ribbon, stacks, CPU/memory, logs, container shell, clipboard
 node ../tests/uitest.mjs         # WSL actions on a throwaway distro "rhyper-test"
 node ../tests/uitest-console.mjs # graphical console: UEFI VM with a VNC port, screenshot, scale, fullscreen, Ctrl+Alt+Del
+node ../tests/uitest-dialogs.mjs # New VM wizard (ISO, disk, kernel, template) and every Settings section; RHYPER_ISO, SHOT_DIR, RHYPER_RUNTIME
 ```
 
 - `uitest-vms.mjs` boots OpenVMM's test kernel (`cargo xflowey restore-packages` in the OpenVMM tree).

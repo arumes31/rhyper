@@ -40,7 +40,10 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   with HOME/VIEW tabs, inventory tree, searchable/sortable grid, context menu, status bar.
   - **Machines**: WSL distros with state, version, default; start, stop, restart, set default,
     inline terminal, shut down WSL. Every WSL distro is protected: rhyper never deletes one.
-    rhyper VMs (OpenVMM): New VM dialog (Linux kernel or UEFI disk boot, CPUs, memory), start,
+    rhyper VMs (OpenVMM): New VM wizard (name and node, install from an ISO, an existing disk, a Linux kernel
+    or a template VM; OS detection from the ISO name with recommended firmware and sizes; recently used ISOs;
+    firmware, CPU and memory, disk, network, summary), Hyper-V style Settings (hardware tree, changed fields
+    marked, Revert/Apply/OK), start,
     turn off, restart, delete, serial console docked in the app. Graphical console for running local
     VMs with a VNC port: noVNC 1.7.0 (vendored in ui/src/vendor/novnc) over a one-shot WebSocket-to-TCP
     bridge on 127.0.0.1, with Ctrl+Alt+Del, screenshot to PNG (Pictures\rhyper), scale to fit and fullscreen. Actions never interleave.
@@ -147,8 +150,7 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 - [x] Connect to remote rhyper hosts (nodes over pinned TLS)
 
 **VM lifecycle**
-- [x] New VM dialog: firmware (Linux direct / UEFI), CPUs, memory, existing disk
-- [ ] New VM: networking, new disk, ISO install
+- [x] New VM wizard: firmware (Linux direct / UEFI / BIOS), CPUs, memory, existing disk, networking, new disk, ISO install, clone from a template VM (`vm_create` `template`)
 - [x] Start, Turn off, Restart
 - [x] Shut down (guest, through the agent)
 - [x] Pause/Resume

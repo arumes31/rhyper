@@ -100,7 +100,7 @@ try {
   const iso = join(dir, "installer.iso");
   writeFileSync(iso, Buffer.alloc(1 << 20));
   const ISO_VM = "uitest-iso";
-  await js(`document.querySelector('.rb[data-act=new]')?.click() ?? openNewVm()`);
+  await js(`document.querySelector('.rb[data-act=new]')?.click() ?? rhyperUI.openNewVm()`);
   await until(`document.getElementById('newvm').open`, 5000);
   check("New VM offers Install from ISO", await js(`!!document.querySelector('#newvm input[name=boot][value=iso]')`));
   await js(`{ const f = document.getElementById('newvm-form'); f.name.value = '${ISO_VM}'; f.querySelector('input[name=boot][value=iso]').click();

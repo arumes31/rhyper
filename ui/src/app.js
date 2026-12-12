@@ -474,7 +474,7 @@ async function screenshot() {
 }
 
 async function run(act) {
-  if (act === "new") return enabled("new") && openNewVm();
+  if (act === "new") return enabled("new") && window.rhyperUI.openNewVm();
   if (act === "addnode") return enabled("addnode") && openAddNode();
   if (act === "newswitch") return enabled("newswitch") && openNewSwitch();
   if (act === "rmnode") {
@@ -489,7 +489,7 @@ async function run(act) {
   if (act === "terminal") return openTerminal(r);
   if (act === "console") return openConsole(r);
   if (act === "checkpoint") return openCheckpoints(r);
-  if (act === "settings") return openSettings(r).catch(showError);
+  if (act === "settings") return window.rhyperUI.openSettings(r).catch(showError);
   const ask = V().confirm?.[act];
   if (ask && !confirm(ask(r))) return;
   busy = true;
@@ -588,59 +588,6 @@ $("wsl-shutdown").addEventListener("click", async () => {
 document.addEventListener("click", () => { $("ctxmenu").hidden = true; });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("ctxmenu").hidden = true; });
 
-// New VM dialog
-function openNewVm() {
-  $("newvm-form").reset();
-  const sel = $("newvm-form").node;
-  sel.replaceChildren(el("option", { value: "", textContent: "This computer" }),
-    ...nodes.filter((n) => n.online).map((n) => el("option", { value: n.name, textContent: `Node ${n.name}` })));
-  sel.value = currentNode().nodeName && nodes.find((n) => n.name === currentNode().nodeName)?.online ? currentNode().nodeName : "";
-  $("newvm-error").hidden = true;
-  syncBoot();
-  $("newvm").showModal();
-}
-function syncBoot() {
-  const mode = $("newvm-form").boot.value;
-  document.querySelectorAll("#newvm [data-boot]").forEach((d) => { d.hidden = !d.dataset.boot.split(" ").includes(mode); });
-}
-$("newvm-form").addEventListener("change", (e) => {
-  if (e.target.name === "boot" || e.target.name === "firmware") syncBoot();
-});
-$("newvm-cancel").addEventListener("click", () => $("newvm").close());
-$("newvm-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const f = Object.fromEntries(new FormData(e.target));
-  const args = { name: f.name.trim(), cpus: +f.cpus, memory_mb: +f.memory_mb };
-  if (f.node) args.node = f.node;
-  if (f.boot === "kernel") {
-    Object.assign(args, { kernel: f.kernel.trim() });
-    if (f.initrd.trim()) args.initrd = f.initrd.trim();
-    if (f.cmdline.trim()) args.cmdline = f.cmdline.trim();
-    if (f.agent) args.agent = true;
-  } else {
-    if (f.firmware) args.firmware = f.firmware;
-    if (f.boot === "iso") {
-      Object.assign(args, { disk_size_gb: +f.disk_size_gb, drives: [{ path: f.iso.trim(), dvd: true, read_only: true }], network: !!f.network, boot_order: ["optical", "hdd"] });
-      if (f.firmware !== "bios") delete args.boot_order;
-      args.vnc_port = 20000 + Math.floor(Math.random() * 10000); // a graphical console to follow the installer
-    } else args.disk = f.disk.trim();
-  }
-  $("newvm-create").disabled = true;
-  try {
-    await rhyper("vm_create", args);
-    if (f.start) await rhyper("vm_start", vmArgs(args));
-    $("newvm").close();
-    selected = vmId(args.name, args.node);
-    await refresh();
-    if (f.start && args.vnc_port && !args.node) { const r = rows.find((x) => x.id === selected); if (r) openConsole(r); }
-  } catch (err) {
-    $("newvm-error").textContent = String(err);
-    $("newvm-error").hidden = false;
-  } finally {
-    $("newvm-create").disabled = false;
-  }
-});
-
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 $("win-min").addEventListener("click", () => appWindow.minimize());
 $("win-max").addEventListener("click", () => appWindow.toggleMaximize());
@@ -711,95 +658,6 @@ $("cp-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   await cpRun("create", e.target.cp.value.trim());
   if ($("cp-error").hidden) e.target.reset();
-});
-
-// VM settings dialog (Hyper-V's Settings): every field maps to vm_configure
-let setVm = null;
-function driveRow(d = { path: "", dvd: false, read_only: false }) {
-  const path = el("input", { type: "text", value: d.path, placeholder: "C:\\path\\disk.vhd or .iso", required: true });
-  path.dataset.k = "path";
-  const dvd = el("input", { type: "checkbox", checked: d.dvd }); dvd.dataset.k = "dvd";
-  const ro = el("input", { type: "checkbox", checked: d.read_only }); ro.dataset.k = "read_only";
-  const rm = el("button", { type: "button", textContent: "Remove" });
-  const li = el("li", {}, [path, el("label", { className: "inline" }, [dvd, " DVD"]), el("label", { className: "inline" }, [ro, " Read-only"]), rm]);
-  rm.onclick = () => li.remove();
-  // a DVD is always read-only
-  dvd.onchange = () => { ro.disabled = dvd.checked; };
-  dvd.onchange();
-  return li;
-}
-// Port forward "proto:[host_addr]:host_port-[guest_addr]:guest_port" (OpenVMM's hostfwd) as an editable row
-function fwdRow(text = "tcp::-:") {
-  const m = /^(tcp|udp):(.*):(\d*)-(.*):(\d*)$/.exec(text) || [, "tcp", "", "", "", ""];
-  const proto = el("select", {}, ["tcp", "udp"].map((p) => el("option", { value: p, textContent: p.toUpperCase() })));
-  proto.value = m[1]; proto.dataset.k = "proto";
-  const addr = el("input", { type: "text", value: m[2], placeholder: "any address" }); addr.dataset.k = "addr";
-  const host = el("input", { type: "number", min: 1, max: 65535, value: m[3], required: true, placeholder: "2222" }); host.dataset.k = "host";
-  const guest = el("input", { type: "number", min: 1, max: 65535, value: m[5], required: true, placeholder: "22" }); guest.dataset.k = "guest";
-  const rm = el("button", { type: "button", textContent: "Remove" });
-  const li = el("li", {}, [proto, addr, el("span", { className: "inline", textContent: "port" }), host, el("span", { className: "inline", textContent: "to guest port" }), guest, rm]);
-  li.dataset.guestAddr = m[4];
-  rm.onclick = () => li.remove();
-  return li;
-}
-const fwdText = (li) => { const v = (k) => li.querySelector(`[data-k=${k}]`).value.trim(); return `${v("proto")}:${v("addr")}:${v("host")}-${li.dataset.guestAddr}:${v("guest")}`; };
-async function openSettings(v) {
-  setVm = v;
-  const c = v.cfg, f = $("vmset-form");
-  f.reset();
-  $("vmset-title").textContent = `Settings: ${v.name}`;
-  $("vmset-error").hidden = true;
-  $("vmset-running").hidden = !v.running;
-  $("vmset-save").disabled = v.running;
-  f.cpus.value = c.cpus; f.memory_mb.value = c.memory_mb;
-  for (const k of ["nested_virt", "secure_boot", "tpm", "network", "auto_start"]) f[k].checked = !!c[k];
-  for (const k of ["firmware", "secure_boot_template", "mac", "on_guest_reset", "notes"]) f[k].value = c[k] ?? "";
-  f.boot_order.value = (c.boot_order || []).join(",");
-  $("vmset-fwd").replaceChildren(...(c.port_forwards || []).map(fwdRow));
-  f.vnc_port.value = c.vnc_port ?? "";
-  // firmware applies to disk-booted VMs; Linux direct boot has none
-  document.querySelector("#vmset [data-fw]").hidden = !!c.kernel;
-  $("vmset-drives").replaceChildren(...(c.drives || []).map(driveRow));
-  const fillSwitches = (sw) => {
-    if (c.switch && !sw.includes(c.switch)) sw.push(c.switch); // keep the current switch even if it is gone, so Save does not drop it
-    f.switch.replaceChildren(el("option", { value: "", textContent: "None" }), ...sw.map((n) => el("option", { value: n, textContent: n })));
-    f.switch.value = c.switch ?? "";
-  };
-  fillSwitches([]);
-  $("vmset").showModal();
-  const sw = JSON.parse(await rhyper("switch_list", v.node ? { node: v.node } : {})).switches.map((x) => x.switch.name);
-  if (setVm === v && f.switch.value === (c.switch ?? "")) fillSwitches(sw); // not if the user already changed it
-}
-$("vmset-add-drive").addEventListener("click", () => $("vmset-drives").append(driveRow()));
-$("vmset-add-fwd").addEventListener("click", () => $("vmset-fwd").append(fwdRow()));
-$("vmset-cancel").addEventListener("click", () => $("vmset").close());
-$("vmset-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const f = e.target;
-  const list = (s, sep) => s.split(sep).map((x) => x.trim()).filter(Boolean);
-  const args = {
-    ...vmArgs(setVm), cpus: +f.cpus.value, memory_mb: +f.memory_mb.value,
-    nested_virt: f.nested_virt.checked, network: f.network.checked, switch: f.switch.value, auto_start: f.auto_start.checked,
-    mac: f.mac.value.trim(), port_forwards: [...document.querySelectorAll("#vmset-fwd li")].map(fwdText), notes: f.notes.value, on_guest_reset: f.on_guest_reset.value,
-    vnc_port: f.vnc_port.value ? +f.vnc_port.value : null,
-    drives: [...document.querySelectorAll("#vmset-drives li")].map((li) => ({
-      path: li.querySelector("[data-k=path]").value.trim(), dvd: li.querySelector("[data-k=dvd]").checked, read_only: li.querySelector("[data-k=read_only]").checked,
-    })),
-  };
-  if (!setVm.cfg.kernel) Object.assign(args, {
-    firmware: f.firmware.value, secure_boot: f.secure_boot.checked, secure_boot_template: f.secure_boot_template.value, tpm: f.tpm.checked, boot_order: list(f.boot_order.value, ","),
-  });
-  $("vmset-save").disabled = true;
-  try {
-    await rhyper("vm_configure", args);
-    $("vmset").close();
-    await refresh();
-  } catch (err) {
-    $("vmset-error").textContent = String(err);
-    $("vmset-error").hidden = false;
-  } finally {
-    $("vmset-save").disabled = setVm.running;
-  }
 });
 
 // Simple form dialogs (<name>-dlg/-form/-ok/-cancel/-error): submit runs fn(values), errors stay in the dialog.

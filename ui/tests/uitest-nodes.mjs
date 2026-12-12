@@ -26,7 +26,7 @@ const row = (n) => `[...document.querySelectorAll('#rows tr')].find(r => r.cells
 const cell = (n, i) => js(`${row(n)}?.cells[${i}].textContent`);
 const btn = (a) => js(`document.querySelector('.rb[data-act="${a}"]').disabled`);
 const fill = (fields) => js(`(() => { const f = document.getElementById('newvm-form'); for (const [k, v] of Object.entries(${JSON.stringify(fields)})) { if (f[k].type === 'checkbox') f[k].checked = v; else if (f[k] instanceof RadioNodeList) { f[k].value = v; [...f[k]].find(r => r.checked).dispatchEvent(new Event('change', { bubbles: true })); } else f[k].value = v; } })()`);
-const submit = () => js(`document.getElementById('newvm-form').requestSubmit()`);
+const submit = () => js(`document.getElementById('newvm-create').click()`); // validates every wizard step, then creates
 const dialogOpen = () => js(`document.getElementById('newvm').open`);
 const confirmYes = () => js(`window.confirm = () => true`);
 
@@ -69,7 +69,7 @@ try {
   // New VM on the node (dialog defaults to the selected node)
   await js(`document.querySelector('.rb[data-act=new]').click()`);
   check("New VM dialog offers the node and preselects it", await js(`document.getElementById('newvm-form').node.value === 'n1'`));
-  await fill({ name: VM, memory_mb: 512, kernel: `${PKG}\\vmlinux`, initrd: `${PKG}\\initrd`, start: true });
+  await fill({ boot: "kernel", name: VM, memory_mb: 512, kernel: `${PKG}\\vmlinux`, initrd: `${PKG}\\initrd`, start: true });
   await submit();
   check("VM created on the node", await until(async () => !(await dialogOpen()), 30000), await js(`document.getElementById('newvm-error').textContent`));
   check("listed with NODE n1, running", await until(async () => (await cell(VM, 3)) === "n1" && (await cell(VM, 1)) === "Running", 30000));
