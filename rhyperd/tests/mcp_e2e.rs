@@ -165,6 +165,12 @@ fn guest_agent_exec_over_mcp() {
     let (t, err) = m.tool("vm_create", json!({ "name": "ag", "memory_mb": 512, "kernel": k, "initrd": i, "agent": true }));
     assert!(!err, "{t}");
     assert!(home.join("vms").join("ag").join("initrd.rhyper").exists());
+    assert!(home.join("vms").join("ag").join("agent.key").exists(), "per-VM agent key");
+    // disk-booted VMs take the agent on COM2 (installed in the guest), so COM2 cannot be the UEFI console
+    let (t, err) = m.tool("vm_create", json!({ "name": "fw", "disk_size_gb": 1, "agent": true }));
+    assert!(!err && home.join("vms").join("fw").join("agent.key").exists(), "{t}");
+    assert!(m.tool("vm_create", json!({ "name": "fw2", "disk_size_gb": 1, "agent": true, "uefi_console": "com2" })).0.contains("COM2"));
+    assert!(m.tool("vm_agent_install", json!({ "name": "ag", "os": "linux", "method": "media" })).0.contains("vm_create agent: true"));
     assert!(!m.tool("vm_create", json!({ "name": "plain", "memory_mb": 512, "kernel": k, "initrd": i })).1);
 
     assert!(m.tool("vm_exec", json!({ "name": "ag", "command": "true" })).0.contains("not running"));
@@ -924,4 +930,44 @@ fn windows_install_media() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!m.tool("vm_delete", json!({ "name": "w" })).1);
     assert!(!Path::new(&media).exists(), "the media goes with the VM");
+/// A disk-installed (UEFI-booted) Linux guest: an Ubuntu cloud image (RHYPER_TEST_LINUX_DISK, e.g.
+/// noble-server-cloudimg-amd64.img) with a cloud-init seed; vm_agent_install over SSH, then vm_exec over COM2.
+#[test]
+fn agent_install_in_disk_linux_guest() {
+    let Ok(img) = std::env::var("RHYPER_TEST_LINUX_DISK") else { eprintln!("skipped: set RHYPER_TEST_LINUX_DISK"); return };
+    if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-diskagent-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    std::fs::create_dir_all(&home).unwrap();
+    let seed = home.join("seed.iso");
+    let user_data = "#cloud-config\npassword: rhyper-test\nchpasswd: { expire: false }\nssh_pwauth: true\n";
+    rhyperd::agent_media::build_iso(&[("user-data".into(), user_data.into()), ("meta-data".into(), b"instance-id: rhyper-dl\n".to_vec())], &seed, "cidata").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut m = Mcp::start(&home);
+    let (t, err) = m.tool("vm_create", json!({ "name": "dl", "cpus": 2, "memory_mb": 4096, "disk": img, "agent": true, "network": true,
+        "port_forwards": [format!("tcp::{port}-:22")], "drives": [{ "path": seed, "dvd": true, "read_only": true }] }));
+    assert!(!err, "{t}");
+    assert!(home.join("vms").join("dl").join("agent.key").exists(), "per-VM key");
+    let (t, err) = m.tool("vm_start", json!({ "name": "dl", "force": true }));
+    assert!(!err, "{t}");
+    // cloud-init sets the password on first boot; retry until SSH takes it
+    let end = Instant::now() + Duration::from_secs(600);
+    let (t, err) = loop {
+        let r = m.tool("vm_agent_install", json!({ "name": "dl", "os": "linux", "method": "ssh", "ssh_user": "ubuntu", "ssh_password": "rhyper-test" }));
+        if !r.1 || Instant::now() > end { break r; }
+        std::thread::sleep(Duration::from_secs(10));
+    };
+    assert!(!err && t.contains("it answers"), "{t}\n{}", m.tool("vm_serial", json!({ "name": "dl", "lines": 40 })).0);
+    assert!(!std::fs::read_to_string(home.join("vms").join("dl").join("vm.json")).unwrap().contains("rhyper-test"), "password not stored");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "dl", "command": "cat /proc/cmdline; id -u; systemctl is-active rhyper-agent" }));
+    let r: Value = serde_json::from_str(&t).unwrap_or_else(|_| panic!("{t}"));
+    let out = r["stdout"].as_str().unwrap();
+    assert!(!err && !out.contains("rdinit=/rhyper/init") && out.contains("\n0\nactive"), "{out}");
+    let (t, err) = m.tool("vm_guest_info", json!({ "name": "dl" }));
+    assert!(!err && t.contains("Ubuntu"), "{t}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l.as_array().unwrap().iter().find(|v| v["vm"]["name"] == "dl").unwrap()["agent_connected"], true);
+    // the serial console stays on COM1
+    assert!(m.tool("vm_serial", json!({ "name": "dl", "lines": 400 })).0.contains("Ubuntu"));
+    assert!(!m.tool("vm_stop", json!({ "name": "dl" })).1);
 }

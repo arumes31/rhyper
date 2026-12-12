@@ -1,4 +1,4 @@
-//! Host side of the guest agent: the per-user host key, initrd injection, and signed exec.
+//! Host side of the guest agent: the per-VM keys, initrd injection, and signed exec.
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
@@ -19,6 +19,29 @@ pub fn host_key() -> Result<SigningKey, String> {
     std::fs::create_dir_all(crate::daemon::runtime_dir()).map_err(|e| e.to_string())?;
     crate::secret::write(&path, &seed)?;
     Ok(SigningKey::from_bytes(&seed))
+}
+
+/// The VM's agent key: 32-byte Ed25519 seed in `<vm dir>\agent.key` (DPAPI-protected); its public half goes into the guest.
+/// With `create`, made when missing; otherwise a VM without one (created before per-VM keys) uses the per-user host key.
+pub fn vm_key(vm_dir: &Path, create: bool) -> Result<SigningKey, String> {
+    let path = vm_dir.join("agent.key");
+    if let Ok(b) = crate::secret::read(&path) {
+        let seed: [u8; 32] = b.try_into().map_err(|_| format!("{} is corrupt", path.display()))?;
+        return Ok(SigningKey::from_bytes(&seed));
+    }
+    if !create { return host_key(); }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(vm_dir).map_err(|e| e.to_string())?;
+    crate::secret::write(&path, &seed)?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// The Windows guest agent (built with `--target x86_64-pc-windows-msvc`).
+pub fn agent_binary_windows() -> PathBuf {
+    std::env::var_os("RHYPER_AGENT_WINDOWS").map(Into::into).unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/x86_64-pc-windows-msvc/release/rhyper-agent.exe")
+    })
 }
 
 pub fn agent_binary() -> PathBuf {
@@ -54,11 +77,11 @@ fn cpio(entries: &[(&str, u32, &[u8], (u32, u32))]) -> Vec<u8> {
 // Runs before /dev is mounted; busybox sh opens /dev/null for a background job, so the archive ships that node.
 const INIT: &str = "#!/bin/sh\n# rhyper: start the guest agent, then the distro's own init.\n/rhyper/agent /dev/ttyS1 /rhyper/host.pub &\nexec /init \"$@\"\n";
 
-/// The original initrd plus an appended archive with the agent, its init hook and the host public key.
+/// The original initrd plus an appended archive with the agent, its init hook and the VM's public key.
 /// Boot it with `rdinit=/rhyper/init`.
-pub fn build_initrd(original: &Path, out: &Path) -> Result<(), String> {
+pub fn build_initrd(original: &Path, out: &Path, key: &SigningKey) -> Result<(), String> {
     let agent = std::fs::read(agent_binary()).map_err(|e| format!("guest agent not found at {}: {e}", agent_binary().display()))?;
-    let pubkey = host_key()?.verifying_key().to_bytes();
+    let pubkey = key.verifying_key().to_bytes();
     let mut data = std::fs::read(original).map_err(|e| format!("{}: {e}", original.display()))?;
     while data.len() % 4 != 0 { data.push(0); } // archives must start 4-byte aligned
     data.extend(cpio(&[
@@ -83,12 +106,13 @@ pub fn free_port() -> Result<u16, String> {
 pub struct AgentConn {
     stream: BufReader<TcpStream>,
     last: u64,
+    key: SigningKey,
 }
 
 impl AgentConn {
-    pub fn connect(port: u16) -> Result<AgentConn, String> {
+    pub fn connect(port: u16, key: SigningKey) -> Result<AgentConn, String> {
         let s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("agent serial port: {e}"))?;
-        Ok(AgentConn { stream: BufReader::new(s), last: 0 })
+        Ok(AgentConn { stream: BufReader::new(s), last: 0, key })
     }
 
     fn next_n(&mut self) -> u64 {
@@ -99,9 +123,16 @@ impl AgentConn {
 
     /// Sends one signed request and waits for its reply (other lines are skipped).
     fn request(&mut self, op: &str, sh: &str, timeout: Duration) -> Result<Value, String> {
+        self.request_in(op, sh, "", timeout)
+    }
+
+    /// `shell`: "" for the guest's default shell, or "cmd" (Windows guests).
+    fn request_in(&mut self, op: &str, sh: &str, shell: &str, timeout: Duration) -> Result<Value, String> {
         let n = self.next_n();
-        let msg = json!({ "n": n, "op": op, "sh": sh }).to_string();
-        let sig: String = host_key()?.sign(msg.as_bytes()).to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let mut msg = json!({ "n": n, "op": op, "sh": sh });
+        if !shell.is_empty() { msg["shell"] = shell.into(); }
+        let msg = msg.to_string();
+        let sig: String = self.key.sign(msg.as_bytes()).to_bytes().iter().map(|b| format!("{b:02x}")).collect();
         let s = self.stream.get_mut();
         writeln!(s, "{}", json!({ "msg": msg, "sig": sig })).map_err(|e| e.to_string())?;
         let end = Instant::now() + timeout;
@@ -138,7 +169,12 @@ impl AgentConn {
     }
 
     pub fn exec(&mut self, sh: &str, timeout: Duration) -> Result<(i64, String, String), String> {
-        let v = self.request("exec", sh, timeout)?;
+        self.call("exec", sh, "", timeout)
+    }
+
+    /// One op (exec, info...); errors when the agent refuses it, e.g. "guest agent: unknown op info".
+    pub fn call(&mut self, op: &str, sh: &str, shell: &str, timeout: Duration) -> Result<(i64, String, String), String> {
+        let v = self.request_in(op, sh, shell, timeout)?;
         if v["ok"] != true { return Err(format!("guest agent: {}", v["err"].as_str().unwrap_or("exec failed"))); }
         Ok((v["code"].as_i64().unwrap_or(-1), v["out"].as_str().unwrap_or("").into(), v["err"].as_str().unwrap_or("").into()))
     }

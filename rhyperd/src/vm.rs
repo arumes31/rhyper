@@ -106,7 +106,8 @@ pub struct VmConfig {
     pub disk: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
-    /// Inject the rhyper guest agent (Linux direct boot with an initrd).
+    /// The rhyper guest agent: injected into the initrd for Linux direct boot; for firmware-booted
+    /// guests installed in the guest (vm_agent_install). Either way it talks on COM2.
     #[serde(default)]
     pub agent: bool,
     #[serde(flatten)]
@@ -337,9 +338,10 @@ impl Store {
         vm.settings.validate(vm.kernel.is_some())?;
         if vm.settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         self.mac_unique(&vm.name, &vm.settings.mac)?;
-        if vm.agent && vm.initrd.is_none() {
-            return Err("agent needs Linux direct boot with an initrd".into());
+        if vm.agent && vm.kernel.is_some() && vm.initrd.is_none() {
+            return Err("agent with Linux direct boot needs an initrd".into());
         }
+        if vm.agent && vm.settings.uefi_console == "com2" { return Err("the guest agent uses COM2: pick another uefi_console".into()); }
         let name = vm.name.clone();
         let original = vm.initrd.clone();
         let mut vm = vm;
@@ -356,7 +358,11 @@ impl Store {
         }
         self.save(&VmConfig { pid: None, ..vm.clone() })?;
         if vm.agent {
-            if let Err(e) = crate::agent::build_initrd(Path::new(original.as_deref().unwrap()), &self.agent_initrd(&name)) {
+            let r = crate::agent::vm_key(&self.dir(&name), true).and_then(|key| match &vm.kernel {
+                Some(_) => crate::agent::build_initrd(Path::new(original.as_deref().unwrap()), &self.agent_initrd(&name), &key),
+                None => Ok(()),
+            });
+            if let Err(e) = r {
                 let _ = fs::remove_dir_all(self.dir(&name));
                 return Err(e);
             }
@@ -459,6 +465,12 @@ impl Store {
     pub fn guest_ips(&self, vm: &VmConfig) -> Vec<String> {
         let connected = vm.agent && AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).get(&vm.name).is_some_and(|e| e.1.is_some());
         if connected {
+            // Windows guests: the agent's info op; Linux agents refuse it at once
+            if let Ok((0, out, _)) = self.agent_call(&vm.name, "info", "", "", std::time::Duration::from_secs(10)) {
+                let ips: Vec<String> = serde_json::from_str::<serde_json::Value>(&out).ok().and_then(|v| v["ips"].as_array().cloned()).unwrap_or_default()
+                    .iter().filter_map(|i| i.as_str().map(str::to_string)).collect();
+                if !ips.is_empty() { return ips; }
+            }
             if let Ok((0, out, _)) = self.exec(&vm.name, "ip -4 -o addr show scope global", std::time::Duration::from_secs(3)) {
                 let ips: Vec<String> = out.split_whitespace().skip_while(|w| *w != "inet").filter_map(|w| w.split_once('/').map(|(ip, _)| ip.to_string())).collect();
                 if !ips.is_empty() { return ips; }
@@ -512,6 +524,7 @@ impl Store {
         if running(name) { return Err(format!("{name} is running; stop it first")); }
         settings.validate(vm.kernel.is_some())?;
         if settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
+        if vm.agent && settings.uefi_console == "com2" { return Err("the guest agent uses COM2: pick another uefi_console".into()); }
         self.mac_unique(name, &settings.mac)?;
         if let Some(c) = cpus { if !(1..=64).contains(&c) { return Err("cpus must be 1-64".into()); } vm.cpus = c; }
         if let Some(m) = memory_mb { if !(128..=1_048_576).contains(&m) { return Err("memory_mb must be 128-1048576".into()); } vm.memory_mb = m; }
@@ -561,13 +574,16 @@ impl Store {
             if vm.agent {
                 args.extend(["-r".into(), self.agent_initrd(name).display().to_string()]);
                 cmdline.push_str(" rdinit=/rhyper/init");
-                let port = crate::agent::free_port()?;
-                args.extend(["--com2".into(), format!("listen=tcp:127.0.0.1:{port}")]);
-                agent_port = Some(port);
             } else if let Some(i) = &vm.initrd {
                 args.extend(["-r".into(), i.clone()]);
             }
             args.extend(["-c".into(), cmdline.trim().to_string()]);
+        }
+        // COM2 carries the agent channel (direct boot or firmware); COM1 stays the serial console
+        if vm.agent {
+            let port = crate::agent::free_port()?;
+            args.extend(["--com2".into(), format!("listen=tcp:127.0.0.1:{port}")]);
+            agent_port = Some(port);
         }
         args.extend(self.settings_args(&vm)?);
         // shortcut: OpenVMM holds these open while the VM runs, so they rotate only at start; rotate live via OpenVMM if long runs fill disks.
@@ -619,7 +635,10 @@ impl Store {
 /// Clean guest shutdown through the agent (Hyper-V "Shut down"), waiting for the VM to power off.
     pub fn shutdown(&self, name: &str, timeout: std::time::Duration) -> Result<(), String> {
         // the reply may never come: the guest powers off underneath the agent
-        let _ = self.exec(name, "sync; poweroff -f >/dev/null 2>&1 || poweroff", std::time::Duration::from_secs(5));
+        // a Windows guest's PowerShell answers the Linux command with an error: shut it down its way
+        if let Ok((code, _, _)) = self.exec(name, "sync; poweroff -f >/dev/null 2>&1 || poweroff", std::time::Duration::from_secs(5)) {
+            if code != 0 { let _ = self.exec(name, "Stop-Computer -Force", std::time::Duration::from_secs(5)); }
+        }
         let end = std::time::Instant::now() + timeout;
         while running(name) {
             if std::time::Instant::now() > end { return Err(format!("{name} did not power off; use vm_stop to turn it off")); }
@@ -724,6 +743,11 @@ impl Store {
 
     /// Runs a shell command in the guest through the agent. Returns (exit code, stdout, stderr).
     pub fn exec(&self, name: &str, sh: &str, timeout: std::time::Duration) -> Result<(i64, String, String), String> {
+        self.agent_call(name, "exec", sh, "", timeout)
+    }
+
+    /// One agent op (exec, info) with an optional shell ("cmd" on Windows guests).
+    pub fn agent_call(&self, name: &str, op: &str, sh: &str, shell: &str, timeout: std::time::Duration) -> Result<(i64, String, String), String> {
         let vm = self.load(name)?;
         if !vm.agent { return Err(format!("{name} has no guest agent (create it with agent: true)")); }
         if !running(name) { return Err(format!("{name} is not running")); }
@@ -736,16 +760,27 @@ impl Store {
         let mut conn = match conn {
             Some(c) => c,
             None => {
-                let mut c = crate::agent::AgentConn::connect(port)?;
+                let mut c = crate::agent::AgentConn::connect(port, crate::agent::vm_key(&self.dir(name), false)?)?;
                 c.wait_ready(std::time::Duration::from_secs(90))?;
                 c
             }
         };
-        let r = conn.exec(sh, timeout);
-        if r.is_ok() {
+        let r = conn.call(op, sh, shell, timeout);
+        // a refused op still leaves a working connection
+        if r.as_ref().is_ok() || r.as_ref().is_err_and(|e| e.starts_with("guest agent: ")) {
             if let Some(e) = AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(name) { e.1 = Some(conn); }
         } // on error the connection is dropped and re-established next time
         r
+    }
+
+    /// Whether the VM's agent has answered on its current connection.
+    pub fn agent_connected(name: &str) -> bool {
+        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).get(name).is_some_and(|e| e.1.is_some())
+    }
+
+    /// Whether the running instance has the agent channel wired (it was started with agent: true).
+    pub fn agent_wired(name: &str) -> bool {
+        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).contains_key(name)
     }
 
     /// Last `lines` lines of the VM's serial console.

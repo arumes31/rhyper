@@ -268,6 +268,15 @@ try {
         $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $Dir\setup.ps1"
         Register-ScheduledTask -TaskName 'rhyper-setup' -Action $a -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $AdminUser) -RunLevel Highest -User $AdminUser | Out-Null
     }
+    if ($Mode -eq 'setup' -and -not (Done-State 'agent')) {
+        Say 'phase=agent'
+        $m = (Get-Volume | Where-Object { $_.DriveLetter -and (Test-Path "$($_.DriveLetter):\rhyper-agent\install.ps1") } | Select-Object -First 1).DriveLetter
+        if (-not $m) { throw 'rhyper agent media not found' }
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${m}:\rhyper-agent\install.ps1"
+        if ($LASTEXITCODE -ne 0) { throw "rhyper agent install failed ($LASTEXITCODE)" }
+        Say 'rhyper agent installed'
+        Mark 'agent'
+    }
     foreach ($u in $DomainUsers) { try { Add-LocalGroupMember -Group Administrators -Member $u; Say "added $u to Administrators" } catch { Say "domain user ${u}: $_" } }
     if ($Mode -eq 'setup' -and -not (Done-State 'ssh')) {
         Say 'phase=ssh'
@@ -475,7 +484,7 @@ fn tap_keys(port: u16) {
 fn media_dir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("install") }
 
 /// Builds `<vm>\install\answers.iso` from the files; the folder gets an ACL for the current user only first.
-fn build_media(dir: &Path, files: &[(&str, &str)]) -> Result<PathBuf, String> {
+fn build_media(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<PathBuf, String> {
     let src = dir.join("src");
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // a fresh DACL: this user only, nothing inherited or explicit from elsewhere
@@ -483,7 +492,11 @@ fn build_media(dir: &Path, files: &[(&str, &str)]) -> Result<PathBuf, String> {
         $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))); \
         $a.SetOwner($u); Set-Acl -LiteralPath $env:RHYPER_DIR -AclObject $a", &[("RHYPER_DIR", dir)])?;
     std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
-    for (n, body) in files { std::fs::write(src.join(n), body).map_err(|e| e.to_string())?; }
+    for (n, body) in files {
+        let p = src.join(n);
+        if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+        std::fs::write(p, body).map_err(|e| e.to_string())?;
+    }
     let iso = dir.join("answers.iso");
     let r = ps(r#"
 $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
@@ -521,8 +534,10 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
         crate::disk::create(&disk, num("disk_size_gb", 64), "vhd", None, "fixed")?;
         let (xml, script) = (unattend_xml(&o), setup_ps1(&o, "setup"));
         let key = a.get("tailscale_authkey").and_then(Value::as_str).filter(|k| !k.is_empty());
-        let mut files = vec![("autounattend.xml", xml.as_str()), ("rhyper-setup.ps1", script.as_str())];
-        if let Some(k) = key { files.push(("rhyper-tailscale.key", k)); }
+        let mut files = vec![("autounattend.xml".to_string(), xml.into_bytes()), ("rhyper-setup.ps1".to_string(), script.into_bytes())];
+        if let Some(k) = key { files.push(("rhyper-tailscale.key".into(), k.as_bytes().to_vec())); }
+        // the Windows guest agent (exe, this VM's public key, installer)
+        files.extend(crate::agent_media::files(store, &name, "windows")?.into_iter().map(|(n, b)| (format!("rhyper-agent\\{n}"), b)));
         let media = build_media(&media_dir(store, &name), &files)?;
         let dvd = |p: &Path| Drive { path: p.display().to_string(), dvd: true, read_only: true, ..Default::default() };
         let settings = Settings {
@@ -533,7 +548,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             nested_virt: needs_nested(&strs_of(a, "apps"), &strs_of(a, "features")),
             ..Default::default()
         };
-        store.create(VmConfig { name: name.clone(), cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 8192) as u32, disk: Some(disk), settings, ..Default::default() })
+        store.create(VmConfig { name: name.clone(), agent: true, cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 8192) as u32, disk: Some(disk), settings, ..Default::default() })
     })();
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());

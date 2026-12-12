@@ -2,6 +2,7 @@
 //! `rhyperd mcp` and the desktop app talk to it.
 
 pub mod agent;
+pub mod agent_media;
 pub mod daemon;
 pub mod dhcp;
 pub mod disk;
