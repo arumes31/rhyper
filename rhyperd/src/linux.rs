@@ -230,6 +230,9 @@ services:
       - ./data:/data
       - ./letsencrypt:/etc/letsencrypt
 EOF
+# compose networks ignore daemon.json's mtu: give this one the uplink's (see docker)
+mtu=$(sed -n 's/.*"mtu": *\([0-9]*\).*/\1/p' /etc/docker/daemon.json 2>/dev/null)
+[ -n "$mtu" ] && printf 'networks:\n  default:\n    driver_opts:\n      com.docker.network.driver.mtu: "%s"\n' "$mtu" >> docker-compose.yml
 docker compose up -d"#),
     // the maintained fork: containrrr/watchtower speaks a Docker API version current engines refuse
     ("watchtower", "need_docker; run_once watchtower --restart unless-stopped -v /var/run/docker.sock:/var/run/docker.sock nickfedor/watchtower"),
