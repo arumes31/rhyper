@@ -139,6 +139,18 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   on) and `host_diagnostics` (a support zip with secrets left out or redacted). The daemon logs to
   `daemon.log` in its runtime folder; logs rotate at 10 MB and keep 3 old files. VM events go to the
   Windows Application log under source "rhyper". Tokens and keys at rest are protected with DPAPI.
+- **Unattended Windows:** `vm_install_windows` creates and starts a Windows 11 VM (UEFI, Secure Boot
+  with the windows template, TPM, NAT, VNC) that installs from an ISO with a generated
+  `autounattend.xml`: GPT layout, edition picked from the ISO's `install.wim`, local admin and
+  `users`, optional domain join (needs a reachable domain controller). `C:\rhyper\setup.ps1` then
+  enables OpenSSH Server (port 22, optional `ssh_port_forward`), installs winget `apps`, runs
+  `tailscale up` with `tailscale_authkey`, runs Windows Update until none are left (resuming after
+  reboots), prints `RHYPER-SETUP-DONE` or `RHYPER-SETUP-FAILED: <reason>` on COM1 and shuts down.
+  `vm_install_status` reports the phase from the serial log. Security: the answer media (an ISO
+  built with Windows' IMAPI2FS) holds the passwords and Tailscale key, so it stays in
+  `<vm>\install\` with an ACL for the current user only, and is deleted once setup is done
+  (`vm_install_status`) or with the VM; passwords are never written to `vm.json` or logs. Inside the
+  guest, autologon (and its stored password) is turned off when setup ends.
 - **WSL over MCP:** `wsl_list`, `wsl_action` (start, stop, set_default, shutdown), `wsl_online`,
   `wsl_install`. Distros are never deleted, and Docker Desktop's distros are never stopped.
   Local only.

@@ -83,7 +83,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_serial", "vm_install_windows", "vm_install_status", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -887,4 +887,41 @@ fn host_settings_memory_check_and_vm_dir() {
     assert!(!m.tool("vm_delete", json!({ "name": "big" })).1);
     assert!(!alt.join("big").exists());
     assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+}
+
+/// A Windows ISO: RHYPER_WIN_ISO, else Win11*.iso / *windows_11*.iso in Downloads.
+fn windows_iso() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("RHYPER_WIN_ISO") { return Some(p.into()); }
+    let dl = Path::new(&std::env::var_os("USERPROFILE")?).join("Downloads");
+    std::fs::read_dir(dl).ok()?.flatten().map(|e| e.path()).find(|p| {
+        let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+        n.ends_with(".iso") && (n.starts_with("win11") || n.contains("windows_11"))
+    })
+}
+
+/// vm_install_windows without starting: the answer media holds autounattend.xml and is readable by this user only.
+#[test]
+fn windows_install_media() {
+    let Some(iso) = windows_iso() else { eprintln!("skipped: no Windows ISO"); return; };
+    let home = std::env::temp_dir().join(format!("rhyperd-win-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (t, err) = m.tool("vm_install_windows", json!({ "name": "w", "iso": iso, "admin_user": "admin", "admin_password": "Secr3t-pw!", "disk_size_gb": 1,
+        "users": [{ "name": "bob", "password": "Bob-pw-1" }], "apps": ["Tailscale.Tailscale"], "ssh_port_forward": 2299, "start": false }));
+    assert!(!err, "{t}");
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({})).0).unwrap();
+    let vm = &l[0]["vm"];
+    assert!(!vm.to_string().contains("Secr3t") && !vm.to_string().contains("Bob-pw"), "no secrets in the config");
+    assert_eq!(vm["port_forwards"][0], "tcp::2299-:22");
+    assert!(vm["secure_boot"] == true && vm["tpm"] == true && vm["secure_boot_template"] == "windows");
+    let media = vm["drives"][1]["path"].as_str().unwrap().to_string();
+    assert!(media.ends_with("answers.iso"), "{media}");
+    let check = "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $a = (Get-Acl $env:M).Access; \
+        if ($a.Count -ne 1 -or $a[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $sid) { throw 'acl' }; \
+        $d = (Mount-DiskImage -ImagePath $env:M -PassThru -StorageType ISO | Get-Volume).DriveLetter; \
+        try { $x = Get-Content \"${d}:\\autounattend.xml\" -Raw; if ($x -notmatch 'bob' -or -not (Test-Path \"${d}:\\rhyper-setup.ps1\")) { throw 'content' } } finally { Dismount-DiskImage -ImagePath $env:M | Out-Null }";
+    let o = Command::new("powershell.exe").args(["-NoProfile", "-Command", check]).env("M", &media).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!m.tool("vm_delete", json!({ "name": "w" })).1);
+    assert!(!Path::new(&media).exists(), "the media goes with the VM");
 }

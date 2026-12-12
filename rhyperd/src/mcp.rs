@@ -7,6 +7,7 @@ use std::io::{BufRead, Write};
 fn tools() -> Value {
     let name = json!({ "type": "string", "description": "VM name: letters, digits, '-' or '_'" });
     let mut list = vm_tools(&name);
+    list.as_array_mut().unwrap().extend(crate::windows::tools().as_array().unwrap().iter().cloned());
     // vm_create takes every setting too
     let extra = settings_schema(&name);
     for t in list.as_array_mut().unwrap().iter_mut().filter(|t| t["name"] == "vm_create") {
@@ -297,7 +298,7 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
                 (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
                 (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
-                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
+                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).or_else(|| crate::windows::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
                 (false, None) if local_only => Err(format!("{tool} is only available locally")),
                 (false, None) => call(store, tool, &args),
             };
@@ -374,7 +375,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_valid_and_handled() {
         // shortcut: checks call()'s match arms in the source instead of calling each tool, which would touch HNS and keys
-        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs")); // node_*, host_* and wsl_* tools are handled there
+        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs"), include_str!("windows.rs")); // node_*, host_* and wsl_* tools are handled there
         let mut seen = std::collections::HashSet::new();
         for t in tools().as_array().unwrap() {
             let name = t["name"].as_str().filter(|n| !n.is_empty()).expect("tool name");

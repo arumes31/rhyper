@@ -323,6 +323,44 @@ Read the last lines of a VM's serial console.
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 
+## `vm_install_windows`
+
+Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM, NAT network, VNC) that installs itself unattended from a Windows ISO, then runs C:\rhyper\setup.ps1: local users, OpenSSH Server, winget apps, optional Tailscale login, Windows Update until none are left, then it shuts down. Follow it with vm_install_status. The answer media holds the passwords: it stays in the VM's folder with an ACL for the current user only and is deleted after setup finishes or with the VM. A domain join only works when the guest can reach a domain controller over the NAT network.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `admin_password` | string | yes |  |
+| `admin_user` | string | yes |  |
+| `apps` | array |  | winget package ids |
+| `computer_name` | string |  | default: the VM name (15 characters at most) |
+| `cpus` | integer |  |  |
+| `disk_size_gb` | integer |  |  |
+| `domain` | object |  | optional unattended domain join (needs a reachable domain controller) |
+| `domain_users` | array |  | DOMAIN\user accounts added to local Administrators |
+| `edition` | string |  | image name in the ISO's install.wim/esd |
+| `iso` | string | yes | Windows 10/11 ISO path |
+| `locale` | string |  |  |
+| `memory_mb` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `ssh_port_forward` | integer |  | host port forwarded to the guest's SSH port 22 (tcp::<port>-:22) |
+| `start` | boolean |  | false: create only |
+| `tailscale_authkey` | string |  | tailscale up --authkey after the apps (install Tailscale.Tailscale in apps) |
+| `timezone` | string |  | Windows time zone id, e.g. W. Europe Standard Time |
+| `users` | array |  | more local accounts |
+| `vnc_port` | integer |  |  |
+| `windows_updates` | boolean |  |  |
+
+## `vm_install_status`
+
+Progress of vm_install_windows from the VM's serial log: phase, progress lines, done or failed. Once done and the VM is off, deletes the answer media.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `lines` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
 ## `node_info`
 
 This machine's node identity for pairing: TLS certificate fingerprint and remote token (secret). Remote access is on only when the daemon runs with --listen.

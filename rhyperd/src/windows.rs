@@ -1,0 +1,467 @@
+//! Unattended Windows installs: `vm_install_windows` and `vm_install_status`.
+//!
+//! The answer file and setup script go on a small ISO (built with Windows' IMAPI2FS) attached as a second DVD.
+//! It holds the account passwords, so it lives in `<vm>\install\` with an ACL for the current user only, and is
+//! deleted once the guest reports RHYPER-SETUP-DONE (or with the VM). Passwords never go to vm.json or logs.
+
+use crate::vm::{Drive, Settings, Store, VmConfig};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+
+pub fn tools() -> Value {
+    let name = json!({ "type": "string", "description": "VM name: letters, digits, '-' or '_'" });
+    let s = json!({ "type": "string" });
+    json!([
+        { "name": "vm_install_windows", "description": "Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM, NAT network, VNC) that installs itself unattended from a Windows ISO, then runs C:\\rhyper\\setup.ps1: local users, OpenSSH Server, winget apps, optional Tailscale login, Windows Update until none are left, then it shuts down. Follow it with vm_install_status. The answer media holds the passwords: it stays in the VM's folder with an ACL for the current user only and is deleted after setup finishes or with the VM. A domain join only works when the guest can reach a domain controller over the NAT network.",
+          "inputSchema": { "type": "object", "required": ["name", "iso", "admin_user", "admin_password"], "properties": {
+            "name": name, "iso": { "type": "string", "description": "Windows 10/11 ISO path" },
+            "cpus": { "type": "integer", "default": 2 }, "memory_mb": { "type": "integer", "default": 4096 }, "disk_size_gb": { "type": "integer", "default": 64 },
+            "edition": { "type": "string", "default": "Windows 11 Pro", "description": "image name in the ISO's install.wim/esd" },
+            "locale": { "type": "string", "default": "en-US" }, "timezone": { "type": "string", "default": "UTC", "description": "Windows time zone id, e.g. W. Europe Standard Time" },
+            "computer_name": { "type": "string", "description": "default: the VM name (15 characters at most)" },
+            "admin_user": s, "admin_password": s,
+            "users": { "type": "array", "description": "more local accounts", "items": { "type": "object", "required": ["name", "password"], "properties": { "name": s, "password": s, "admin": { "type": "boolean" }, "full_name": s } } },
+            "domain": { "type": "object", "description": "optional unattended domain join (needs a reachable domain controller)", "required": ["name", "join_user", "join_password"], "properties": { "name": s, "join_user": s, "join_password": s, "ou": s } },
+            "domain_users": { "type": "array", "items": s, "description": "DOMAIN\\user accounts added to local Administrators" },
+            "apps": { "type": "array", "items": s, "description": "winget package ids" },
+            "windows_updates": { "type": "boolean", "default": true },
+            "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
+            "vnc_port": { "type": "integer", "default": 5950 },
+            "ssh_port_forward": { "type": "integer", "description": "host port forwarded to the guest's SSH port 22 (tcp::<port>-:22)" },
+            "start": { "type": "boolean", "default": true, "description": "false: create only" } } } },
+        { "name": "vm_install_status", "description": "Progress of vm_install_windows from the VM's serial log: phase, progress lines, done or failed. Once done and the VM is off, deletes the answer media.",
+          "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 20 } } } }
+    ])
+}
+
+pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, String>> {
+    match tool {
+        "vm_install_windows" => Some(install(store, a)),
+        "vm_install_status" => Some(status(store, a)),
+        _ => None,
+    }
+}
+
+/// XML text and attribute escaping.
+fn x(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+/// PowerShell single-quoted string.
+fn q(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+
+pub struct Opts {
+    pub edition: String, pub locale: String, pub timezone: String, pub computer_name: String,
+    pub admin_user: String, pub admin_password: String,
+    /// (name, password, admin, full_name)
+    pub users: Vec<(String, String, bool, String)>,
+    /// (name, join_user, join_password, ou)
+    pub domain: Option<(String, String, String, String)>,
+    pub domain_users: Vec<String>, pub apps: Vec<String>, pub windows_updates: bool,
+}
+
+fn opts(a: &Value, vm: &str) -> Result<Opts, String> {
+    let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+    let req = |k: &str| s(k).filter(|v| !v.is_empty()).ok_or(format!("missing argument: {k}"));
+    let strs = |k: &str| -> Vec<String> { a.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default() };
+    let users = a.get("users").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(|u| {
+        let f = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        if f("name").is_empty() || f("password").is_empty() { return Err("each user needs name and password".to_string()); }
+        Ok((f("name"), f("password"), u.get("admin").and_then(Value::as_bool).unwrap_or(false), f("full_name")))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let domain = match a.get("domain").filter(|d| !d.is_null()) {
+        Some(d) => {
+            let f = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            if f("name").is_empty() || f("join_user").is_empty() || f("join_password").is_empty() { return Err("domain needs name, join_user and join_password".into()); }
+            Some((f("name"), f("join_user"), f("join_password"), f("ou")))
+        }
+        None => None,
+    };
+    let cn = s("computer_name").unwrap_or_else(|| vm.chars().take(15).collect());
+    if cn.is_empty() || cn.len() > 15 || !cn.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("computer_name: 1-15 letters, digits or '-'".into()); }
+    for id in strs("apps") { if !id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) { return Err(format!("invalid winget id: {id}")); } }
+    Ok(Opts {
+        edition: s("edition").unwrap_or("Windows 11 Pro".into()), locale: s("locale").unwrap_or("en-US".into()),
+        timezone: s("timezone").unwrap_or("UTC".into()), computer_name: cn,
+        admin_user: req("admin_user")?, admin_password: req("admin_password")?, users, domain,
+        domain_users: strs("domain_users"), apps: strs("apps"), windows_updates: a.get("windows_updates").and_then(Value::as_bool).unwrap_or(true),
+    })
+}
+
+/// Generic (non-activating) setup keys, so Setup does not stop at the product key page.
+fn generic_key(edition: &str) -> Option<&'static str> {
+    let e = edition.to_ascii_lowercase();
+    [("pro", "VK7JG-NPHTM-C97JM-9MPGT-3V66T"), ("home", "YTMG3-N6DKC-DKB77-7M9GH-8HVX7"), ("education", "YNMGQ-8RYV3-4PGQ3-C8XTP-7CFBY"), ("enterprise", "XGVPP-NMH47-7TTHJ-W3FW7-8HV2C")]
+        .iter().find(|(k, _)| e.ends_with(k)).map(|(_, v)| *v)
+}
+
+pub fn unattend_xml(o: &Opts) -> String {
+    let comp = |pass: &str, name: &str, body: &str| format!(
+        "    <component name=\"{name}\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\n{body}    </component>\n").replace("PASS", pass);
+    let pw = |p: &str| format!("<Password><Value>{}</Value><PlainText>true</PlainText></Password>", x(p));
+    let l = x(&o.locale);
+    let intl = format!("      <InputLocale>{l}</InputLocale><SystemLocale>{l}</SystemLocale><UILanguage>{l}</UILanguage><UserLocale>{l}</UserLocale>\n");
+    let com1 = |phase: &str, n: u32| format!("<RunSynchronousCommand wcm:action=\"add\"><Order>{n}</Order><Path>cmd /c echo RHYPER-SETUP: phase={phase}&gt;COM1</Path></RunSynchronousCommand>");
+    let key = generic_key(&o.edition).map(|k| format!("<ProductKey><Key>{k}</Key><WillShowUI>OnError</WillShowUI></ProductKey>")).unwrap_or_default();
+    let pe = comp("windowsPE", "Microsoft-Windows-International-Core-WinPE", &format!("      <SetupUILanguage><UILanguage>{l}</UILanguage></SetupUILanguage>\n{intl}"))
+        + &comp("windowsPE", "Microsoft-Windows-Setup", &format!(concat!(
+            "      <RunSynchronous>{}</RunSynchronous>\n",
+            "      <DiskConfiguration><Disk wcm:action=\"add\"><DiskID>0</DiskID><WillWipeDisk>true</WillWipeDisk><CreatePartitions>\n",
+            "        <CreatePartition wcm:action=\"add\"><Order>1</Order><Type>EFI</Type><Size>260</Size></CreatePartition>\n",
+            "        <CreatePartition wcm:action=\"add\"><Order>2</Order><Type>MSR</Type><Size>16</Size></CreatePartition>\n",
+            "        <CreatePartition wcm:action=\"add\"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>\n",
+            "      </CreatePartitions><ModifyPartitions>\n",
+            "        <ModifyPartition wcm:action=\"add\"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>\n",
+            "        <ModifyPartition wcm:action=\"add\"><Order>2</Order><PartitionID>2</PartitionID></ModifyPartition>\n",
+            "        <ModifyPartition wcm:action=\"add\"><Order>3</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>\n",
+            "      </ModifyPartitions></Disk></DiskConfiguration>\n",
+            "      <ImageInstall><OSImage><InstallFrom><MetaData wcm:action=\"add\"><Key>/IMAGE/NAME</Key><Value>{}</Value></MetaData></InstallFrom>\n",
+            "        <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo></OSImage></ImageInstall>\n",
+            "      <UserData><AcceptEula>true</AcceptEula>{}</UserData>\n"), com1("windowsPE", 1), x(&o.edition), key));
+    let join = o.domain.as_ref().map(|(d, u, p, ou)| comp("specialize", "Microsoft-Windows-UnattendedJoin", &format!(
+        "      <Identification><Credentials><Domain>{}</Domain><Username>{}</Username><Password>{}</Password></Credentials><JoinDomain>{}</JoinDomain>{}</Identification>\n",
+        x(d), x(u), x(p), x(d), if ou.is_empty() { String::new() } else { format!("<MachineObjectOU>{}</MachineObjectOU>", x(ou)) }))).unwrap_or_default();
+    // copy the setup script from whichever drive holds the answer media
+    let copy = "cmd /c for %d in (D E F G H I J K L M N O P) do if exist %d:\\rhyper-setup.ps1 (mkdir C:\\rhyper 2&gt;nul &amp; copy /y %d:\\rhyper-setup.ps1 C:\\rhyper\\setup.ps1)";
+    let spec = comp("specialize", "Microsoft-Windows-Shell-Setup", &format!("      <ComputerName>{}</ComputerName><TimeZone>{}</TimeZone>\n", x(&o.computer_name), x(&o.timezone)))
+        + &join
+        + &comp("specialize", "Microsoft-Windows-Deployment", &format!("      <RunSynchronous>{}<RunSynchronousCommand wcm:action=\"add\"><Order>2</Order><Path>{copy}</Path></RunSynchronousCommand></RunSynchronous>\n", com1("specialize", 1)));
+    let account = |n: &str, p: &str, admin: bool, full: &str| format!(
+        "        <LocalAccount wcm:action=\"add\"><Name>{}</Name><DisplayName>{}</DisplayName><Group>{}</Group>{}</LocalAccount>\n",
+        x(n), x(if full.is_empty() { n } else { full }), if admin { "Administrators" } else { "Users" }, pw(p));
+    let accounts: String = std::iter::once(account(&o.admin_user, &o.admin_password, true, "")).chain(o.users.iter().map(|(n, p, a, f)| account(n, p, *a, f))).collect();
+    let oobe = comp("oobeSystem", "Microsoft-Windows-International-Core", &intl)
+        + &comp("oobeSystem", "Microsoft-Windows-Shell-Setup", &format!(concat!(
+            "      <TimeZone>{}</TimeZone>\n",
+            "      <OOBE><HideEULAPage>true</HideEULAPage><HideOEMRegistrationScreen>true</HideOEMRegistrationScreen><HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><HideLocalAccountScreen>true</HideLocalAccountScreen><ProtectYourPC>3</ProtectYourPC></OOBE>\n",
+            "      <UserAccounts><LocalAccounts>\n{}      </LocalAccounts></UserAccounts>\n",
+            "      <AutoLogon><Enabled>true</Enabled><LogonCount>9999</LogonCount><Username>{}</Username>{}</AutoLogon>\n",
+            "      <FirstLogonCommands><SynchronousCommand wcm:action=\"add\"><Order>1</Order><CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -File C:\\rhyper\\setup.ps1</CommandLine><Description>rhyper setup</Description></SynchronousCommand></FirstLogonCommands>\n"),
+            x(&o.timezone), accounts, x(&o.admin_user), pw(&o.admin_password)));
+    format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<unattend xmlns=\"urn:schemas-microsoft-com:unattend\">\n  <settings pass=\"windowsPE\">\n{pe}  </settings>\n  <settings pass=\"specialize\">\n{spec}  </settings>\n  <settings pass=\"oobeSystem\">\n{oobe}  </settings>\n</unattend>\n")
+}
+
+/// The setup script. Holds no secrets: the Tailscale key is read from the answer media at run time.
+pub fn setup_ps1(o: &Opts) -> String {
+    let list = |v: &[String]| format!("@({})", v.iter().map(|s| q(s)).collect::<Vec<_>>().join(","));
+    format!("$Apps = {}\n$DomainUsers = {}\n$Updates = ${}\n$AdminUser = {}\n{}", list(&o.apps), list(&o.domain_users), o.windows_updates, q(&o.admin_user), SETUP_BODY)
+}
+
+const SETUP_BODY: &str = r#"$ErrorActionPreference = 'Stop'
+$Dir = 'C:\rhyper'; $Log = "$Dir\setup.log"
+New-Item -ItemType Directory -Force $Dir | Out-Null
+function Emit($l) {
+    Add-Content -Path $Log -Value $l
+    try { $p = New-Object System.IO.Ports.SerialPort 'COM1', 115200; $p.Open(); $p.WriteLine($l); $p.Close() } catch {}
+}
+function Say($m) { Emit "RHYPER-SETUP: $(Get-Date -Format s) $m" }
+function Done-State($k) { Test-Path "$Dir\$k.done" }
+function Mark($k) { New-Item -ItemType File -Force "$Dir\$k.done" | Out-Null }
+function Stop-Autologon {
+    $w = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty $w AutoAdminLogon '0'; Remove-ItemProperty $w DefaultPassword -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName 'rhyper-setup' -Confirm:$false -ErrorAction SilentlyContinue
+}
+function Media-File($n) { Get-PSDrive -PSProvider FileSystem | ForEach-Object { Join-Path $_.Root $n } | Where-Object { Test-Path $_ } | Select-Object -First 1 }
+try {
+    Say 'phase=setup'
+    if (-not (Get-ScheduledTask -TaskName 'rhyper-setup' -ErrorAction SilentlyContinue)) {
+        # resume after each reboot: autologon, then this task
+        $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $Dir\setup.ps1"
+        Register-ScheduledTask -TaskName 'rhyper-setup' -Action $a -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $AdminUser) -RunLevel Highest -User $AdminUser | Out-Null
+    }
+    foreach ($u in $DomainUsers) { try { Add-LocalGroupMember -Group Administrators -Member $u; Say "added $u to Administrators" } catch { Say "domain user ${u}: $_" } }
+    if (-not (Done-State 'ssh')) {
+        Say 'phase=ssh'
+        $c = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
+        if ($c.State -ne 'Installed') { Add-WindowsCapability -Online -Name $c.Name | Out-Null }
+        Set-Service sshd -StartupType Automatic; Start-Service sshd
+        Remove-NetFirewallRule -Name 'rhyper-ssh' -ErrorAction SilentlyContinue
+        New-NetFirewallRule -Name 'rhyper-ssh' -DisplayName 'OpenSSH Server (rhyper)' -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow -Profile Any | Out-Null
+        Say "sshd $((Get-Service sshd).Status)"
+        Mark 'ssh'
+    }
+    if ($Apps.Count -and -not (Done-State 'apps')) {
+        Say 'phase=apps'
+        $wg = { Get-Command winget.exe -ErrorAction SilentlyContinue }
+        for ($i = 0; -not (& $wg) -and $i -lt 20; $i++) {
+            if ($i -eq 0) { try { Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe } catch {} }
+            Start-Sleep 30
+        }
+        if (-not (& $wg)) {
+            Say 'bootstrapping winget'
+            Install-PackageProvider -Name NuGet -Force | Out-Null
+            Set-PSRepository PSGallery -InstallationPolicy Trusted
+            Install-Module Microsoft.WinGet.Client -Force -Scope AllUsers
+            Repair-WinGetPackageManager -AllUsers -Latest
+            $env:Path += ";$env:LOCALAPPDATA\Microsoft\WindowsApps"
+        }
+        if (-not (& $wg)) { throw 'winget is not available' }
+        foreach ($id in $Apps) {
+            $code = 1
+            for ($t = 1; $t -le 3 -and $code -ne 0; $t++) {
+                Say "installing $id (try $t)"
+                & winget.exe install --id $id --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Null
+                $code = $LASTEXITCODE
+                if ($code -eq -1978335189) { $code = 0 } # already installed
+            }
+            if ($code -ne 0) { throw "winget install $id exited $code" }
+            Say "installed $id"
+        }
+        $k = Media-File 'rhyper-tailscale.key'
+        $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+        if ($k -and (Test-Path $ts)) {
+            & $ts up --authkey=((Get-Content $k -Raw).Trim()) --unattended | Out-Null
+            Say "tailscale up exited $LASTEXITCODE"
+        }
+        Mark 'apps'
+    }
+    if ($Updates) {
+        Say 'phase=updates'
+        $round = [int](Get-Content "$Dir\rounds" -ErrorAction SilentlyContinue)
+        while ($true) {
+            $round++; Set-Content "$Dir\rounds" $round
+            if ($round -gt 40) { throw 'Windows Update did not converge after 40 rounds' }
+            $s = New-Object -ComObject Microsoft.Update.Session
+            $r = $null
+            for ($t = 1; -not $r; $t++) { try { $r = $s.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Software'") } catch { if ($t -ge 5) { throw }; Say "update search failed: $_"; Start-Sleep 60 } }
+            if ($r.Updates.Count -eq 0) { Say 'no updates left'; break }
+            $c = New-Object -ComObject Microsoft.Update.UpdateColl
+            foreach ($u in $r.Updates) { if (-not $u.EulaAccepted) { $u.AcceptEula() }; [void]$c.Add($u); Say "update: $($u.Title)" }
+            $d = $s.CreateUpdateDownloader(); $d.Updates = $c; [void]$d.Download()
+            $n = $s.CreateUpdateInstaller(); $n.Updates = $c; $res = $n.Install()
+            Say "round $round installed $($c.Count) updates, result $($res.ResultCode), reboot $($res.RebootRequired)"
+            if ($res.RebootRequired) { Say 'rebooting'; Restart-Computer -Force; exit 0 }
+        }
+    }
+    Stop-Autologon
+    Say 'phase=done'
+    Emit 'RHYPER-SETUP-DONE'
+    shutdown.exe /s /t 10
+} catch {
+    Stop-Autologon
+    Emit "RHYPER-SETUP-FAILED: $($_.Exception.Message)"
+}
+"#;
+
+fn ps(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
+    let mut c = std::process::Command::new("powershell.exe");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000);
+    for (k, v) in env { c.env(k, v); }
+    let o = c.output().map_err(|e| format!("powershell: {e}"))?;
+    if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().to_string()); }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Image names in the ISO's install.wim/esd (from the WIM header's XML resource).
+pub fn editions(iso: &Path) -> Result<Vec<String>, String> {
+    let drive = ps("$i = Mount-DiskImage -ImagePath $env:RHYPER_ISO -Access ReadOnly -StorageType ISO -PassThru; ($i | Get-Volume).DriveLetter", &[("RHYPER_ISO", iso)])?;
+    let r = (|| {
+        let root = PathBuf::from(format!("{}:\\sources", drive.lines().last().unwrap_or("").trim()));
+        let p = ["install.wim", "install.esd"].iter().map(|f| root.join(f)).find(|p| p.is_file()).ok_or("no sources\\install.wim or install.esd on the ISO")?;
+        let mut f = std::fs::File::open(&p).map_err(|e| e.to_string())?;
+        let mut h = [0u8; 0x60];
+        f.read_exact(&mut h).map_err(|e| e.to_string())?;
+        if &h[..8] != b"MSWIM\0\0\0" { return Err(format!("{} is not a WIM", p.display())); }
+        let u = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
+        let (size, off) = (u(0x48) & 0x00ff_ffff_ffff_ffff, u(0x50));
+        if size > 64 << 20 { return Err("WIM XML too large".into()); }
+        let mut b = vec![0u8; size as usize];
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+        f.read_exact(&mut b).map_err(|e| e.to_string())?;
+        Ok(wim_names(&b))
+    })();
+    let _ = ps("Dismount-DiskImage -ImagePath $env:RHYPER_ISO | Out-Null", &[("RHYPER_ISO", iso)]);
+    r
+}
+
+/// `<IMAGE><NAME>` values from the UTF-16LE WIM XML.
+fn wim_names(b: &[u8]) -> Vec<String> {
+    let s = String::from_utf16_lossy(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+    s.split("<IMAGE ").skip(1).filter_map(|i| i.split("<NAME>").nth(1)?.split("</NAME>").next().map(str::to_string)).collect()
+}
+
+/// Taps Enter on the VNC console for the first 90 s, past "Press any key to boot from CD or DVD".
+fn tap_keys(port: u16) {
+    std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while std::time::Instant::now() < end {
+            let r = (|| -> std::io::Result<()> {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
+                s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+                let mut v = [0u8; 12];
+                s.read_exact(&mut v)?;
+                s.write_all(b"RFB 003.008\n")?;
+                let mut n = [0u8; 1];
+                s.read_exact(&mut n)?;
+                let mut types = vec![0u8; n[0] as usize];
+                s.read_exact(&mut types)?;
+                s.write_all(&[1])?; // no authentication
+                let mut ok = [0u8; 4];
+                s.read_exact(&mut ok)?;
+                s.write_all(&[1])?; // shared
+                let mut init = [0u8; 24];
+                s.read_exact(&mut init)?;
+                let mut name = vec![0u8; u32::from_be_bytes(init[20..24].try_into().unwrap()) as usize];
+                s.read_exact(&mut name)?;
+                while std::time::Instant::now() < end {
+                    for down in [1u8, 0] { s.write_all(&[4, down, 0, 0, 0, 0, 0xff, 0x0d])?; }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                Ok(())
+            })();
+            if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(1)); }
+        }
+    });
+}
+
+fn media_dir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("install") }
+
+/// Builds `<vm>\install\answers.iso` from the files; the folder gets an ACL for the current user only first.
+fn build_media(dir: &Path, files: &[(&str, &str)]) -> Result<PathBuf, String> {
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
+    ps("$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; icacls $env:RHYPER_DIR /inheritance:r /grant:r \"*${sid}:(OI)(CI)F\" | Out-Null; if ($LASTEXITCODE) { throw 'icacls failed' }", &[("RHYPER_DIR", dir)])?;
+    for (n, body) in files { std::fs::write(src.join(n), body).map_err(|e| e.to_string())?; }
+    let iso = dir.join("answers.iso");
+    let r = ps(r#"
+$fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+$fsi.FileSystemsToCreate = 3
+$fsi.VolumeName = 'RHYPER'
+$fsi.Root.AddTree($env:RHYPER_SRC, $false)
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
+public static class RhyperIso { public static void Save(object o, string p) {
+  var s = (IStream)o; var b = new byte[65536]; IntPtr n = Marshal.AllocHGlobal(4);
+  try { using (var f = System.IO.File.Create(p)) { while (true) { s.Read(b, b.Length, n); int k = Marshal.ReadInt32(n); if (k <= 0) break; f.Write(b, 0, k); } } }
+  finally { Marshal.FreeHGlobal(n); } } }
+'@
+[RhyperIso]::Save($fsi.CreateResultImage().ImageStream, $env:RHYPER_OUT)
+"#, &[("RHYPER_SRC", &src), ("RHYPER_OUT", &iso)]);
+    let _ = std::fs::remove_dir_all(&src);
+    r.map(|_| iso)
+}
+
+fn install(store: &Store, a: &Value) -> Result<String, String> {
+    let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?.to_string();
+    crate::vm::valid_name(&name)?;
+    if store.exists(&name) { return Err(format!("VM {name} already exists")); }
+    let iso = PathBuf::from(a.get("iso").and_then(Value::as_str).ok_or("missing argument: iso")?);
+    if !iso.is_file() { return Err(format!("file not found: {}", iso.display())); }
+    let mut o = opts(a, &name)?;
+    let names = editions(&iso)?;
+    o.edition = names.iter().find(|n| n.eq_ignore_ascii_case(&o.edition)).cloned()
+        .ok_or_else(|| format!("edition {:?} is not in the ISO; it has: {}", o.edition, names.join(", ")))?;
+    let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
+    let vnc = num("vnc_port", 5950) as u16;
+    let dir = store.vm_dir(&name);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let r = (|| {
+        let disk = dir.join("disk.vhd").display().to_string();
+        crate::disk::create(&disk, num("disk_size_gb", 64), "vhd", None, "fixed")?;
+        let (xml, script) = (unattend_xml(&o), setup_ps1(&o));
+        let key = a.get("tailscale_authkey").and_then(Value::as_str).filter(|k| !k.is_empty());
+        let mut files = vec![("autounattend.xml", xml.as_str()), ("rhyper-setup.ps1", script.as_str())];
+        if let Some(k) = key { files.push(("rhyper-tailscale.key", k)); }
+        let media = build_media(&media_dir(store, &name), &files)?;
+        let dvd = |p: &Path| Drive { path: p.display().to_string(), dvd: true, read_only: true, ..Default::default() };
+        let settings = Settings {
+            firmware: "uefi".into(), secure_boot: true, secure_boot_template: "windows".into(), tpm: true, network: true, vnc_port: Some(vnc),
+            drives: vec![dvd(&iso), dvd(&media)],
+            port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
+            notes: "unattended Windows install (vm_install_windows)".into(),
+            ..Default::default()
+        };
+        store.create(VmConfig { name: name.clone(), cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 4096) as u32, disk: Some(disk), settings, ..Default::default() })
+    })();
+    if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
+    let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
+    if a.get("start").and_then(Value::as_bool).unwrap_or(true) {
+        let pid = store.start(&name, false)?;
+        tap_keys(vnc);
+        msg += &format!("; started (openvmm pid {pid}), VNC on 127.0.0.1:{vnc}; follow it with vm_install_status");
+    }
+    if o.domain.is_some() { msg += "; the domain join needs a domain controller the guest can reach over the NAT network"; }
+    Ok(msg)
+}
+
+/// Phase, recent progress and outcome from the RHYPER-SETUP lines of the serial log.
+pub fn parse_status(log: &str, lines: usize) -> Value {
+    let ours: Vec<&str> = log.lines().filter(|l| l.contains("RHYPER-SETUP")).map(str::trim).collect();
+    let phase = ours.iter().rev().find_map(|l| l.split("phase=").nth(1)).map(|p| p.split_whitespace().next().unwrap_or("").to_string());
+    let failed = ours.iter().rev().find_map(|l| l.strip_prefix("RHYPER-SETUP-FAILED:").map(str::trim));
+    let done = ours.contains(&"RHYPER-SETUP-DONE");
+    json!({ "phase": phase.unwrap_or_else(|| "installing Windows (no setup output yet)".into()), "done": done, "failed": failed,
+            "progress": ours[ours.len().saturating_sub(lines)..] })
+}
+
+fn status(store: &Store, a: &Value) -> Result<String, String> {
+    let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
+    let mut vm = store.load(name)?;
+    let log = std::fs::read(store.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut v = parse_status(&log, a.get("lines").and_then(Value::as_u64).unwrap_or(20) as usize);
+    let running = crate::vm::running(name);
+    v["running"] = json!(running);
+    let dir = media_dir(store, name);
+    if v["done"] == true && dir.exists() {
+        // the media holds passwords: drop it once setup finished; OpenVMM holds it open while the VM runs
+        let before = vm.settings.drives.len();
+        vm.settings.drives.retain(|d| !Path::new(&d.path).starts_with(&dir));
+        if vm.settings.drives.len() != before { store.save(&vm)?; }
+        v["media"] = json!(if !running && std::fs::remove_dir_all(&dir).is_ok() { "deleted" } else { "detached; deleted once the VM is off (call vm_install_status again)" });
+    }
+    Ok(serde_json::to_string_pretty(&v).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn o() -> Opts {
+        Opts { edition: "Windows 11 Pro".into(), locale: "en-US".into(), timezone: "UTC".into(), computer_name: "w11".into(),
+            admin_user: "admin".into(), admin_password: "p<&>\"'w".into(), users: vec![("bob".into(), "b&b".into(), false, "Bob <B>".into())],
+            domain: None, domain_users: vec![], apps: vec!["Tailscale.Tailscale".into(), "Fortinet.FortiClientVPN".into()], windows_updates: true }
+    }
+    #[test]
+    fn xml_escapes_and_sections() {
+        let x = unattend_xml(&o());
+        assert!(x.contains("<Value>p&lt;&amp;&gt;&quot;&apos;w</Value>") && !x.contains("p<&>"), "password escaped");
+        assert!(x.contains("<DisplayName>Bob &lt;B&gt;</DisplayName><Group>Users</Group>"));
+        assert!(x.contains("<Value>Windows 11 Pro</Value>") && x.contains("VK7JG-NPHTM") && x.contains("<Type>EFI</Type>"));
+        assert!(!x.contains("UnattendedJoin"));
+        let mut d = o();
+        d.domain = Some(("corp.example".into(), "joiner".into(), "j&p".into(), "OU=PCs,DC=corp".into()));
+        let x = unattend_xml(&d);
+        assert!(x.contains("UnattendedJoin") && x.contains("<JoinDomain>corp.example</JoinDomain>") && x.contains("<Password>j&amp;p</Password>") && x.contains("<MachineObjectOU>OU=PCs,DC=corp</MachineObjectOU>"));
+        assert_eq!(x.matches("<component").count(), x.matches("</component>").count());
+    }
+    #[test]
+    fn script_lists_and_no_secrets() {
+        let mut v = o();
+        v.domain_users = vec!["CORP\\o'neil".into()];
+        let s = setup_ps1(&v);
+        assert!(s.starts_with("$Apps = @('Tailscale.Tailscale','Fortinet.FortiClientVPN')\n$DomainUsers = @('CORP\\o''neil')\n$Updates = $true\n"));
+        assert!(!s.contains("p<&>") && !s.contains("b&b"), "no passwords in the script");
+        assert!(s.contains("RHYPER-SETUP-DONE") && s.contains("OpenSSH.Server") && s.contains("-LocalPort 22"));
+        v.apps.clear();
+        assert!(setup_ps1(&v).starts_with("$Apps = @()\n"));
+        assert!(opts(&json!({ "admin_user": "a", "admin_password": "b", "apps": ["x; rm"] }), "vm").is_err(), "winget ids are checked");
+    }
+    #[test]
+    fn status_lines() {
+        let log = "UEFI junk\nRHYPER-SETUP: phase=windowsPE\r\nRHYPER-SETUP: 2026 phase=apps\nRHYPER-SETUP: 2026 installing x\n";
+        let v = parse_status(log, 10);
+        assert_eq!(v["phase"], "apps");
+        assert_eq!(v["done"], false);
+        assert_eq!(v["progress"].as_array().unwrap().len(), 3);
+        let v = parse_status(&format!("{log}RHYPER-SETUP-FAILED: winget is not available\n"), 10);
+        assert_eq!(v["failed"], "winget is not available");
+        assert_eq!(parse_status("RHYPER-SETUP-DONE\r\n", 5)["done"], true);
+    }
+    #[test]
+    fn wim_xml_names() {
+        let xml = "<WIM><IMAGE INDEX=\"1\"><NAME>Windows 11 Home</NAME></IMAGE><IMAGE INDEX=\"2\"><NAME>Windows 11 Pro</NAME></IMAGE></WIM>";
+        let b: Vec<u8> = xml.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        assert_eq!(wim_names(&b), ["Windows 11 Home", "Windows 11 Pro"]);
+    }
+}
