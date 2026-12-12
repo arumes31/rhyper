@@ -112,6 +112,20 @@ const VIEWS = {
     enabled: () => false,
     status: (rows) => `${rows.filter((r) => r.type === "adapter").length} adapters, ${rows.filter((r) => r.type === "nat").length} NAT networks`,
   },
+  switches: {
+    icon: "switch",
+    tree: [{ label: "Virtual switches", icon: "switch", filter: null }],
+    columns: [["name", "NAME"], ["state", "STATE"], ["kind", "TYPE"], ["subnet", "SUBNET"], ["adapter", "ADAPTER"]],
+    async load() {
+      const l = JSON.parse(await rhyper("switch_list"));
+      adapters = l.adapters;
+      return l.switches.map(({ switch: s, active }) => ({ ...s, id: s.name, state: active ? "Active" : "Inactive", running: active }));
+    },
+    enabled: (s, act) => act === "delete",
+    confirm: { delete: (s) => `Delete virtual switch ${s.name}? VMs must not use it.` },
+    act: (s) => rhyper("switch_delete", { name: s.name }),
+    status: (rows) => `${rows.length} virtual switches, ${rows.filter((r) => r.running).length} active`,
+  },
   host: {
     icon: "host",
     tree: [{ label: "This computer", icon: "host", filter: null }],
@@ -128,6 +142,7 @@ const VIEWS = {
 const NO_STACK = "(no stack)";
 const rhyper = (tool, args = {}) => invoke("rhyper_tool", { tool, args });
 let nodes = []; // other rhyper nodes (node_list)
+let adapters = []; // physical adapters for external switches (switch_list)
 const vmId = (name, node) => (node ? `rhyper:${node}:${name}` : `rhyper:${name}`);
 const vmArgs = (v) => (v.node ? { name: v.name, node: v.node } : { name: v.name });
 
@@ -161,6 +176,7 @@ let busy = false; // an action is running: no second action may interleave with 
 const enabled = (act) => {
   if (busy) return false;
   if (act === "new" || act === "addnode") return view === "machines";
+  if (act === "newswitch") return view === "switches";
   if (act === "rmnode") return view === "machines" && !!currentNode().nodeName;
   const r = current();
   return !!r && V().enabled(r, act);
@@ -243,8 +259,9 @@ function rowEl(r, cols) {
 function renderSelection() {
   const has = !!current() && !!V().act;
   $("ctx-tab").hidden = $("ctx-label").hidden = !has;
-  $("ctx-tab").textContent = view === "docker" ? "CONTAINER" : "MACHINE";
-  $("ctx-label").textContent = view === "docker" ? "CONTAINER TOOLS" : "MACHINE TOOLS";
+  const kind = { docker: "CONTAINER", switches: "SWITCH" }[view] || "MACHINE";
+  $("ctx-tab").textContent = kind;
+  $("ctx-label").textContent = `${kind} TOOLS`;
   document.querySelectorAll(".rb[data-act]").forEach((b) => { b.disabled = !enabled(b.dataset.act); });
 }
 
@@ -391,6 +408,7 @@ window.__TAURI__.event.listen("term-exit", ({ payload: sid }) => {
 async function run(act) {
   if (act === "new") return enabled("new") && openNewVm();
   if (act === "addnode") return enabled("addnode") && openAddNode();
+  if (act === "newswitch") return enabled("newswitch") && openNewSwitch();
   if (act === "rmnode") {
     const n = currentNode().nodeName;
     if (!enabled("rmnode") || !confirm(`Remove node ${n} from this computer? Its VMs keep running there.`)) return;
@@ -402,7 +420,7 @@ async function run(act) {
   if (act === "logs") return openLogs(r);
   if (act === "terminal") return openTerminal(r);
   if (act === "checkpoint") return openCheckpoints(r);
-  if (act === "settings") return openSettings(r);
+  if (act === "settings") return openSettings(r).catch(showError);
   const ask = V().confirm?.[act];
   if (ask && !confirm(ask(r))) return;
   busy = true;
@@ -624,7 +642,7 @@ function driveRow(d = { path: "", dvd: false, read_only: false }) {
   rm.onclick = () => li.remove();
   return li;
 }
-function openSettings(v) {
+async function openSettings(v) {
   setVm = v;
   const c = v.cfg, f = $("vmset-form");
   f.reset();
@@ -641,6 +659,10 @@ function openSettings(v) {
   // firmware applies to disk-booted VMs; Linux direct boot has none
   document.querySelector("#vmset [data-fw]").hidden = !!c.kernel;
   $("vmset-drives").replaceChildren(...(c.drives || []).map(driveRow));
+  const sw = JSON.parse(await rhyper("switch_list", v.node ? { node: v.node } : {})).switches.map((x) => x.switch.name);
+  if (c.switch && !sw.includes(c.switch)) sw.push(c.switch); // keep a missing switch visible instead of silently dropping it
+  f.switch.replaceChildren(el("option", { value: "", textContent: "None" }), ...sw.map((n) => el("option", { value: n, textContent: n })));
+  f.switch.value = c.switch ?? "";
   $("vmset").showModal();
 }
 $("vmset-add-drive").addEventListener("click", () => $("vmset-drives").append(driveRow()));
@@ -651,7 +673,7 @@ $("vmset-form").addEventListener("submit", async (e) => {
   const list = (s, sep) => s.split(sep).map((x) => x.trim()).filter(Boolean);
   const args = {
     ...vmArgs(setVm), cpus: +f.cpus.value, memory_mb: +f.memory_mb.value,
-    nested_virt: f.nested_virt.checked, network: f.network.checked, auto_start: f.auto_start.checked,
+    nested_virt: f.nested_virt.checked, network: f.network.checked, switch: f.switch.value, auto_start: f.auto_start.checked,
     mac: f.mac.value.trim(), port_forwards: list(f.port_forwards.value, "\n"), notes: f.notes.value, on_guest_reset: f.on_guest_reset.value,
     vnc_port: f.vnc_port.value ? +f.vnc_port.value : null,
     drives: [...document.querySelectorAll("#vmset-drives li")].map((li) => ({
@@ -672,4 +694,60 @@ $("vmset-form").addEventListener("submit", async (e) => {
   } finally {
     $("vmset-save").disabled = setVm.running;
   }
+});
+
+// Simple form dialogs (<name>-dlg/-form/-ok/-cancel/-error): submit runs fn(values), errors stay in the dialog.
+function formDialog(name, fn) {
+  $(`${name}-cancel`).addEventListener("click", () => $(`${name}-dlg`).close());
+  $(`${name}-form`).addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $(`${name}-ok`).disabled = true;
+    $(`${name}-error`).hidden = true;
+    try {
+      await fn(Object.fromEntries(new FormData(e.target)));
+      $(`${name}-dlg`).close();
+    } catch (err) {
+      $(`${name}-error`).textContent = String(err);
+      $(`${name}-error`).hidden = false;
+    } finally {
+      $(`${name}-ok`).disabled = false;
+    }
+  });
+}
+function openForm(name) {
+  $(`${name}-form`).reset();
+  $(`${name}-error`).hidden = true;
+  $(`${name}-dlg`).showModal();
+}
+
+// Disk tools: disk_create, disk_convert, disk_info
+$("newdisk").addEventListener("click", () => openForm("newdisk"));
+$("convdisk").addEventListener("click", () => { $("convdisk-info").hidden = true; openForm("convdisk"); });
+formDialog("newdisk", (f) => rhyper("disk_create", { path: f.path.trim(), size_gb: +f.size_gb, format: f.format }));
+formDialog("convdisk", (f) => rhyper("disk_convert", { source: f.source.trim(), dest: f.dest.trim(), format: f.format }));
+$("convdisk-inspect").addEventListener("click", async () => {
+  const info = $("convdisk-info");
+  try { info.textContent = await rhyper("disk_info", { path: $("convdisk-form").source.value.trim() }); } catch (err) { info.textContent = String(err); }
+  info.hidden = false;
+});
+
+// New virtual switch dialog
+function syncSwitchType() {
+  const t = $("newswitch-form").type.value;
+  document.querySelector("#newswitch-dlg [data-sw=subnet]").hidden = !["internal", "nat"].includes(t);
+  document.querySelector("#newswitch-dlg [data-sw=adapter]").hidden = t !== "external";
+}
+function openNewSwitch() {
+  $("newswitch-form").adapter.replaceChildren(...adapters.map((a) => el("option", { value: a, textContent: a })));
+  openForm("newswitch");
+  syncSwitchType();
+}
+$("newswitch-form").type.addEventListener("change", syncSwitchType);
+formDialog("newswitch", async (f) => {
+  const args = { name: f.name.trim(), type: f.type };
+  if (["internal", "nat"].includes(f.type) && f.subnet.trim()) args.subnet = f.subnet.trim();
+  if (f.type === "external") args.adapter = f.adapter;
+  await rhyper("switch_create", args);
+  selected = args.name;
+  await refresh();
 });
