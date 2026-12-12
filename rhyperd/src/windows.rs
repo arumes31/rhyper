@@ -65,7 +65,8 @@ pub const APPS: &[(&str, &[&str])] = &[
         "Microsoft.VCRedist.2013.x86", "Microsoft.VCRedist.2013.x64", "Microsoft.VCRedist.2015+.x86", "Microsoft.VCRedist.2015+.x64"]),
     ("chrome", &["Google.Chrome"]), ("firefox", &["Mozilla.Firefox"]), ("git", &["Git.Git"]), ("python", &["Python.Python.3.13"]),
     ("nodejs", &["OpenJS.NodeJS.LTS"]), ("powershell7", &["Microsoft.PowerShell"]), ("putty", &["PuTTY.PuTTY"]), ("winscp", &["WinSCP.WinSCP"]),
-    ("vlc", &["VideoLAN.VLC"]), ("tailscale", &["Tailscale.Tailscale"]), ("forticlient-vpn", &["Fortinet.FortiClientVPN"]),
+    ("vlc", &["VideoLAN.VLC"]), ("tailscale", &["Tailscale.Tailscale"]), ("forticlient-vpn", &["script:forticlient-vpn"]),
+    // FortiClient VPN is not in winget: Fortinet's official installer (links.fortinet.com/forticlient/win/vpnagent)
     // Anthropic's native installer (code.claude.com/docs/en/setup) and OpenAI's standalone installer (github.com/openai/codex)
     ("claude-cli", &["script:claude-cli"]), ("codex-cli", &["script:codex-cli"]),
 ];
@@ -240,7 +241,9 @@ function Install-FromManifest($id) {
     $parts = $id.Split('.')
     $path = "manifests/$($id.Substring(0,1).ToLower())/$($parts -join '/')"
     $h = @{ 'User-Agent' = 'rhyper-setup' }
-    $vers = Invoke-RestMethod "https://api.github.com/repos/microsoft/winget-pkgs/contents/$path" -Headers $h | Where-Object type -eq 'dir' | ForEach-Object name
+    # assign first: Windows PowerShell 5 emits a JSON array as one object down a pipeline
+    $list = Invoke-RestMethod "https://api.github.com/repos/microsoft/winget-pkgs/contents/$path" -Headers $h
+    $vers = $list | Where-Object type -eq 'dir' | ForEach-Object name
     $ver = $vers | Sort-Object { try { [version]($_ -replace '[^0-9.]', '') } catch { [version]'0.0' } } | Select-Object -Last 1
     $y = (Invoke-WebRequest "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/$path/$ver/$id.installer.yaml" -UseBasicParsing -Headers $h).Content
     $blocks = $y -split '(?m)^- '
@@ -312,6 +315,14 @@ try {
     }
     $Scripts = @{
         'claude-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://claude.ai/install.ps1'))); if (-not (Test-Path "$env:USERPROFILE\.local\bin\claude.exe")) { throw 'claude.exe not found after install' } }
+        'forticlient-vpn' = {
+            $f = "$env:TEMP\FortiClientVPNInstaller.exe"
+            # links.fortinet.com/forticlient/win/vpnagent redirects here; Invoke-WebRequest fails on that redirect
+            Invoke-WebRequest 'https://filestore.fortinet.com/forticlient/downloads/FortiClientVPNInstaller.exe' -OutFile $f -UseBasicParsing
+            if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Fortinet') { throw 'installer is not signed by Fortinet' }
+            $p = Start-Process $f -ArgumentList '/quiet /norestart' -Wait -PassThru
+            if ($p.ExitCode -notin 0, 3010) { throw "FortiClient VPN installer exited $($p.ExitCode)" }
+        }
         'codex-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1'))) }
     }
     if ($Apps.Count -and -not (Done-State 'apps')) {
