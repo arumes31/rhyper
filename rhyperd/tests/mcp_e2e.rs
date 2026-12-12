@@ -18,7 +18,7 @@ struct Mcp { child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout>, id
 impl Mcp {
     fn start(home: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rhyperd"))
-            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run"))
+            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run")).env("RHYPER_WSL_RESERVE_MB", "0")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -65,7 +65,7 @@ fn create_boot_stop_delete_over_mcp() {
     // (the daemon must not inherit the relay's stdio).
     {
         let mut r = Command::new(env!("CARGO_BIN_EXE_rhyperd"))
-            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run"))
+            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run")).env("RHYPER_WSL_RESERVE_MB", "0")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         drop(r.stdin.take()); // EOF on stdin: the relay exits
         let mut out = r.stdout.take().unwrap();
@@ -238,7 +238,7 @@ fn manage_vms_on_another_node_over_tls() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
     Command::new(env!("CARGO_BIN_EXE_rhyperd")).args(["serve", "--listen", &addr])
-        .env("RHYPER_HOME", remote.join("vms")).env("RHYPER_RUNTIME", remote.join("run"))
+        .env("RHYPER_HOME", remote.join("vms")).env("RHYPER_RUNTIME", remote.join("run")).env("RHYPER_WSL_RESERVE_MB", "0")
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(10);
     while std::net::TcpStream::connect(&addr).is_err() { assert!(Instant::now() < end, "node did not listen"); std::thread::sleep(Duration::from_millis(100)); }
@@ -1009,7 +1009,8 @@ fn screen_keyboard_mouse_over_mcp() {
     assert!(!err, "{t}");
     assert!(m.tool("vm_screenshot", json!({ "name": "bs" })).0.contains("not running"));
     assert!(m.tool("vm_keys", json!({ "name": "bs", "keys": ["hyper+q"] })).1, "unknown key");
-    assert!(!m.tool("vm_start", json!({ "name": "bs" })).1);
+    let (t, err) = m.tool("vm_start", json!({ "name": "bs" }));
+    assert!(!err, "{t}");
 
     // another viewer (like the app's console) connected first stays connected
     let end = Instant::now() + Duration::from_secs(15);
@@ -1046,9 +1047,10 @@ fn screen_keyboard_mouse_over_mcp() {
     assert!(!err && t.starts_with("screen ") && t.ends_with(')'), "{t}");
     {
         use std::io::{Read, Write};
-        viewer.write_all(&[3, 1, 0, 0, 0, 0, 0, 16, 0, 16]).unwrap();
+        viewer.write_all(&[3, 0, 0, 0, 0, 0, 0, 16, 0, 16]).unwrap(); // non-incremental: the server must answer even when nothing changed
         let mut b = [0u8; 1];
-        assert!(viewer.read_exact(&mut b).is_ok(), "the first viewer was disconnected");
+        let r = viewer.read_exact(&mut b);
+        assert!(r.is_ok(), "the first viewer was disconnected: {r:?}");
     }
     let (t, err) = m.tool("vm_keys", json!({ "name": "bs", "keys": ["ctrl+alt+del"] }));
     assert!(!err && t.contains("ctrl+alt+del"), "{t}");

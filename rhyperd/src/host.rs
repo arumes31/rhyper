@@ -184,9 +184,11 @@ pub fn wslconfig_memory_mb(s: &str) -> Option<u64> {
 /// The host reserve plus WSL's configured memory while WSL runs.
 // shortcut: counts .wslconfig's limit, not WSL's actual use; read vmmemWSL's working set if that proves too strict.
 pub fn reserve_mb() -> u64 {
-    let wsl = std::env::var_os("USERPROFILE").and_then(|h| std::fs::read_to_string(PathBuf::from(h).join(".wslconfig")).ok())
+    // RHYPER_WSL_RESERVE_MB replaces the WSL term (tests: 0, so a running distro does not block their VMs)
+    let fixed = std::env::var("RHYPER_WSL_RESERVE_MB").ok().and_then(|v| v.parse().ok());
+    let wsl = fixed.or_else(|| std::env::var_os("USERPROFILE").and_then(|h| std::fs::read_to_string(PathBuf::from(h).join(".wslconfig")).ok())
         .and_then(|s| wslconfig_memory_mb(&s))
-        .filter(|_| crate::wsl::running()).unwrap_or(0);
+        .filter(|_| crate::wsl::running())).unwrap_or(0);
     settings().reserve_mb + wsl
 }
 

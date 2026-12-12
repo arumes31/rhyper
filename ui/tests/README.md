@@ -7,6 +7,8 @@ Run the app against a throwaway VM store and daemon so tests never touch real VM
 cd ui/src-tauri; cargo build; cd ../../rhyperd; cargo build; cd ../ui/src-tauri
 $t = "$env:TEMP\rhyper-uitest"
 $env:RHYPER_HOME = "$t\vms"; $env:RHYPER_RUNTIME = "$t\run"; $env:RHYPER_DEVTOOLS_PORT = '9333'
+$env:RHYPER_WSL_RESERVE_MB = "0"         # a running WSL distro does not block test VM starts
+$env:RHYPERD_EXE = "D:\path\to\rhyperd.exe"  # optional: another daemon build (default ../../rhyperd/target/debug)
 $env:RHYPER_WEBVIEW_DATA = "$t\webview"   # debug builds: own WebView2 profile, so several app instances can run
 Start-Process .\target\debug\rhyper-ui.exe
 node ../tests/uitest-nodes.mjs   # nodes: starts its own TLS node daemon; Add node, VM on the node, Remove
