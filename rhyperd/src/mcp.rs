@@ -8,6 +8,7 @@ fn tools() -> Value {
     let name = json!({ "type": "string", "description": "VM name: letters, digits, '-' or '_'" });
     let mut list = vm_tools(&name);
     list.as_array_mut().unwrap().extend(crate::screen::tools(&name).as_array().unwrap().iter().cloned());
+    list.as_array_mut().unwrap().extend(crate::linux::tools(&name).as_array().unwrap().iter().cloned());
     // vm_create takes every setting too
     let extra = settings_schema(&name);
     for t in list.as_array_mut().unwrap().iter_mut().filter(|t| t["name"] == "vm_create") {
@@ -138,7 +139,7 @@ fn vm_tools(name: &Value) -> Value {
 }
 
 /// Settings given in the arguments, over `base`: fields not given keep their value.
-fn settings_arg(a: &Value, base: Settings) -> Result<Settings, String> {
+pub(crate) fn settings_arg(a: &Value, base: Settings) -> Result<Settings, String> {
     let mut v = serde_json::to_value(base).unwrap();
     for (k, val) in v.as_object_mut().unwrap().iter_mut() {
         if let Some(x) = a.get(k) { *val = x.clone(); }
@@ -299,6 +300,9 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 .map(|(code, out, err)| serde_json::to_string_pretty(&json!({ "exit_code": code, "stdout": out, "stderr": err })).unwrap())
         }
         "vm_agent_install" => crate::agent_media::install(store, a),
+        "vm_install_linux" => crate::linux::install(store, a),
+        "vm_install_status" => crate::linux::status(store, &name()?),
+        "vm_linux_apps" => crate::linux::apps(store, a),
         "vm_guest_info" => {
             // Windows agents answer the info op with JSON; Linux agents refuse it, and get the shell script below
             match store.agent_call(&name()?, "info", "", "", std::time::Duration::from_secs(60)) {

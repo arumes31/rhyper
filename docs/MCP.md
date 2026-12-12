@@ -415,6 +415,51 @@ Wait until a VM's screen changes (until_changed, default) or stops changing for 
 | `timeout_s` | integer |  |  |
 | `until_changed` | boolean |  |  |
 
+## `vm_install_linux`
+
+Create and start a Linux VM from a cloud image (Ubuntu/Debian cloud .img, any disk format): copies it into the VM's folder as a raw disk, resizes it, and boots it with a cloud-init seed ISO that sets hostname, user, password (SHA-512 hash only; never stored in clear) or SSH key, network (static ip on the switch adapter, else DHCP) and installs the rhyper guest agent on first boot. Runs in the background: poll vm_install_status.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `cpus` | integer |  |  |
+| `disk_gb` | integer |  |  |
+| `dns` | array |  | Default: 1.1.1.1, 8.8.8.8 |
+| `force` | boolean |  | Start even if host memory looks short |
+| `gateway` | string |  | Default: .1 of ip's subnet |
+| `hostname` | string |  | Default: name |
+| `image` | string | yes | Cloud image path on this host |
+| `ip` | string |  | Static address on the switch adapter, like 192.168.123.11/24; omit for DHCP |
+| `memory_mb` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `network` | boolean |  | Also a per-VM NAT adapter (for port_forwards) |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `password` | string |  | Secret; only its hash goes into the guest |
+| `port_forwards` | array |  | Host-to-guest forwards like tcp::9443-:9443 (needs network) |
+| `ssh_key` | string |  | OpenSSH public key line |
+| `start` | boolean |  |  |
+| `switch` | string |  | Virtual switch for the main adapter |
+| `user` | string |  | Sudo user (passwordless sudo) |
+
+## `vm_install_status`
+
+Progress of vm_install_linux: phase installing (copy, resize, seed, start), failed, stopped, booting (agent not answering yet), cloud-init (first boot running), ready or ready_with_errors, with hostname and IPs once the agent answers.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_linux_apps`
+
+Install apps in a running Linux VM through the guest agent, in the order given; each is idempotent. docker (Docker Engine + compose plugin from Docker's apt repo), hello-world (docker run hello-world), portainer-server (9443, 8000), portainer-agent (9001), nginx-proxy-manager (compose in /opt/nginx-proxy-manager; 80, 81, 443), watchtower, git, curl, htop, unattended-upgrades, node, python. Returns each app's result and output tail; stops at the first failure.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `apps` | array | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `timeout_s` | integer |  | Per app |
+
 ## `vm_open_folder`
 
 Open a VM's folder (its vm.json, logs and copied disks) in Explorer on this machine, and return the folder's path. Local only.
