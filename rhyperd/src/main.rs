@@ -8,6 +8,8 @@ fn main() {
             rhyperd::daemon::serve(rhyperd::store_from_env(), listen)
         }
         Some("mcp") => rhyperd::mcp::relay(),
+        // ssh runs rhyperd as SSH_ASKPASS for vm_exec over SSH: print the password it was given
+        _ if std::env::var_os("RHYPER_ASKPASS").is_some() => println!("{}", std::env::var("RHYPER_ASKPASS").unwrap_or_default()),
         _ => {
             eprintln!("usage: rhyperd serve [--listen ADDR] | rhyperd mcp");
             std::process::exit(2);

@@ -7,6 +7,7 @@ use std::io::{BufRead, Write};
 fn tools() -> Value {
     let name = json!({ "type": "string", "description": "VM name: letters, digits, '-' or '_'" });
     let mut list = vm_tools(&name);
+    list.as_array_mut().unwrap().extend(crate::screen::tools(&name).as_array().unwrap().iter().cloned());
     // vm_create takes every setting too
     let extra = settings_schema(&name);
     for t in list.as_array_mut().unwrap().iter_mut().filter(|t| t["name"] == "vm_create") {
@@ -121,8 +122,11 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "switch_rename", "description": "Rename a virtual switch and update the VMs on it. Its VMs must be stopped.", "inputSchema": { "type": "object", "required": ["name", "new_name"], "properties": { "name": name, "new_name": name } } },
         { "name": "switch_delete", "description": "Delete a virtual switch no VM uses.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_delete", "description": "Delete a stopped VM's definition and logs. Disk files given at create time are kept.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
-        { "name": "vm_exec", "description": "Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key). Returns exit code, stdout and stderr.",
-          "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 } } } },
+        { "name": "vm_exec", "description": "Run a shell command inside a running VM through the rhyper guest agent (commands are signed with this host's key), or with user and password over SSH (Windows guests). Returns exit code, stdout and stderr.",
+          "inputSchema": { "type": "object", "required": ["name", "command"], "properties": { "name": name, "command": { "type": "string" }, "timeout_s": { "type": "integer", "default": 60 },
+            "user": { "type": "string", "description": "Run over SSH instead (Windows guests: OpenSSH Server, cmd.exe shell) as this user, through the VM's port forward to guest port 22" },
+            "password": { "type": "string", "description": "SSH password for user; used for this call only, never stored" },
+            "ssh_port": { "type": "integer", "description": "SSH host port, if not a port_forwards entry to guest port 22" } } } },
         { "name": "vm_guest_info", "description": "Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_serial", "description": "Read the last lines of a VM's serial console.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 50 } } } }
     ])
@@ -144,6 +148,7 @@ fn logged(vm: &str, what: &str, r: Result<String, String>) -> Result<String, Str
 }
 
 fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
+    if let Some(r) = crate::screen::call(store, tool, a) { return r; }
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     let name = || s("name").ok_or_else(|| "missing argument: name".to_string());
     match tool {
@@ -279,6 +284,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             Ok(dir.display().to_string())
         }
         "vm_exec" => {
+            if a.get("user").is_some() { return crate::screen::ssh_exec(store, a, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))); }
             let cmd = s("command").ok_or("missing argument: command")?;
             let t = a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600);
             store.exec(&name()?, &cmd, std::time::Duration::from_secs(t))
@@ -323,7 +329,10 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
                 (false, None) => call(store, tool, &args),
             };
             let (text, err) = match result { Ok(t) => (t, false), Err(e) => (e, true) };
-            json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }], "isError": err })
+            match text.strip_prefix(crate::screen::IMAGE).and_then(|t| t.split_once('\n')) {
+                Some((png, text)) => json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }, { "type": "image", "data": png, "mimeType": "image/png" }], "isError": err }),
+                None => json!({ "resultType": "complete", "content": [{ "type": "text", "text": text }], "isError": err }),
+            }
         }
         m => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {m}") } })),
     };
@@ -395,7 +404,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_valid_and_handled() {
         // shortcut: checks call()'s match arms in the source instead of calling each tool, which would touch HNS and keys
-        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs")); // node_*, host_* and wsl_* tools are handled there
+        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs"), include_str!("screen.rs")); // node_*, host_* and wsl_* tools are handled there
         let mut seen = std::collections::HashSet::new();
         for t in tools().as_array().unwrap() {
             let name = t["name"].as_str().filter(|n| !n.is_empty()).expect("tool name");
