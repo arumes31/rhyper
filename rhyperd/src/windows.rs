@@ -321,8 +321,12 @@ fn media_dir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("in
 /// Builds `<vm>\install\answers.iso` from the files; the folder gets an ACL for the current user only first.
 fn build_media(dir: &Path, files: &[(&str, &str)]) -> Result<PathBuf, String> {
     let src = dir.join("src");
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // a fresh DACL: this user only, nothing inherited or explicit from elsewhere
+    ps("$u = [Security.Principal.WindowsIdentity]::GetCurrent().User; $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetAccessRuleProtection($true, $false); \
+        $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))); \
+        $a.SetOwner($u); Set-Acl -LiteralPath $env:RHYPER_DIR -AclObject $a", &[("RHYPER_DIR", dir)])?;
     std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
-    ps("$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; icacls $env:RHYPER_DIR /inheritance:r /grant:r \"*${sid}:(OI)(CI)F\" | Out-Null; if ($LASTEXITCODE) { throw 'icacls failed' }", &[("RHYPER_DIR", dir)])?;
     for (n, body) in files { std::fs::write(src.join(n), body).map_err(|e| e.to_string())?; }
     let iso = dir.join("answers.iso");
     let r = ps(r#"
