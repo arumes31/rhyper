@@ -348,7 +348,7 @@
     selected = vmId(a.name, a.node);
     try {
       if (start) await rhyper("vm_start", vmArgs(a));
-      UI.notify?.(`Created ${a.name}${start ? " and started it" : ""}`);
+      UI.notify?.("success", `Created ${a.name}${start ? " and started it" : ""}`);
     } catch (x) {
       showError(`Created ${a.name}, but it did not start: ${x}`);
     }
@@ -504,7 +504,7 @@
       const r = JSON.parse(await rhyper("vm_configure", a));
       setVm.cfg = { ...setVm.cfg, ...r };
       fill();
-      UI.notify?.(`Saved settings of ${setVm.name}`);
+      UI.notify?.("success", `Saved settings of ${setVm.name}`);
       refresh();
       return true;
     } catch (x) {
