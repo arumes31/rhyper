@@ -54,12 +54,27 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   and other clients: `vm_list`, `vm_create`, `vm_start`, `vm_stop`, `vm_delete`, `vm_serial`; it
   relays to the daemon and starts it if needed, so VMs outlive any client. The desktop app uses the
   same daemon. VMs stop when the daemon stops (until rhyperd uses OpenVMM's RPC control).
+- **Guest agent** (`agent/`): a static Linux binary. `vm_create` with `agent: true` appends it, the
+  host public key and a `/dev/null` node to the VM's initrd and boots `rdinit=/rhyper/init`, which
+  starts the agent and then the distro's own init. The agent listens on the VM's second serial port
+  (OpenVMM `--com2`, on a 127.0.0.1 port) and runs only commands signed with the per-user host
+  Ed25519 key (`%LOCALAPPDATA%\rhyper\host_key`), with a strictly increasing counter against replay.
+  MCP `vm_exec` runs a shell command in the guest and returns exit code, stdout and stderr.
+  Build: `docker run --rm -v "<repo>/agent:/src" -w /src rust:1-alpine sh -c "apk add musl-dev && cargo build --release"`.
+  Windows guests: not yet.
+- **Nodes**: `rhyperd serve --listen 0.0.0.0:7443` also accepts other rhyper hosts over TLS (self-signed
+  certificate, pinned by SHA-256 fingerprint, plus a remote token; both from MCP `node_info` on that
+  host). `node_add`, `node_list`, `node_remove` manage nodes; every `vm_*` tool takes `node` to act on
+  one. Remote connections get VM tools only: no node tools, no forwarding, no shutdown. In the app:
+  Add node / Remove node, a tree entry per node, a NODE column, and New VM "Create on".
 
 ### Tests
 
 ```powershell
 cd rhyperd; cargo test          # MCP end-to-end: create, boot Linux to a shell, VM survives the
-                                # MCP client, wrong token rejected, stop, delete
+                                # MCP client, wrong token rejected, stop, delete; guest agent exec;
+                                # a second daemon as TLS node (impostor cert and wrong token refused)
+cd agent; cargo test            # (in rust:1-alpine) signature, tamper and replay checks
 cd ui/src-tauri; cargo test     # parsers, UTF-8 terminal stream splitting
 ```
 

@@ -49,12 +49,12 @@ check("Cancel closes the dialog", !(await dialogOpen()));
 
 // Create + start
 await js(`document.querySelector('.rb[data-act=new]').click()`);
-await fill({ name: VM, cpus: 2, memory_mb: 512, kernel: `${PKG}\\vmlinux`, initrd: `${PKG}\\initrd`, start: true });
+await fill({ name: VM, cpus: 2, memory_mb: 512, kernel: `${PKG}\\vmlinux`, initrd: `${PKG}\\initrd`, agent: true, start: true });
 await submit();
 check("Create closes the dialog", await until(async () => !(await dialogOpen()), 20000), await js(`document.getElementById('newvm-error').textContent`));
 check("new VM listed as RHYPER, running", await until(async () => (await cell(VM, 2)) === "RHYPER" && (await cell(VM, 1)) === "Running"));
 check("new VM is selected", await js(`selected === 'rhyper:${VM}'`));
-check("CPUS and MEMORY columns", (await cell(VM, 6)) === "2" && (await cell(VM, 7)) === "512 MB");
+check("NODE, CPUS and MEMORY columns", (await cell(VM, 7)) === "2" && (await cell(VM, 8)) === "512 MB" && (await cell(VM, 3)) === "This computer");
 check("tree counts rhyper machines (1)", await js(`[...document.querySelectorAll('#tree div')].some(d => d.textContent === 'rhyper machines(1)')`));
 check("running VM: Stop/Restart/Logs on, Start/Delete/Terminal off", !(await btn("stop")) && !(await btn("restart")) && !(await btn("logs")) && (await btn("start")) && (await btn("delete")) && (await btn("terminal")));
 
@@ -63,6 +63,7 @@ await js(`document.querySelector('.rb[data-act=logs]').click()`);
 check("serial console opens in the dock", await js(`document.getElementById('dock-title').textContent.startsWith('Serial console: ${VM}')`));
 check("guest boots to a shell (seen on serial)", await until(`document.getElementById('logs-text').textContent.includes('~ #')`, 60000), (await js(`document.getElementById('logs-text').textContent`)).slice(-300));
 check("serial shows the Linux boot log", await js(`document.getElementById('logs-text').textContent.includes('Linux version')`));
+check("guest agent installed and listening (seen on serial)", await until(`document.getElementById('logs-text').textContent.includes('rhyper-agent: 0.1.0 listening on /dev/ttyS1')`, 20000));
 await js(`document.getElementById('dock-close').click()`);
 
 // Restart, Stop, Start via context menu, Delete

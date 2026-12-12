@@ -3,7 +3,7 @@
 
 use crate::{mcp, vm::Store};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// Per-user directory (LOCALAPPDATA is private to the user), overridable for tests.
-fn runtime_dir() -> PathBuf {
+pub(crate) fn runtime_dir() -> PathBuf {
     std::env::var_os("RHYPER_RUNTIME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or(".".into())).join("rhyper")
     })
@@ -31,31 +31,56 @@ fn new_token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-pub fn serve(store: Store) -> ! {
+/// A byte stream a session or client runs over: local TCP or TLS.
+pub trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
+/// `listen`: also accept remote rhyper clients over TLS on this address (e.g. 0.0.0.0:7443).
+pub fn serve(store: Store, listen: Option<String>) -> ! {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
     let token = new_token();
     std::fs::create_dir_all(runtime_dir()).expect("create runtime dir");
     let ep = json!({ "port": listener.local_addr().unwrap().port(), "token": token, "pid": std::process::id() });
     std::fs::write(endpoint_file(), ep.to_string()).expect("write endpoint file");
     let store = Arc::new(store);
+    if let Some(addr) = listen {
+        let remote = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
+        let (cfg, (_, _, rtoken)) = (crate::node::server_config(), crate::node::identity());
+        let store = store.clone();
+        std::thread::spawn(move || {
+            for conn in remote.incoming().flatten() {
+                let (store, cfg, rtoken) = (store.clone(), cfg.clone(), rtoken.clone());
+                std::thread::spawn(move || {
+                    conn.set_read_timeout(Some(Duration::from_secs(30))).ok(); // handshake and token must come promptly
+                    let Ok(tls) = rustls::ServerConnection::new(cfg) else { return };
+                    let _ = session(&store, &rtoken, Box::new(rustls::StreamOwned::new(tls, conn)), false);
+                });
+            }
+        });
+    }
     for conn in listener.incoming().flatten() {
         let (store, token) = (store.clone(), token.clone());
         std::thread::spawn(move || {
-            let _ = session(&store, &token, conn);
+            let _ = session(&store, &token, Box::new(conn), true);
         });
     }
     unreachable!()
 }
 
-fn session(store: &Store, token: &str, conn: TcpStream) -> std::io::Result<()> {
-    let mut out = conn.try_clone()?;
-    let mut lines = BufReader::new(conn).lines();
-    match lines.next() {
-        Some(Ok(t)) if t.trim() == token => {}
-        _ => return Ok(()), // wrong or missing token: drop the connection
+/// `local`: a client on this machine. Remote clients get the VM tools only: no shutdown, no node tools.
+fn session(store: &Store, token: &str, conn: Box<dyn Stream>, local: bool) -> std::io::Result<()> {
+    let mut r = BufReader::new(conn);
+    let mut first = String::new();
+    r.read_line(&mut first)?;
+    if !constant_time_eq(first.trim().as_bytes(), token.as_bytes()) {
+        return Ok(()); // wrong or missing token: drop the connection
     }
-    for line in lines {
-        let line = line?;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let out = r.get_mut();
         if line.trim().is_empty() {
             continue;
         }
@@ -66,34 +91,41 @@ fn session(store: &Store, token: &str, conn: TcpStream) -> std::io::Result<()> {
                 continue;
             }
         };
-        if req["method"] == "rhyper/shutdown" {
+        if req["method"] == "rhyper/shutdown" && local {
             let _ = std::fs::remove_file(endpoint_file());
             writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))?;
             std::process::exit(0);
         }
-        if let Some(r) = mcp::handle(store, &req) {
-            writeln!(out, "{r}")?;
+        if let Some(reply) = mcp::handle(store, &req, local) {
+            writeln!(out, "{reply}")?;
             out.flush()?;
         }
     }
-    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// An authenticated connection to the daemon.
 pub struct Client {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    stream: BufReader<Box<dyn Stream>>,
     id: u64,
 }
 
 impl Client {
+    /// Authenticates over an open stream.
+    pub fn over(mut s: Box<dyn Stream>, token: &str) -> std::io::Result<Client> {
+        writeln!(s, "{token}")?;
+        s.flush()?;
+        Ok(Client { stream: BufReader::new(s), id: 0 })
+    }
+
     fn try_connect() -> Option<Client> {
         let ep: Value = serde_json::from_str(&std::fs::read_to_string(endpoint_file()).ok()?).ok()?;
         let addr = format!("127.0.0.1:{}", ep["port"].as_u64()?);
-        let mut writer = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(500)).ok()?;
-        writeln!(writer, "{}", ep["token"].as_str()?).ok()?;
-        let reader = BufReader::new(writer.try_clone().ok()?);
-        let mut c = Client { reader, writer, id: 0 };
+        let tcp = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(500)).ok()?;
+        let mut c = Client::over(Box::new(tcp), ep["token"].as_str()?).ok()?;
         c.request("ping", json!({})).ok()?; // stale endpoint files point at dead ports
         Some(c)
     }
@@ -102,6 +134,15 @@ impl Client {
     pub fn connect_or_start(rhyperd_exe: &std::path::Path) -> Result<Client, String> {
         if let Some(c) = Self::try_connect() {
             return Ok(c);
+        }
+        // The daemon outlives us: it must not inherit our stdio, or clients reading our stdout
+        // (an MCP host, a test) never see it close.
+        unsafe {
+            use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+            use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+            for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0);
+            }
         }
         Command::new(rhyperd_exe)
             .arg("serve")
@@ -123,13 +164,17 @@ impl Client {
 
     /// Sends a raw JSON-RPC line and returns the raw reply line (used by the stdio relay).
     pub fn raw(&mut self, line: &str) -> std::io::Result<Option<String>> {
-        writeln!(self.writer, "{line}")?;
+        let w = self.stream.get_mut();
+        writeln!(w, "{line}")?;
+        w.flush()?;
         let is_request = serde_json::from_str::<Value>(line).map(|v| v.get("id").is_some()).unwrap_or(true);
         if !is_request {
             return Ok(None); // notifications get no reply
         }
         let mut reply = String::new();
-        self.reader.read_line(&mut reply)?;
+        if self.stream.read_line(&mut reply)? == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
+        }
         Ok(Some(reply.trim_end().to_string()))
     }
 

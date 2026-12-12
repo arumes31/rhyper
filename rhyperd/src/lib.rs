@@ -1,8 +1,10 @@
 //! rhyperd: manages OpenVMM VMs. One daemon (`rhyperd serve`) owns every VM;
 //! `rhyperd mcp` and the desktop app talk to it.
 
+pub mod agent;
 pub mod daemon;
 pub mod mcp;
+pub mod node;
 pub mod vm;
 
 use std::path::PathBuf;

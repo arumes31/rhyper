@@ -37,10 +37,39 @@ impl Mcp {
 
 impl Drop for Mcp { fn drop(&mut self) { let _ = self.child.kill(); } }
 
+/// Stops the test's daemon (and so its VMs) even when an assertion fails.
+struct DaemonGuard(std::path::PathBuf);
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Ok(s) = std::fs::read_to_string(self.0.join("run").join("daemon.json")) {
+            if let Some(pid) = serde_json::from_str::<Value>(&s).ok().and_then(|v| v["pid"].as_u64()) {
+                let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn create_boot_stop_delete_over_mcp() {
     if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-e2e-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    // The relay's stdout reaches EOF when it exits, although the daemon it started (no daemon runs yet) lives on
+    // (the daemon must not inherit the relay's stdio).
+    {
+        let mut r = Command::new(env!("CARGO_BIN_EXE_rhyperd"))
+            .arg("mcp").env("RHYPER_HOME", home.join("vms")).env("RHYPER_RUNTIME", home.join("run"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        drop(r.stdin.take()); // EOF on stdin: the relay exits
+        let mut out = r.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let mut b = Vec::new(); let _ = std::io::Read::read_to_end(&mut out, &mut b); let _ = tx.send(()); });
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok(), "relay stdout never closed");
+        let _ = r.wait();
+    }
+
     let mut m = Mcp::start(&home);
 
     let init = m.rpc("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
@@ -49,7 +78,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_delete", "vm_serial"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_delete", "vm_exec", "vm_serial", "node_info", "node_add", "node_list", "node_remove"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -110,4 +139,119 @@ fn create_boot_stop_delete_over_mcp() {
     drop(m);
     std::thread::sleep(Duration::from_millis(500));
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn guest_agent_exec_over_mcp() {
+    let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/release/rhyper-agent");
+    if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-agent-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let k = format!(r"{PKG}\vmlinux");
+    let i = format!(r"{PKG}\initrd");
+
+    assert!(m.tool("vm_create", json!({ "name": "noinitrd", "kernel": k, "agent": true })).1, "agent without initrd must fail");
+    let (t, err) = m.tool("vm_create", json!({ "name": "ag", "memory_mb": 512, "kernel": k, "initrd": i, "agent": true }));
+    assert!(!err, "{t}");
+    assert!(home.join("vms").join("ag").join("initrd.rhyper").exists());
+    assert!(!m.tool("vm_create", json!({ "name": "plain", "memory_mb": 512, "kernel": k, "initrd": i })).1);
+
+    assert!(m.tool("vm_exec", json!({ "name": "ag", "command": "true" })).0.contains("not running"));
+    assert!(!m.tool("vm_start", json!({ "name": "ag" })).1);
+
+    let (t, err) = m.tool("vm_exec", json!({ "name": "ag", "command": "echo hi-$((1+1)); uname -s; cat /proc/cmdline; id -u" }));
+    assert!(!err, "{t}\n--- serial:\n{}\n--- openvmm.log:\n{}", m.tool("vm_serial", json!({ "name": "ag", "lines": 400 })).0.lines().filter(|l| l.contains("ttyS") || l.contains("rhyper") || l.contains("serial")).collect::<Vec<_>>().join("\n"),
+        std::fs::read_to_string(home.join("vms").join("ag").join("openvmm.log")).unwrap_or_default().lines().filter(|l| !l.contains("msr")).collect::<Vec<_>>().join("\n"));
+    let r: Value = serde_json::from_str(&t).unwrap();
+    let out = r["stdout"].as_str().unwrap();
+    assert_eq!(r["exit_code"], 0, "{t}");
+    assert!(out.contains("hi-2") && out.contains("Linux") && out.contains("rdinit=/rhyper/init"), "{out}");
+    assert!(out.trim_end().ends_with('0'), "agent runs as root: {out}");
+
+    let (t, _) = m.tool("vm_exec", json!({ "name": "ag", "command": "echo oops >&2; exit 7" }));
+    let r: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!((r["exit_code"].as_i64(), r["stderr"].as_str()), (Some(7), Some("oops\n")));
+
+    // the serial console still shows the normal boot: the agent hook hands over to the distro's init
+    let (log, _) = m.tool("vm_serial", json!({ "name": "ag", "lines": 500 }));
+    assert!(log.contains("Linux version"));
+
+    assert!(!m.tool("vm_start", json!({ "name": "plain" })).1);
+    assert!(m.tool("vm_exec", json!({ "name": "plain", "command": "true" })).0.contains("no guest agent"));
+
+    for n in ["ag", "plain"] {
+        assert!(!m.tool("vm_stop", json!({ "name": n })).1);
+        assert!(!m.tool("vm_delete", json!({ "name": n })).1);
+    }
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+    drop(m);
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A second daemon on this machine, with its own store, plays the remote node (TLS on 127.0.0.1).
+#[test]
+fn manage_vms_on_another_node_over_tls() {
+    if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
+    let local = std::env::temp_dir().join(format!("rhyperd-local-{}", std::process::id()));
+    let remote = std::env::temp_dir().join(format!("rhyperd-node-{}", std::process::id()));
+    let (_g1, _g2) = (DaemonGuard(local.clone()), DaemonGuard(remote.clone()));
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let addr = format!("127.0.0.1:{port}");
+    Command::new(env!("CARGO_BIN_EXE_rhyperd")).args(["serve", "--listen", &addr])
+        .env("RHYPER_HOME", remote.join("vms")).env("RHYPER_RUNTIME", remote.join("run"))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(&addr).is_err() { assert!(Instant::now() < end, "node did not listen"); std::thread::sleep(Duration::from_millis(100)); }
+
+    // pairing data comes from the node itself
+    let mut on_node = Mcp::start(&remote);
+    let info: Value = serde_json::from_str(&on_node.tool("node_info", json!({})).0).unwrap();
+    let (fp, token) = (info["fingerprint"].as_str().unwrap().to_string(), info["token"].as_str().unwrap().to_string());
+    assert_eq!((fp.len(), info["listen"].as_str()), (64, Some(addr.as_str())));
+
+    let mut m = Mcp::start(&local);
+    let add = |m: &mut Mcp, fp: &str, token: &str| m.tool("node_add", json!({ "name": "n1", "address": addr, "fingerprint": fp, "token": token }));
+    let (t, err) = add(&mut m, &"0".repeat(64), &token);
+    assert!(err && t.contains("fingerprint"), "impostor certificate must be refused: {t}");
+    let (t, err) = add(&mut m, &fp, "wrong-token");
+    assert!(err, "wrong token must be refused: {t}");
+    assert_eq!(m.tool("node_list", json!({})).0.trim(), "[]", "refused nodes are not saved");
+    let (t, err) = add(&mut m, &fp.to_uppercase(), &token);
+    assert!(!err, "{t}");
+    assert!(add(&mut m, &fp, &token).1, "duplicate node name");
+    let nodes: Value = serde_json::from_str(&m.tool("node_list", json!({})).0).unwrap();
+    assert_eq!((nodes[0]["name"].as_str(), nodes[0]["online"].as_bool()), (Some("n1"), Some(true)));
+    assert!(m.tool("vm_list", json!({ "node": "nope" })).0.contains("unknown node"));
+
+    // a VM on the node: created, started and controlled from here; it lives in the node's store
+    let n = |extra: Value| { let mut a = json!({ "node": "n1", "name": "rv" }); a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); a };
+    let (t, err) = m.tool("vm_create", n(json!({ "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true })));
+    assert!(!err, "{t}");
+    assert!(remote.join("vms").join("rv").join("vm.json").exists() && !local.join("vms").join("rv").exists());
+    assert!(m.tool("vm_list", json!({})).0.trim() == "[]", "not on this machine");
+    assert!(!m.tool("vm_start", n(json!({}))).1);
+    let (t, err) = m.tool("vm_exec", n(json!({ "command": "echo from-node" })));
+    assert!(!err && t.contains("from-node"), "{t}");
+    assert!(m.tool("vm_serial", n(json!({ "lines": 400 }))).0.contains("Linux version"));
+    let l: Value = serde_json::from_str(&m.tool("vm_list", json!({ "node": "n1" })).0).unwrap();
+    assert_eq!(l[0]["running"], true);
+
+    // a remote connection may run VM tools only: no node tools, no hopping on, no shutdown
+    assert!(on_node.tool("node_list", json!({})).1 == false, "locally on the node itself node tools work");
+    {
+        let rnode = rhyperd::node::Node { name: "n1".into(), address: addr.clone(), fingerprint: fp.clone(), token: token.clone() };
+        let mut c = rhyperd::node::connect(&rnode).unwrap();
+        assert!(c.tool("node_list", json!({})).unwrap_err().contains("only available locally"));
+        assert!(c.tool("vm_list", json!({ "node": "n1" })).unwrap_err().contains("not allowed"));
+        assert!(c.request("rhyper/shutdown", json!({})).is_err() || std::net::TcpStream::connect(&addr).is_ok());
+        assert!(std::net::TcpStream::connect(&addr).is_ok(), "remote shutdown must be ignored");
+    }
+
+    assert!(!m.tool("vm_stop", n(json!({}))).1);
+    assert!(!m.tool("vm_delete", n(json!({}))).1);
+    assert!(!remote.join("vms").join("rv").exists());
+    assert!(!m.tool("node_remove", json!({ "name": "n1" })).1);
+    assert_eq!(m.tool("node_list", json!({})).0.trim(), "[]");
 }

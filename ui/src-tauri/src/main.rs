@@ -317,7 +317,7 @@ fn rhyperd_exe() -> std::path::PathBuf {
 /// Calls an rhyperd MCP tool; reconnects (starting the daemon) once if the connection dropped.
 #[tauri::command]
 async fn rhyper_tool(daemon: State<'_, Daemon>, tool: String, args: serde_json::Value) -> Result<String, String> {
-    const TOOLS: [&str; 6] = ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_delete", "vm_serial"];
+    const TOOLS: [&str; 10] = ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_delete", "vm_serial", "node_list", "node_add", "node_remove", "node_info"];
     if !TOOLS.contains(&tool.as_str()) {
         return Err(format!("unknown tool: {tool}"));
     }

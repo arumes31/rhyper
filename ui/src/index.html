@@ -71,6 +71,8 @@
     <div class="group">
       <div class="buttons">
         <button class="rb" data-act="new" disabled><svg><use href="#i-new"/></svg>New<br>VM</button>
+        <button class="rb" data-act="addnode" disabled><svg><use href="#i-host"/></svg>Add<br>node</button>
+        <button class="rb" data-act="rmnode" disabled><svg><use href="#i-delete"/></svg>Remove<br>node</button>
       </div>
       <div class="glabel">Create</div>
     </div>
@@ -157,6 +159,7 @@
     <form id="newvm-form" method="dialog">
       <h2 id="newvm-title">New virtual machine</h2>
       <label>Name <input name="name" required pattern="[A-Za-z0-9_-]{1,64}" title="1-64 letters, digits, - or _"></label>
+      <label>Create on <select name="node"></select></label>
       <div class="row">
         <label>Processors <input name="cpus" type="number" min="1" max="64" value="2" required></label>
         <label>Memory (MB) <input name="memory_mb" type="number" min="128" step="128" value="1024" required></label>
@@ -170,6 +173,7 @@
         <label>Kernel <input name="kernel" placeholder="C:\path\vmlinux"></label>
         <label>Initrd (optional) <input name="initrd" placeholder="C:\path\initrd"></label>
         <label>Kernel command line (optional) <input name="cmdline"></label>
+        <label class="inline"><input type="checkbox" name="agent"> Install the rhyper guest agent (needs an initrd; lets MCP run commands in the VM)</label>
       </div>
       <div data-boot="disk" hidden>
         <label>Disk <input name="disk" placeholder="C:\path\disk.vhdx"></label>
@@ -179,6 +183,21 @@
       <div class="buttons-row">
         <button type="button" id="newvm-cancel">Cancel</button>
         <button type="submit" class="primary" id="newvm-create">Create</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="addnode" aria-labelledby="addnode-title">
+    <form id="addnode-form" method="dialog">
+      <h2 id="addnode-title">Add rhyper node</h2>
+      <p class="hint">On the other machine run <code>rhyperd serve --listen 0.0.0.0:7443</code>, then read its fingerprint and token with the MCP tool <code>node_info</code> there.</p>
+      <label>Name <input name="name" required pattern="[A-Za-z0-9_-]{1,64}" title="1-64 letters, digits, - or _"></label>
+      <label>Address <input name="address" required placeholder="host:7443"></label>
+      <label>Certificate fingerprint (SHA-256) <input name="fingerprint" required pattern="[0-9A-Fa-f:\s]{64,}"></label>
+      <label>Token <input name="token" type="password" required autocomplete="off"></label>
+      <p class="error" id="addnode-error" hidden></p>
+      <div class="buttons-row">
+        <button type="button" id="addnode-cancel">Cancel</button>
+        <button type="submit" class="primary" id="addnode-ok">Add</button>
       </div>
     </form>
   </dialog>

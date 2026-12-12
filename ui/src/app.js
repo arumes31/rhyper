@@ -8,24 +8,32 @@ const yes = (b) => (b ? "Yes" : "No");
 const VIEWS = {
   machines: {
     icon: "vm",
-    tree: [
-      { label: "This computer", icon: "host", filter: null },
+    tree: () => [
+      { label: "All machines", icon: "host", filter: null },
       { label: "WSL distributions", icon: "vm", filter: (r) => r.kind === "wsl", indent: true },
-      { label: "rhyper machines", icon: "vm", filter: (r) => r.kind === "rhyper", indent: true },
+      { label: "rhyper machines", icon: "vm", filter: (r) => r.kind === "rhyper" && !r.node, indent: true },
+      ...nodes.map((n) => ({
+        label: `Node ${n.name}${n.online ? "" : " (offline)"}`, icon: "host", nodeName: n.name, filter: (r) => r.node === n.name,
+      })),
     ],
-    columns: [["name", "NAME"], ["state", "STATE"], ["kindLabel", "TYPE"], ["version", "VERSION"], ["defaultLabel", "DEFAULT"], ["protectedLabel", "PROTECTED"], ["cpus", "CPUS"], ["memory", "MEMORY"]],
+    columns: [["name", "NAME"], ["state", "STATE"], ["kindLabel", "TYPE"], ["nodeLabel", "NODE"], ["version", "VERSION"], ["defaultLabel", "DEFAULT"], ["protectedLabel", "PROTECTED"], ["cpus", "CPUS"], ["memory", "MEMORY"]],
     async load() {
-      const [wsl, rh] = await Promise.all([
+      const [wsl, rh, nl] = await Promise.all([
         invoke("list_vms"),
         rhyper("vm_list").then(JSON.parse).catch((e) => { showError(`rhyperd: ${e}`); return []; }),
+        rhyper("node_list").then(JSON.parse).catch(() => []),
       ]);
+      nodes = nl;
+      const remote = await Promise.all(nl.filter((n) => n.online).map((n) =>
+        rhyper("vm_list", { node: n.name }).then((l) => JSON.parse(l).map((x) => ({ ...x, node: n.name }))).catch(() => [])));
       return [
         ...wsl.map((v) => ({
-          ...v, id: v.name, state: v.running ? "Running" : "Stopped", kindLabel: v.kind.toUpperCase(),
+          ...v, id: v.name, state: v.running ? "Running" : "Stopped", kindLabel: v.kind.toUpperCase(), nodeLabel: "This computer",
           defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected), cpus: "", memory: "",
         })),
-        ...rh.map(({ vm, running }) => ({
-          id: "rhyper:" + vm.name, name: vm.name, kind: "rhyper", running, state: running ? "Running" : "Stopped", kindLabel: "RHYPER",
+        ...[...rh, ...remote.flat()].map(({ vm, running, node }) => ({
+          id: vmId(vm.name, node), name: vm.name, node, nodeLabel: node || "This computer",
+          kind: "rhyper", running, state: running ? "Running" : "Stopped", kindLabel: "RHYPER",
           version: vm.kernel ? "Linux" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
           cpus: vm.cpus, memory: `${vm.memory_mb} MB`,
         })),
@@ -43,11 +51,11 @@ const VIEWS = {
       delete: (v) => v.kind === "rhyper" ? `Delete VM ${v.name}? Its definition and logs are removed; disk files you gave it are kept.`
         : `Delete ${v.name}? This permanently erases its files.`,
     },
-    logs: (v) => rhyper("vm_serial", { name: v.name, lines: 500 }),
+    logs: (v) => rhyper("vm_serial", { ...vmArgs(v), lines: 500 }),
     async act(v, act) {
       if (v.kind === "rhyper") {
-        if (act === "restart") { await rhyper("vm_stop", { name: v.name }); return rhyper("vm_start", { name: v.name }); }
-        return rhyper("vm_" + act, { name: v.name });
+        if (act === "restart") { await rhyper("vm_stop", vmArgs(v)); return rhyper("vm_start", vmArgs(v)); }
+        return rhyper("vm_" + act, vmArgs(v));
       }
       if (act === "restart") {
         await invoke("wsl_action", { name: v.name, action: "stop" });
@@ -118,6 +126,9 @@ const VIEWS = {
 
 const NO_STACK = "(no stack)";
 const rhyper = (tool, args = {}) => invoke("rhyper_tool", { tool, args });
+let nodes = []; // other rhyper nodes (node_list)
+const vmId = (name, node) => (node ? `rhyper:${node}:${name}` : `rhyper:${name}`);
+const vmArgs = (v) => (v.node ? { name: v.name, node: v.node } : { name: v.name });
 
 /// docker ps prints labels as "k=v,k=v"; values may contain '=' but compose project names cannot contain ','.
 function composeProject(labels) {
@@ -148,7 +159,8 @@ const current = () => rows.find((r) => r.id === selected);
 let busy = false; // an action is running: no second action may interleave with it (e.g. Stop inside a Restart)
 const enabled = (act) => {
   if (busy) return false;
-  if (act === "new") return view === "machines";
+  if (act === "new" || act === "addnode") return view === "machines";
+  if (act === "rmnode") return view === "machines" && !!currentNode().nodeName;
   const r = current();
   return !!r && V().enabled(r, act);
 };
@@ -377,6 +389,13 @@ window.__TAURI__.event.listen("term-exit", ({ payload: sid }) => {
 
 async function run(act) {
   if (act === "new") return enabled("new") && openNewVm();
+  if (act === "addnode") return enabled("addnode") && openAddNode();
+  if (act === "rmnode") {
+    const n = currentNode().nodeName;
+    if (!enabled("rmnode") || !confirm(`Remove node ${n} from this computer? Its VMs keep running there.`)) return;
+    try { await rhyper("node_remove", { name: n }); node = null; } catch (e) { showError(e); }
+    return refresh();
+  }
   const r = current();
   if (!r || !enabled(act)) return;
   if (act === "logs") return openLogs(r);
@@ -478,6 +497,10 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("ctxmenu
 // New VM dialog
 function openNewVm() {
   $("newvm-form").reset();
+  const sel = $("newvm-form").node;
+  sel.replaceChildren(el("option", { value: "", textContent: "This computer" }),
+    ...nodes.filter((n) => n.online).map((n) => el("option", { value: n.name, textContent: `Node ${n.name}` })));
+  sel.value = currentNode().nodeName && nodes.find((n) => n.name === currentNode().nodeName)?.online ? currentNode().nodeName : "";
   $("newvm-error").hidden = true;
   syncBoot();
   $("newvm").showModal();
@@ -492,17 +515,19 @@ $("newvm-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = Object.fromEntries(new FormData(e.target));
   const args = { name: f.name.trim(), cpus: +f.cpus, memory_mb: +f.memory_mb };
+  if (f.node) args.node = f.node;
   if (f.boot === "kernel") {
     Object.assign(args, { kernel: f.kernel.trim() });
     if (f.initrd.trim()) args.initrd = f.initrd.trim();
     if (f.cmdline.trim()) args.cmdline = f.cmdline.trim();
+    if (f.agent) args.agent = true;
   } else args.disk = f.disk.trim();
   $("newvm-create").disabled = true;
   try {
     await rhyper("vm_create", args);
-    if (f.start) await rhyper("vm_start", { name: args.name });
+    if (f.start) await rhyper("vm_start", vmArgs(args));
     $("newvm").close();
-    selected = "rhyper:" + args.name;
+    selected = vmId(args.name, args.node);
     await refresh();
   } catch (err) {
     $("newvm-error").textContent = String(err);
@@ -520,3 +545,28 @@ $("win-close").addEventListener("click", () => appWindow.close());
 render();
 refresh();
 setInterval(() => { if (auto) refresh(); }, 5000);
+
+// Add node dialog
+function openAddNode() {
+  $("addnode-form").reset();
+  $("addnode-error").hidden = true;
+  $("addnode").showModal();
+}
+$("addnode-cancel").addEventListener("click", () => $("addnode").close());
+$("addnode-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = Object.fromEntries(new FormData(e.target));
+  const args = { name: f.name.trim(), address: f.address.trim(), fingerprint: f.fingerprint.replace(/[\s:]/g, ""), token: f.token.trim() };
+  $("addnode-ok").disabled = true;
+  try {
+    await rhyper("node_add", args);
+    $("addnode").close();
+    node = `Node ${args.name}`;
+    await refresh();
+  } catch (err) {
+    $("addnode-error").textContent = String(err);
+    $("addnode-error").hidden = false;
+  } finally {
+    $("addnode-ok").disabled = false;
+  }
+});

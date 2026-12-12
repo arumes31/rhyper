@@ -51,8 +51,8 @@ await reload();
 let r = await rows();
 check("grid lists all WSL distros", ["Ubuntu", "docker-desktop", T].every((n) => r.includes(n)), r);
 check("status bar counts machines", /3 machines, \d running/.test(await js(`document.getElementById('status').textContent`)));
-check("default column marks Ubuntu", await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === 'Ubuntu').cells[4].textContent === 'Yes'`));
-check("every WSL distro shown as protected", await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === 'docker-desktop').cells[5].textContent === 'Yes'`));
+check("default column marks Ubuntu", await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === 'Ubuntu').cells[5].textContent === 'Yes'`));
+check("every WSL distro shown as protected", await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === 'docker-desktop').cells[6].textContent === 'Yes'`));
 
 // Tree filter
 await js(`[...document.querySelectorAll('#tree div')].find(d => d.textContent.startsWith('rhyper machines')).click()`);
@@ -60,7 +60,7 @@ check("tree: rhyper machines shows empty state", (await rows()).length === 0 && 
 await js(`[...document.querySelectorAll('#tree div')].find(d => d.textContent.startsWith('WSL distributions')).click()`);
 check("tree: WSL distributions shows 3", (await rows()).length === 3);
 check("tree: count label (3)", await js(`[...document.querySelectorAll('#tree div')].some(d => d.textContent === 'WSL distributions(3)')`));
-await js(`[...document.querySelectorAll('#tree div')].find(d => d.textContent.startsWith('This computer')).click()`);
+await js(`[...document.querySelectorAll('#tree div')].find(d => d.textContent.startsWith('All machines')).click()`);
 
 // Search
 await js(`{ const s = document.getElementById('search'); s.value = 'TEST'; s.dispatchEvent(new Event('input')) }`);
