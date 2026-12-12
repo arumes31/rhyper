@@ -111,7 +111,17 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   refuses when the VM's memory plus the reserve exceeds the host's free RAM (`force: true` overrides);
   while WSL runs, `.wslconfig`'s `[wsl2] memory=` counts toward the reserve. With `nested_virt`,
   `vm_start` warns when WHP refuses nested virtualization on this host.
-- **Host:** `host_health` (version, uptime, VM counts, WHP, OpenVMM, warning when the Hyper-V role is
+- **Dashboard, Storage, Console wall, Network map:** **Dashboard** shows machines, running VMs,
+  host CPU (sampled every 10 s while the app is open, charted for the last hour), memory committed
+  vs total, alerts, WSL/Docker state, storage free, top consumers (by memory) and this session's
+  recent tasks. **Storage** shows free space per location (`host_storage`: the drives of
+  `RHYPER_HOME`, `vm_dir` and `disk_dir`), every VM disk and orphan with format, size and
+  allocation, the chain of a differencing disk, and Compact, Check, Resize and Convert.
+  **Console wall** shows live, view-only VNC thumbnails of running VMs (the serial log's tail
+  without a VNC port); click one to open it in the console dock, which holds one tab per VM.
+  **Virtual switches > Network map** draws switches, their VMs and NAT/external uplinks, with pan,
+  zoom and a minimap; drag a stopped VM onto a switch (or use Move) to reattach it.
+- **Host:** `host_health` (version, uptime, host CPU % and memory, VM counts, WHP, OpenVMM, warning when the Hyper-V role is
   on) and `host_diagnostics` (a support zip with secrets left out or redacted). The daemon logs to
   `daemon.log` in its runtime folder; logs rotate at 10 MB and keep 3 old files. VM events go to the
   Windows Application log under source "rhyper". Tokens and keys at rest are protected with DPAPI.

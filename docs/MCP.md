@@ -27,6 +27,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
 | `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `disk` | string |  |  |
+| `disk_size_gb` | integer |  | Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
 | `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
@@ -354,7 +355,7 @@ Forget a node.
 
 ## `host_health`
 
-Daemon version and uptime, VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.
+Daemon version and uptime, host CPU busy % since the previous host_health call, physical memory (total and available bytes), VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.
 
 No arguments.
 
@@ -371,6 +372,12 @@ Get the host settings, or change those given: reserve_mb (RAM kept for the host 
 ## `host_diagnostics`
 
 Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.
+
+No arguments.
+
+## `host_storage`
+
+Total and free bytes of the drives holding RHYPER_HOME and the vm_dir and disk_dir host settings.
 
 No arguments.
 
