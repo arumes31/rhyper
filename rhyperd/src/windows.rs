@@ -331,12 +331,22 @@ try {
             # links.fortinet.com/forticlient/win/vpnagent redirects here; Invoke-WebRequest fails on that redirect
             Invoke-WebRequest 'https://filestore.fortinet.com/forticlient/downloads/FortiClientVPNInstaller.exe' -OutFile $f -UseBasicParsing
             if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Fortinet') { throw 'installer is not signed by Fortinet' }
-            # an online downloader: seen stalling for good mid-download on Windows 11, so bounded
+            # an online downloader: it fetches FortiClientVPN.exe and starts it without /quiet, so that waits on its welcome
+            # dialog for ever (seen on Server 2022 and Windows 11). Once the download is there, stop it and run the payload quietly.
             $p = Start-Process $f -ArgumentList '/quiet /norestart' -PassThru
-            if (-not $p.WaitForExit(1800000)) { Stop-Process -Id $p.Id -Force; throw 'FortiClient VPN installer did not finish in 30 min (stalled download?)' }
-            if ($p.ExitCode -notin 0, 3010) { throw "FortiClient VPN installer exited $($p.ExitCode)" }
+            $full = "$env:TEMP\FortiClientVPN.exe"
+            for ($i = 0; $i -lt 180 -and -not $p.HasExited -and -not (Get-Process FortiClientVPN -ErrorAction SilentlyContinue); $i++) { Start-Sleep 10 }
+            Get-Process FortiClientVPNInstaller, FortiClientVPN -ErrorAction SilentlyContinue | Stop-Process -Force
+            if (-not (Test-Path $full)) { throw 'FortiClient VPN download did not finish in 30 min' }
+            if ((Get-AuthenticodeSignature $full).SignerCertificate.Subject -notmatch 'Fortinet') { throw 'FortiClientVPN.exe is not signed by Fortinet' }
+            $p = Start-Process $full -ArgumentList '/quiet /norestart' -PassThru
+            if (-not $p.WaitForExit(1800000)) { Stop-Process -Id $p.Id -Force; throw 'FortiClientVPN.exe /quiet did not finish in 30 min' }
+            if ($p.ExitCode -notin 0, 3010) { throw "FortiClientVPN.exe exited $($p.ExitCode)" }
+            if (-not (Test-Path "$env:ProgramFiles\Fortinet\FortiClient\FortiClient.exe")) { throw 'FortiClient.exe not found after install' }
         }
-        'codex-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1'))) }
+        # the installer asks y/N questions on a console (seen hanging the first-boot setup) unless CODEX_NON_INTERACTIVE is set
+        'codex-cli' = { $env:CODEX_NON_INTERACTIVE = '1'; & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1')))
+            if (-not (Test-Path "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe")) { throw 'codex.exe not found after install' } }
     }
     if ($Apps.Count -and ($Mode -ne 'setup' -or -not (Done-State 'apps'))) {
         Say 'phase=apps'
