@@ -41,10 +41,11 @@ fn serial(phase: &str) -> String { format!("echo 'RHYPER-SETUP: phase={phase}' >
 const MOUNT_SEED: &str = "mkdir -p /run/rhyper-seed; for d in /dev/sr*; do mount -o ro $d /run/rhyper-seed 2>/dev/null || continue; \
     [ -f /run/rhyper-seed/install.sh ] && break; umount /run/rhyper-seed; done";
 
-/// Subiquity autoinstall user-data (JSON is YAML). The agent comes from the seed into the target in late-commands.
+/// Subiquity autoinstall user-data (JSON is YAML). The agent comes from the seed into the target in late-commands
+/// (plain chroot: the Desktop installer's late-commands have no curtin on PATH).
 pub fn autoinstall(o: &Opts) -> String {
     let late = format!("{MOUNT_SEED}; mkdir -p /target/tmp/rhyper && cp /run/rhyper-seed/install.sh /run/rhyper-seed/agent.pub /run/rhyper-seed/rhyper-agent \
-        /run/rhyper-seed/rhyper-agent.service /run/rhyper-seed/rhyper-agent.openrc /target/tmp/rhyper/ && curtin in-target -- sh /tmp/rhyper/install.sh \
+        /run/rhyper-seed/rhyper-agent.service /run/rhyper-seed/rhyper-agent.openrc /target/tmp/rhyper/ && for m in dev proc sys run; do mount --bind /$m /target/$m 2>/dev/null; done; chroot /target sh /tmp/rhyper/install.sh; r=$?; for m in run sys proc dev; do umount /target/$m 2>/dev/null; done; [ $r = 0 ] \
         && rm -rf /target/tmp/rhyper && {}", serial("agent-installed"));
     let mut ssh = json!({ "install-server": true, "allow-pw": true });
     if let Some(k) = &o.ssh_key { ssh["authorized-keys"] = json!([k]); }
@@ -407,7 +408,7 @@ mod tests {
         let v: Value = serde_json::from_str(u.strip_prefix("#cloud-config\n").unwrap()).unwrap();
         assert_eq!(v["autoinstall"]["identity"]["password"], "$6$salt$hash");
         assert_eq!(v["autoinstall"]["shutdown"], "poweroff");
-        assert!(v["autoinstall"]["late-commands"][0].as_str().unwrap().contains("curtin in-target -- sh /tmp/rhyper/install.sh"));
+        assert!(v["autoinstall"]["late-commands"][0].as_str().unwrap().contains("chroot /target sh /tmp/rhyper/install.sh"));
         let p = preseed(Distro::Debian, &o());
         assert!(p.contains("d-i passwd/user-password-crypted password $6$salt$hash\n") && p.contains("d-i debian-installer/exit/poweroff boolean true"));
         assert!(p.contains("mirror/http/hostname string deb.debian.org") && p.contains("tasksel/first multiselect standard, ssh-server\n"));
