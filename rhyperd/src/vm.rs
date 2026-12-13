@@ -850,6 +850,11 @@ impl Store {
         }
         vm.pid = Some(pid);
         self.save(&vm)?;
+        if agent_port.is_some() {
+            // take OpenVMM's single COM2 connection now, so no other local program connects to the agent channel first
+            let (st, n) = (Store { root: self.root.clone(), openvmm: self.openvmm.clone() }, name.to_string());
+            std::thread::spawn(move || { let _ = st.agent_call(&n, "ping", "", "", std::time::Duration::from_secs(5)); });
+        }
         Ok(pid)
     }
 

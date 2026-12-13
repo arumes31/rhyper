@@ -2,7 +2,7 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -107,12 +107,14 @@ pub struct AgentConn {
     stream: BufReader<TcpStream>,
     last: u64,
     key: SigningKey,
+    /// The agent's session id from its last ping reply (agents before sessions send none).
+    session: Option<String>,
 }
 
 impl AgentConn {
     pub fn connect(port: u16, key: SigningKey) -> Result<AgentConn, String> {
         let s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("agent serial port: {e}"))?;
-        Ok(AgentConn { stream: BufReader::new(s), last: 0, key })
+        Ok(AgentConn { stream: BufReader::new(s), last: 0, key, session: None })
     }
 
     fn next_n(&mut self) -> u64 {
@@ -131,19 +133,21 @@ impl AgentConn {
         let n = self.next_n();
         let mut msg = json!({ "n": n, "op": op, "sh": sh });
         if !shell.is_empty() { msg["shell"] = shell.into(); }
+        if let Some(sess) = &self.session { msg["s"] = sess.as_str().into(); }
         let msg = msg.to_string();
         let sig: String = crate::secret::hex(&self.key.sign(msg.as_bytes()).to_bytes());
         let s = self.stream.get_mut();
-        writeln!(s, "{}", json!({ "msg": msg, "sig": sig })).map_err(|e| e.to_string())?;
+        s.write_all(format!("{}\n", json!({ "msg": msg, "sig": sig })).as_bytes()).map_err(|e| e.to_string())?;
         let end = Instant::now() + timeout;
         loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err("timeout".into()); }
             self.stream.get_ref().set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
             let mut line = String::new();
-            match self.stream.read_line(&mut line) {
-                Ok(0) => return Err("agent connection closed".into()),
-                Ok(_) => {}
+            // command output comes back in one line: allow a lot, but not without limit
+            match crate::daemon::read_line_max(&mut self.stream, 256 << 20, &mut line) {
+                Ok(false) => return Err("agent connection closed".into()),
+                Ok(true) => {}
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err("timeout".into()),
                 Err(e) => return Err(e.to_string()),
             }
@@ -160,7 +164,10 @@ impl AgentConn {
         let end = Instant::now() + timeout;
         loop {
             match self.request("ping", "", Duration::from_secs(1)) {
-                Ok(v) if v["ok"] == true => return Ok(v["out"].as_str().unwrap_or("").to_string()),
+                Ok(v) if v["ok"] == true => {
+                    self.session = v["session"].as_str().map(str::to_string);
+                    return Ok(v["out"].as_str().unwrap_or("").to_string());
+                }
                 Ok(v) => return Err(format!("guest agent refused: {}", v["err"].as_str().unwrap_or(""))),
                 Err(e) if e == "timeout" && Instant::now() < end => continue,
                 Err(e) => return Err(format!("guest agent not reachable: {e}")),
@@ -174,7 +181,12 @@ impl AgentConn {
 
     /// One op (exec, info...); errors when the agent refuses it, e.g. "guest agent: unknown op info".
     pub fn call(&mut self, op: &str, sh: &str, shell: &str, timeout: Duration) -> Result<(i64, String, String), String> {
-        let v = self.request_in(op, sh, shell, timeout)?;
+        let mut v = self.request_in(op, sh, shell, timeout)?;
+        if v["ok"] != true && v["err"].as_str().is_some_and(|e| e.contains("stale session")) {
+            // the guest rebooted under an open connection: take the new session, then send the request once more
+            self.wait_ready(Duration::from_secs(10))?;
+            v = self.request_in(op, sh, shell, timeout)?;
+        }
         if v["ok"] != true { return Err(format!("guest agent: {}", v["err"].as_str().unwrap_or("exec failed"))); }
         Ok((v["code"].as_i64().unwrap_or(-1), v["out"].as_str().unwrap_or("").into(), v["err"].as_str().unwrap_or("").into()))
     }

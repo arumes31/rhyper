@@ -5,3 +5,4 @@ ui/src-tauri/gen/schemas/
 target-int/
 __pycache__/
 target-*/
+target-audit/
