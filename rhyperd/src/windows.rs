@@ -25,7 +25,8 @@ pub fn tools() -> Value {
             "users": { "type": "array", "description": "more local accounts", "items": { "type": "object", "required": ["name", "password"], "properties": { "name": s, "password": s, "admin": { "type": "boolean" }, "full_name": s } } },
             "domain": { "type": "object", "description": "optional unattended domain join (needs a reachable domain controller)", "required": ["name", "join_user", "join_password"], "properties": { "name": s, "join_user": s, "join_password": s, "ou": s } },
             "domain_users": { "type": "array", "items": s, "description": "DOMAIN\\user accounts added to local Administrators" },
-            "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget package ids; Hyper-V, WSL, Sandbox and Docker Desktop turn on nested_virt" },
+            "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget package ids" },
+            "nested_virt": { "type": "boolean", "default": false, "description": "expose virtualization extensions. OpenVMM on WHP cannot combine it with VMBus (synic), which the network and disks need, so such a VM does not start; Hyper-V, WSL 2, Sandbox and Docker Desktop install but do not run without it" },
             "features": { "type": "array", "items": s, "description": "Windows features before the apps: friendly names (windows_catalog) or raw optional-feature / server-feature names" },
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
@@ -77,7 +78,7 @@ pub const FEATURES: &[(&str, &str, &str)] = &[
     ("iis", "IIS-WebServerRole", "Web-Server"), ("containers", "Containers", "Containers"), ("netfx3", "NetFx3", "NET-Framework-Core"),
     ("sandbox", "Containers-DisposableClientVM", ""), ("openssh-server", "", ""),
 ];
-/// Apps and features that need nested virtualization in the guest.
+/// Apps and features that need nested virtualization in the guest to run (listed by windows_catalog).
 const NESTED: &[&str] = &["docker-desktop", "Docker.DockerDesktop", "hyper-v", "wsl", "sandbox", "Microsoft-Hyper-V-All", "Hyper-V", "VirtualMachinePlatform", "Containers-DisposableClientVM"];
 
 /// Catalog names to winget ids / scripts; a raw id (with a '.') passes through.
@@ -101,8 +102,6 @@ pub fn resolve_features(f: &[String]) -> Result<Vec<(String, String)>, String> {
         Ok((x.clone(), x.clone()))
     }).collect()
 }
-
-pub fn needs_nested(apps: &[String], features: &[String]) -> bool { apps.iter().chain(features).any(|x| NESTED.iter().any(|n| n.eq_ignore_ascii_case(x))) }
 
 pub fn catalog() -> Value {
     json!({ "apps": APPS.iter().map(|(n, ids)| json!({ "name": n, "installs": ids })).collect::<Vec<_>>(),
@@ -129,7 +128,6 @@ pub struct Opts {
     pub features: Vec<(String, String)>,
 }
 
-fn strs_of(a: &Value, k: &str) -> Vec<String> { a.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default() }
 
 fn opts(a: &Value, vm: &str) -> Result<Opts, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
@@ -287,14 +285,27 @@ try {
     if ($Mode -eq 'setup' -and -not (Done-State 'ssh')) {
         Say 'phase=ssh'
         $c = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
-        if ($c.State -ne 'Installed') { Add-WindowsCapability -Online -Name $c.Name | Out-Null }
+        if ($c.State -ne 'Installed') {
+            # the capability comes from Windows Update and can hang for hours (seen on Windows 11 26H2): bounded, then Microsoft's Win32-OpenSSH MSI
+            $j = Start-Job { param($n) Add-WindowsCapability -Online -Name $n } -ArgumentList $c.Name
+            if (-not (Wait-Job $j -Timeout 900)) {
+                Stop-Job $j -ErrorAction SilentlyContinue
+                Say 'Add-WindowsCapability OpenSSH.Server timed out after 15 min; installing Win32-OpenSSH (github.com/PowerShell/Win32-OpenSSH)'
+                $rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'rhyper-setup' }
+                $u = ($rel.assets | Where-Object name -like 'OpenSSH-Win64-*.msi' | Select-Object -First 1).browser_download_url
+                $f = "$env:TEMP\OpenSSH-Win64.msi"; Invoke-WebRequest $u -OutFile $f -UseBasicParsing
+                if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Microsoft') { throw 'OpenSSH MSI is not signed by Microsoft' }
+                $p = Start-Process msiexec.exe "/i `"$f`" /qn /norestart" -Wait -PassThru
+                if ($p.ExitCode -notin 0, 3010) { throw "OpenSSH MSI exited $($p.ExitCode)" }
+            }
+        }
         Set-Service sshd -StartupType Automatic; Start-Service sshd
         Remove-NetFirewallRule -Name 'rhyper-ssh' -ErrorAction SilentlyContinue
         New-NetFirewallRule -Name 'rhyper-ssh' -DisplayName 'OpenSSH Server (rhyper)' -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow -Profile Any | Out-Null
         Say "sshd $((Get-Service sshd).Status)"
         Mark 'ssh'
     }
-    if ($Features.Count -and -not (Done-State 'features')) {
+    if ($Features.Count -and ($Mode -ne 'setup' -or -not (Done-State 'features'))) {
         Say 'phase=features'
         $server = (Get-CimInstance Win32_OperatingSystem).ProductType -ne 1
         $restart = $false
@@ -322,12 +333,24 @@ try {
             # links.fortinet.com/forticlient/win/vpnagent redirects here; Invoke-WebRequest fails on that redirect
             Invoke-WebRequest 'https://filestore.fortinet.com/forticlient/downloads/FortiClientVPNInstaller.exe' -OutFile $f -UseBasicParsing
             if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Fortinet') { throw 'installer is not signed by Fortinet' }
-            $p = Start-Process $f -ArgumentList '/quiet /norestart' -Wait -PassThru
-            if ($p.ExitCode -notin 0, 3010) { throw "FortiClient VPN installer exited $($p.ExitCode)" }
+            # an online downloader: it fetches FortiClientVPN.exe and starts it without /quiet, so that waits on its welcome
+            # dialog for ever (seen on Server 2022 and Windows 11). Once the download is there, stop it and run the payload quietly.
+            $p = Start-Process $f -ArgumentList '/quiet /norestart' -PassThru
+            $full = "$env:TEMP\FortiClientVPN.exe"
+            for ($i = 0; $i -lt 180 -and -not $p.HasExited -and -not (Get-Process FortiClientVPN -ErrorAction SilentlyContinue); $i++) { Start-Sleep 10 }
+            Get-Process FortiClientVPNInstaller, FortiClientVPN -ErrorAction SilentlyContinue | Stop-Process -Force
+            if (-not (Test-Path $full)) { throw 'FortiClient VPN download did not finish in 30 min' }
+            if ((Get-AuthenticodeSignature $full).SignerCertificate.Subject -notmatch 'Fortinet') { throw 'FortiClientVPN.exe is not signed by Fortinet' }
+            $p = Start-Process $full -ArgumentList '/quiet /norestart' -PassThru
+            if (-not $p.WaitForExit(1800000)) { Stop-Process -Id $p.Id -Force; throw 'FortiClientVPN.exe /quiet did not finish in 30 min' }
+            if ($p.ExitCode -notin 0, 3010) { throw "FortiClientVPN.exe exited $($p.ExitCode)" }
+            if (-not (Test-Path "$env:ProgramFiles\Fortinet\FortiClient\FortiClient.exe")) { throw 'FortiClient.exe not found after install' }
         }
-        'codex-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1'))) }
+        # the installer asks y/N questions on a console (seen hanging the first-boot setup) unless CODEX_NON_INTERACTIVE is set
+        'codex-cli' = { $env:CODEX_NON_INTERACTIVE = '1'; & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1')))
+            if (-not (Test-Path "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe")) { throw 'codex.exe not found after install' } }
     }
-    if ($Apps.Count -and -not (Done-State 'apps')) {
+    if ($Apps.Count -and ($Mode -ne 'setup' -or -not (Done-State 'apps'))) {
         Say 'phase=apps'
         $wg = { Get-Command winget.exe -ErrorAction SilentlyContinue }
         for ($i = 0; ($Apps | Where-Object { $_ -notlike 'script:*' }) -and -not (& $wg) -and $i -lt 20; $i++) {
@@ -336,12 +359,15 @@ try {
         }
         if (($Apps | Where-Object { $_ -notlike 'script:*' }) -and -not (& $wg)) {
             Say 'bootstrapping winget (Microsoft.WinGet.Client: App Installer, VCLibs, UI.Xaml)'
-            try {
+            # bounded: Repair-WinGetPackageManager was seen spinning for over an hour on Server 2022
+            $j = Start-Job {
                 Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
                 Set-PSRepository PSGallery -InstallationPolicy Trusted
                 Install-Module Microsoft.WinGet.Client -Force -Scope AllUsers
                 Repair-WinGetPackageManager -AllUsers -Latest -Force
-            } catch { Say "winget bootstrap failed: $($_.Exception.Message)" }
+            }
+            if (-not (Wait-Job $j -Timeout 600)) { Stop-Job $j -ErrorAction SilentlyContinue; Say 'winget bootstrap timed out after 10 min' }
+            else { try { Receive-Job $j -ErrorAction Stop | Out-Null } catch { Say "winget bootstrap failed: $($_.Exception.Message)" } }
             $env:Path += ";$env:LOCALAPPDATA\Microsoft\WindowsApps"
             # Server: App Installer may install without the alias; call it by path
             $p = Get-ChildItem "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1
@@ -361,7 +387,8 @@ try {
                 $code = $LASTEXITCODE
                 if ($code -eq -1978335189) { $code = 0 } # already installed
             }
-            if ($code -ne 0) { throw "winget install exited $code" }
+            # e.g. Tailscale's installer fails under winget on Windows 11 26H2 (-1978335138): its manifest's installer directly
+            if ($code -ne 0) { Say "winget install exited $code; trying the winget-pkgs manifest"; Install-FromManifest $id; Say "installed $id (manifest)"; continue }
             Say "installed $id (winget)"
           } catch { Say "item-failed: ${id}: $($_.Exception.Message)" }
         }
@@ -567,7 +594,8 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             drives: vec![dvd(&iso), dvd(&media)],
             port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
             notes: "unattended Windows install (vm_install_windows)".into(),
-            nested_virt: needs_nested(&strs_of(a, "apps"), &strs_of(a, "features")),
+            // not derived from the apps: OpenVMM on WHP refuses VMBus with nested virtualization, so the VM would not start
+            nested_virt: a.get("nested_virt").and_then(Value::as_bool).unwrap_or(false),
             ..Default::default()
         };
         store.create(VmConfig { name: name.clone(), agent: true, cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 8192) as u32, disk: Some(disk), settings, ..Default::default() })
@@ -599,15 +627,26 @@ fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
     let script = setup_ps1(&o, "apps");
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = store.vm_dir(name).join("install-apps.log");
-    let mut child = std::process::Command::new("ssh")
-        .args(["-p", &port.to_string(), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ConnectTimeout=15",
-            &format!("{user}@127.0.0.1"), "powershell -NoProfile -ExecutionPolicy Bypass -Command -"])
+    let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    // a script on ssh's stdin stalls past a few KB on Server 2022's inbox OpenSSH: copy it over with scp, then run the file
+    let local = store.vm_dir(name).join("install-apps.ps1");
+    std::fs::write(&local, &script).map_err(|e| e.to_string())?;
+    let common = |c: &mut std::process::Command| { c.args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ConnectTimeout=15"])
         // ssh asks rhyperd itself for the password (see main): it is only in this child's environment
-        .env("SSH_ASKPASS", &exe).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", &pw)
-        .stdin(std::process::Stdio::piped()).stdout(std::fs::File::create(&log).map_err(|e| e.to_string())?).stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000).spawn().map_err(|e| format!("ssh: {e}"))?;
-    let mut stdin = child.stdin.take().unwrap();
-    std::thread::spawn(move || { let _ = stdin.write_all(script.as_bytes()); drop(stdin); let _ = child.wait(); });
+        .env("SSH_ASKPASS", &exe).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", &pw).stdin(std::process::Stdio::null()).creation_flags(0x0800_0000); };
+    let mut scp = std::process::Command::new("scp");
+    common(&mut scp);
+    scp.args(["-P", &port.to_string()]).arg(&local).arg(format!("{user}@127.0.0.1:C:/rhyper/install-apps.ps1"))
+        .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out.try_clone().map_err(|e| e.to_string())?);
+    let mut ssh = std::process::Command::new("ssh");
+    common(&mut ssh);
+    ssh.args(["-p", &port.to_string(), &format!("{user}@127.0.0.1"),
+        "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\rhyper\\install-apps.ps1"])
+        .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
+    std::thread::spawn(move || {
+        if scp.status().map(|s| s.success()).unwrap_or(false) { let _ = ssh.status(); }
+        let _ = std::fs::remove_file(local);
+    });
     Ok(format!("installing on {name} over SSH (port {port}); progress in vm_install_status and {}", log.display()))
 }
 
@@ -682,7 +721,6 @@ mod tests {
         assert!(o2.apps.contains(&"Microsoft.VCRedist.2015+.x86".into()) && o2.apps.contains(&"script:claude-cli".into()));
         let s = setup_ps1(&o2, "setup");
         assert!(s.contains("$Features = @('TelnetClient|Telnet-Client','Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform|Microsoft-Windows-Subsystem-Linux','Foo-Bar|Foo-Bar')"), "{}", &s[..600]);
-        assert!(needs_nested(&["docker-desktop".into()], &[]) && needs_nested(&[], &["Hyper-V".into()]) && !needs_nested(&["7zip".into()], &["telnet".into()]));
     }
     #[test]
     fn script_parses() {
