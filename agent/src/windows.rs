@@ -139,9 +139,24 @@ mod tests {
         assert_eq!((r["out"].as_str().map(str::trim), r["err"].as_str().map(str::trim), r["code"].as_i64()), (Some("out"), Some("err"), Some(3)), "{r}");
         let r = run(&msg(r#"echo "a b" & exit /b 4"#, "cmd"), "S");
         assert_eq!((r["out"].as_str().map(str::trim), r["code"].as_i64()), (Some("\"a b\""), Some(4)), "{r}");
-        // a quoted program path stays quoted (cmd /S /C)
-        let r = run(&msg(r#""C:\Windows\System32\where.exe" /Q cmd.exe & exit /b 5"#, "cmd"), "S");
-        assert_eq!(r["code"].as_i64(), Some(5), "{r}");
+        // a quoted program path with spaces stays quoted (cmd /S /C): where.exe from such a folder finds cmd.exe
+        let d = std::env::temp_dir().join(format!("rhyper q {}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::copy(r"C:\Windows\System32\where.exe", d.join("where.exe")).unwrap();
+        let r = run(&msg(&format!(r#""{}" cmd.exe"#, d.join("where.exe").display()), "cmd"), "S");
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(r["code"].as_i64(), Some(0), "{r}");
+        assert!(r["out"].as_str().unwrap().to_ascii_lowercase().contains("cmd.exe"), "{r}");
+    }
+
+    #[test]
+    fn exec_is_killed_with_its_children_at_the_deadline() {
+        let t = std::time::Instant::now();
+        let mut m = msg("Write-Output before; Start-Process -NoNewWindow -Wait ping.exe '-n 60 127.0.0.1'", "");
+        m.t = 2;
+        let r = run(&m, "S");
+        assert!(t.elapsed().as_secs() < 15 && r["code"] == -1 && r["err"].as_str().unwrap().contains("killed after 2 s"), "{r}");
+        assert!(r["out"].as_str().unwrap().contains("before"), "{r}");
     }
 
     #[test]
