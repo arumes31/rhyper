@@ -370,7 +370,7 @@ def catalog():
         m.role(n, "features", names=["Print-Services", "Print-Server"])
         return m.ps(n, r"""$ErrorActionPreference = 'Stop'
 if (-not (Get-PrinterPort LAB-PDF -ErrorAction SilentlyContinue)) { Add-PrinterPort -Name LAB-PDF -PrinterHostAddress 192.168.123.250 }
-if (-not (Get-Printer LabPrinter -ErrorAction SilentlyContinue)) { Add-Printer -Name LabPrinter -DriverName 'Microsoft Print To PDF' -PortName LAB-PDF -Shared -ShareName LabPrinter }
+if (-not (Get-Printer LabPrinter -ErrorAction SilentlyContinue)) { Add-PrinterDriver -Name 'Generic / Text Only'; Add-Printer -Name LabPrinter -DriverName 'Generic / Text Only' -PortName LAB-PDF -Shared -ShareName LabPrinter }
 $p = Get-Printer LabPrinter; "$($p.Name) shared as \\LAB-FS2\$($p.ShareName), driver $($p.DriverName); spooler $((Get-Service Spooler).Status)" """)
     def ftp(m, n="lab-fs2"):
         m.role(n, "features", names=["Web-Ftp-Server", "Web-Mgmt-Console"])
@@ -381,7 +381,8 @@ $c = New-Object Net.Sockets.TcpClient('127.0.0.1', 21); $r = New-Object IO.Strea
     def wsus(m, n="lab-ca"):
         m.role(n, "features", names=["UpdateServices", "UpdateServices-WidDB", "UpdateServices-Services", "UpdateServices-UI"])
         return m.ps(n, r"""New-Item -ItemType Directory -Force C:\WSUS | Out-Null; & "$env:ProgramFiles\Update Services\Tools\wsusutil.exe" postinstall CONTENT_DIR=C:\WSUS | Out-Null
-$w = Get-WsusServer; "WSUS $($w.Version) on port $($w.PortNumber)" """, 1800)
+Start-Service W3SVC, WsusService  # a repeated postinstall leaves both stopped
+$w = Get-WsusServer -Name localhost -PortNumber 8530; "WSUS $($w.Version) on port $($w.PortNumber)" """, 1800)
     def rds(m, n="lab-w19"):
         m.role(n, "features", names=["RDS-RD-Server"])
         return m.ps(n, "(Get-WindowsFeature RDS-RD-Server).InstallState.ToString() + '; TermService ' + (Get-Service TermService).Status + '; licensing grace period applies (no RD Licensing server)'")
@@ -404,7 +405,7 @@ if (-not (Get-Service ServerManagementGateway, WindowsAdminCenter -ErrorAction S
   if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Microsoft') { throw 'WAC installer not signed by Microsoft' }
   $p = Start-Process $f '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru; if ($p.ExitCode) { throw "WAC installer exited $($p.ExitCode)" } }
 $s = Get-Service ServerManagementGateway, WindowsAdminCenter -ErrorAction SilentlyContinue | Select-Object -First 1
-$r = try { (Invoke-WebRequest https://localhost -UseBasicParsing -TimeoutSec 30).StatusCode } catch { $_.Exception.Message }
+$r = curl.exe -k -s -m 30 -o NUL -w '%{http_code}' https://localhost  # self-signed gateway certificate
 "$($s.Name) $($s.Status); https://localhost: $r" """, 1800)
     m = Mcp()
     for name, fn in (("Print Server", print_server), ("FTP", ftp), ("RDS Session Host", rds), ("WSUS", wsus), ("nested Hyper-V", nested_hyperv),
