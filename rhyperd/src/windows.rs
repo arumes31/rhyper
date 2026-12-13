@@ -26,7 +26,7 @@ pub fn tools() -> Value {
             "domain": { "type": "object", "description": "optional unattended domain join (needs a reachable domain controller)", "required": ["name", "join_user", "join_password"], "properties": { "name": s, "join_user": s, "join_password": s, "ou": s } },
             "domain_users": { "type": "array", "items": s, "description": "DOMAIN\\user accounts added to local Administrators" },
             "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget package ids" },
-            "nested_virt": { "type": "boolean", "default": false, "description": "expose virtualization extensions. OpenVMM on WHP has no VMBus with it, so disks go on PCIe NVMe, the NIC is virtio-net (Windows has no inbox driver: no network until virtio-win is installed) and there is no VNC; untested for Windows installs. For Docker without it: the docker-ce app (Windows containers, process isolation) and DOCKER_HOST=ssh:// to a Linux Docker VM" },
+            "nested_virt": { "type": "boolean", "default": false, "description": "expose virtualization extensions (Hyper-V, WSL 2, Sandbox, Docker Desktop). The VM is then installed on the BIOS chipset (MBR, no Secure Boot or TPM, so not Windows 11) without VMBus, and the pinned virtio-win drivers (NetKVM network, vioinput VNC keyboard and mouse) are installed first from a DVD" },
             "features": { "type": "array", "items": s, "description": "Windows features before the apps: friendly names (windows_catalog) or raw optional-feature / server-feature names" },
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
@@ -40,6 +40,13 @@ pub fn tools() -> Value {
             "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget ids" }, "features": { "type": "array", "items": s },
             "user": { "type": "string", "description": "a local administrator" }, "password": s,
             "ssh_port": { "type": "integer", "description": "host port forwarded to the guest's 22; default: from the VM's port_forwards" } } } },
+        { "name": "vm_windows_virtio", "description": "Install the virtio-win NetKVM (network) and vioinput (VNC keyboard and mouse) drivers in a Windows VM, for nested_virt VMs (no VMBus) that were not installed with them. Stopped VM: attaches the pinned, SHA-256-checked virtio-win ISO as a DVD; start it and call again. Running VM with the ISO: installs the drivers through the guest agent (each driver catalog must be validly signed).",
+          "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
+        { "name": "vm_docker_link", "description": "Give a Windows VM a docker CLI that uses a Linux VM's Docker Engine over SSH: makes a key in the Windows guest, authorizes it for linux_user on the Linux VM, pins the Linux VM's SSH host key, writes a machine-wide ssh_config host 'rhyper-docker', and sets DOCKER_HOST=ssh://rhyper-docker machine-wide. Installs the pinned docker CLI if missing. Both VMs must run with the guest agent and share a rhyper switch (or give host); the Linux VM needs Docker (vm_linux_apps docker).",
+          "inputSchema": { "type": "object", "required": ["windows", "linux"], "properties": { "windows": name, "linux": name,
+            "linux_user": { "type": "string", "default": "rhyper", "description": "account on the Linux VM; it joins the docker group" },
+            "windows_user": { "type": "string", "description": "a non-administrator Windows account that may use the key too (administrators always can)" },
+            "host": { "type": "string", "description": "address of the Linux VM as the Windows VM reaches it; default: its address on a switch both VMs share" } } } },
         { "name": "windows_catalog", "description": "App names and Windows feature names that vm_install_windows and vm_install_apps accept, with the winget ids or feature names they map to.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_install_status", "description": "Progress of vm_install_windows or vm_install_linux. Windows: phase, progress lines, done or failed from the VM's serial log; once done and the VM is off, deletes the answer media. Linux: phase installing (copy, resize, seed, start), failed, stopped, booting (agent not answering yet), cloud-init (first boot running), ready or ready_with_errors, with hostname and IPs once the agent answers.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 20 } } } }
@@ -52,6 +59,8 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
         "vm_install_status" => Some(status(store, a)),
         "vm_install_apps" => Some(install_apps(store, a)),
         "windows_catalog" => Some(Ok(serde_json::to_string_pretty(&catalog()).unwrap())),
+        "vm_windows_virtio" => Some(windows_virtio(store, a)),
+        "vm_docker_link" => Some(docker_link(store, a)),
         _ => None,
     }
 }
@@ -128,6 +137,8 @@ pub struct Opts {
     pub domain_users: Vec<String>, pub apps: Vec<String>, pub windows_updates: bool,
     /// (client, server) feature names
     pub features: Vec<(String, String)>,
+    /// nested_virt: BIOS (MBR) layout, and the virtio-win drivers (NetKVM, vioinput) from their DVD before anything else
+    pub virtio: bool,
 }
 
 
@@ -155,6 +166,7 @@ fn opts(a: &Value, vm: &str) -> Result<Opts, String> {
         timezone: s("timezone").unwrap_or("UTC".into()), computer_name: cn,
         admin_user: req("admin_user")?, admin_password: req("admin_password")?, users, domain,
         domain_users: strs("domain_users"), apps: resolve_apps(&strs("apps"))?, features: resolve_features(&strs("features"))?, windows_updates: a.get("windows_updates").and_then(Value::as_bool).unwrap_or(true),
+        virtio: false,
     })
 }
 
@@ -163,6 +175,29 @@ fn generic_key(edition: &str) -> Option<&'static str> {
     let e = edition.to_ascii_lowercase();
     [("pro", "VK7JG-NPHTM-C97JM-9MPGT-3V66T"), ("home", "YTMG3-N6DKC-DKB77-7M9GH-8HVX7"), ("education", "YNMGQ-8RYV3-4PGQ3-C8XTP-7CFBY"), ("enterprise", "XGVPP-NMH47-7TTHJ-W3FW7-8HV2C")]
         .iter().find(|(k, _)| e.ends_with(k)).map(|(_, v)| *v)
+}
+
+/// Disk layout: GPT for UEFI; MBR with an active system partition for BIOS (nested_virt VMs).
+fn partitions(bios: bool) -> &'static str {
+    if bios {
+        concat!("<CreatePartitions>\n",
+            "        <CreatePartition wcm:action=\"add\"><Order>1</Order><Type>Primary</Type><Size>500</Size></CreatePartition>\n",
+            "        <CreatePartition wcm:action=\"add\"><Order>2</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>\n",
+            "      </CreatePartitions><ModifyPartitions>\n",
+            "        <ModifyPartition wcm:action=\"add\"><Order>1</Order><PartitionID>1</PartitionID><Format>NTFS</Format><Label>System</Label><Active>true</Active></ModifyPartition>\n",
+            "        <ModifyPartition wcm:action=\"add\"><Order>2</Order><PartitionID>2</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>\n",
+            "      </ModifyPartitions>")
+    } else {
+        concat!("<CreatePartitions>\n",
+            "        <CreatePartition wcm:action=\"add\"><Order>1</Order><Type>EFI</Type><Size>260</Size></CreatePartition>\n",
+            "        <CreatePartition wcm:action=\"add\"><Order>2</Order><Type>MSR</Type><Size>16</Size></CreatePartition>\n",
+            "        <CreatePartition wcm:action=\"add\"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>\n",
+            "      </CreatePartitions><ModifyPartitions>\n",
+            "        <ModifyPartition wcm:action=\"add\"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>\n",
+            "        <ModifyPartition wcm:action=\"add\"><Order>2</Order><PartitionID>2</PartitionID></ModifyPartition>\n",
+            "        <ModifyPartition wcm:action=\"add\"><Order>3</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>\n",
+            "      </ModifyPartitions>")
+    }
 }
 
 pub fn unattend_xml(o: &Opts) -> String {
@@ -176,18 +211,10 @@ pub fn unattend_xml(o: &Opts) -> String {
     let pe = comp("windowsPE", "Microsoft-Windows-International-Core-WinPE", &format!("      <SetupUILanguage><UILanguage>{l}</UILanguage></SetupUILanguage>\n{intl}"))
         + &comp("windowsPE", "Microsoft-Windows-Setup", &format!(concat!(
             "      <RunSynchronous>{}</RunSynchronous>\n",
-            "      <DiskConfiguration><Disk wcm:action=\"add\"><DiskID>0</DiskID><WillWipeDisk>true</WillWipeDisk><CreatePartitions>\n",
-            "        <CreatePartition wcm:action=\"add\"><Order>1</Order><Type>EFI</Type><Size>260</Size></CreatePartition>\n",
-            "        <CreatePartition wcm:action=\"add\"><Order>2</Order><Type>MSR</Type><Size>16</Size></CreatePartition>\n",
-            "        <CreatePartition wcm:action=\"add\"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>\n",
-            "      </CreatePartitions><ModifyPartitions>\n",
-            "        <ModifyPartition wcm:action=\"add\"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>\n",
-            "        <ModifyPartition wcm:action=\"add\"><Order>2</Order><PartitionID>2</PartitionID></ModifyPartition>\n",
-            "        <ModifyPartition wcm:action=\"add\"><Order>3</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>\n",
-            "      </ModifyPartitions></Disk></DiskConfiguration>\n",
+            "      <DiskConfiguration><Disk wcm:action=\"add\"><DiskID>0</DiskID><WillWipeDisk>true</WillWipeDisk>{}</Disk></DiskConfiguration>\n",
             "      <ImageInstall><OSImage><InstallFrom><MetaData wcm:action=\"add\"><Key>/IMAGE/NAME</Key><Value>{}</Value></MetaData></InstallFrom>\n",
-            "        <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo></OSImage></ImageInstall>\n",
-            "      <UserData><AcceptEula>true</AcceptEula>{}</UserData>\n"), com1("windowsPE", 1), x(&o.edition), key));
+            "        <InstallTo><DiskID>0</DiskID><PartitionID>{}</PartitionID></InstallTo></OSImage></ImageInstall>\n",
+            "      <UserData><AcceptEula>true</AcceptEula>{}</UserData>\n"), com1("windowsPE", 1), partitions(o.virtio), x(&o.edition), if o.virtio { 2 } else { 3 }, key));
     let join = o.domain.as_ref().map(|(d, u, p, ou)| comp("specialize", "Microsoft-Windows-UnattendedJoin", &format!(
         "      <Identification><Credentials><Domain>{}</Domain><Username>{}</Username><Password>{}</Password></Credentials><JoinDomain>{}</JoinDomain>{}</Identification>\n",
         x(d), x(u), x(p), x(d), if ou.is_empty() { String::new() } else { format!("<MachineObjectOU>{}</MachineObjectOU>", x(ou)) }))).unwrap_or_default();
@@ -213,11 +240,33 @@ pub fn unattend_xml(o: &Opts) -> String {
 
 /// The setup script. Holds no secrets: the Tailscale key is read from the answer media at run time.
 /// `mode`: "setup" (first boot, with resume task, updates and shutdown) or "apps" (vm_install_apps over SSH).
+/// docker-ce app and vm_docker_link: the pinned Docker static build for Windows. Its binaries are not Authenticode-signed
+/// and Docker publishes no checksum, so the zip's hash is pinned here. To update: take a version from
+/// https://download.docker.com/win/static/stable/x86_64/, run `Get-FileHash -Algorithm SHA256` on its zip, change both.
+pub const DOCKER_VERSION: &str = "29.10.2";
+pub const DOCKER_SHA256: &str = "3438BFA948DBDC580C02D2F8679589A3FF18876192EE5EC999275B27A67B54BF";
+
 pub fn setup_ps1(o: &Opts, mode: &str) -> String {
     let list = |v: &[String]| format!("@({})", v.iter().map(|s| q(s)).collect::<Vec<_>>().join(","));
     let feats = list(&o.features.iter().map(|(c, s)| format!("{c}|{s}")).collect::<Vec<_>>());
-    format!("$Apps = {}\n$DomainUsers = {}\n$Updates = ${}\n$AdminUser = {}\n$Features = {feats}\n$Mode = {}\n{}", list(&o.apps), list(&o.domain_users), o.windows_updates, q(&o.admin_user), q(mode), SETUP_BODY)
+    format!("$Apps = {}\n$DomainUsers = {}\n$Updates = ${}\n$AdminUser = {}\n$Features = {feats}\n$Mode = {}\n$Virtio = ${}\n$DockerVersion = '{DOCKER_VERSION}'; $DockerSha256 = '{DOCKER_SHA256}'\n{}", list(&o.apps), list(&o.domain_users), o.windows_updates, q(&o.admin_user), q(mode), o.virtio, SETUP_BODY.replace("VIRTIO_FN\n", &format!("{VIRTIO_FN}\n")))
 }
+
+/// Installs NetKVM (virtio-net) and vioinput (virtio keyboard/tablet) from the virtio-win DVD for this Windows
+/// version; for nested_virt VMs, which have no VMBus NIC or input. Each catalog must be validly signed.
+pub const VIRTIO_FN: &str = r#"function Install-Virtio {
+    $v = (Get-Volume | Where-Object { $_.DriveLetter -and (Test-Path "$($_.DriveLetter):\NetKVM") -and (Test-Path "$($_.DriveLetter):\vioinput") } | Select-Object -First 1).DriveLetter
+    if (-not $v) { throw 'virtio-win DVD not found' }
+    $b = [Environment]::OSVersion.Version.Build
+    $os = if ((Get-CimInstance Win32_OperatingSystem).ProductType -ne 1) { if ($b -ge 26100) { '2k25' } elseif ($b -ge 20348) { '2k22' } elseif ($b -ge 17763) { '2k19' } else { '2k16' } } else { if ($b -ge 22000) { 'w11' } else { 'w10' } }
+    foreach ($d in 'NetKVM', 'vioinput') {
+        $dir = "${v}:\$d\$os\amd64"
+        Get-ChildItem $dir -Filter *.cat | ForEach-Object { $s = Get-AuthenticodeSignature $_.FullName; if ($s.Status -ne 'Valid') { throw "$($_.Name) is not validly signed ($($s.Status))" } }
+        $out = pnputil.exe /add-driver "$dir\*.inf" /install 2>&1 | Out-String
+        if ($LASTEXITCODE -notin 0, 259, 3010) { throw "pnputil $d exited ${LASTEXITCODE}: $out" }
+        Say "driver $d ($os) installed"
+    }
+}"#;
 
 const SETUP_BODY: &str = r#"$ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -267,6 +316,7 @@ function Install-FromManifest($id) {
     }
     if ($p.ExitCode -notin 0, 3010, 1641) { throw "$id installer exited $($p.ExitCode)" }
 }
+VIRTIO_FN
 function Media-File($n) { Get-PSDrive -PSProvider FileSystem | ForEach-Object { Join-Path $_.Root $n } | Where-Object { Test-Path $_ } | Select-Object -First 1 }
 try {
     Say 'phase=setup'
@@ -274,6 +324,11 @@ try {
         # resume after each reboot: autologon, then this task
         $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File $Dir\setup.ps1"
         Register-ScheduledTask -TaskName 'rhyper-setup' -Action $a -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $AdminUser) -RunLevel Highest -User $AdminUser | Out-Null
+    }
+    if ($Virtio -and $Mode -eq 'setup' -and -not (Done-State 'virtio')) {
+        Say 'phase=virtio'
+        Install-Virtio
+        Mark 'virtio'
     }
     if ($Mode -eq 'setup' -and -not (Done-State 'agent')) {
         Say 'phase=agent'
@@ -355,13 +410,12 @@ try {
         # Hyper-V, so it runs without nested virtualization. Needs the containers feature (listed before it in features).
         'docker-ce' = {
             if (Get-Service docker -ErrorAction SilentlyContinue) { Start-Service docker; & "$env:ProgramFiles\Docker\docker.exe" version; return }
-            $base = 'https://download.docker.com/win/static/stable/x86_64/'
-            $zip = (Invoke-WebRequest $base -UseBasicParsing).Links.href | Where-Object { $_ -match '^docker-(\d+\.\d+\.\d+)\.zip$' } |
-                Sort-Object { [version]($_ -replace '^docker-|\.zip$') } | Select-Object -Last 1
-            if (-not $zip) { throw "no docker-*.zip at $base" }
-            $f = "$env:TEMP\$zip"; Invoke-WebRequest "$base$zip" -OutFile $f -UseBasicParsing
+            $zip = "docker-$DockerVersion.zip"; $f = "$env:TEMP\$zip"
+            Invoke-WebRequest "https://download.docker.com/win/static/stable/x86_64/$zip" -OutFile $f -UseBasicParsing
+            # the static binaries are not Authenticode-signed and Docker publishes no checksum: the hash is pinned in rhyperd
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash
+            if ($h -ne $DockerSha256) { Remove-Item $f; throw "$zip SHA-256 $h does not match the pinned $DockerSha256" }
             Expand-Archive $f -DestinationPath $env:ProgramFiles -Force
-            # the static binaries are not Authenticode-signed and no checksum is published: trust rests on HTTPS to download.docker.com
             $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$env:ProgramFiles\Docker*") { [Environment]::SetEnvironmentVariable('Path', "$mp;$env:ProgramFiles\Docker", 'Machine') }
             & "$env:ProgramFiles\Docker\dockerd.exe" --register-service; if ($LASTEXITCODE) { throw "dockerd --register-service exited $LASTEXITCODE" }
             Start-Service docker; & "$env:ProgramFiles\Docker\docker.exe" version
@@ -550,6 +604,135 @@ fn tap_keys(port: u16) {
     });
 }
 
+/// virtio-win (Red Hat's signed Windows virtio drivers), pinned. To update: take a release from
+/// https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/, compute the ISO's SHA-256 and
+/// change both values; Install-Virtio also checks each driver catalog's signature in the guest.
+const VIRTIO_WIN: (&str, &str) = ("https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso",
+    "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d");
+
+fn sha256_file(p: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut c = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut b = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut b).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        c.update(&b[..n]);
+    }
+    Ok(c.finish().as_ref().iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// The pinned virtio-win ISO: RHYPER_VIRTIO_WIN, else cached in the runtime folder (downloaded once); verified either way.
+pub fn virtio_iso() -> Result<PathBuf, String> {
+    let (url, sha) = VIRTIO_WIN;
+    let path = match std::env::var_os("RHYPER_VIRTIO_WIN") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let p = crate::daemon::runtime_dir().join(url.rsplit('/').next().unwrap_or("virtio-win.iso"));
+            if !p.is_file() {
+                let part = p.with_extension("part");
+                let ok = std::process::Command::new("curl.exe").args(["-fsSL", "--retry", "3", "-o"]).arg(&part).arg(url)
+                    .creation_flags(0x0800_0000).status().map(|s| s.success()).unwrap_or(false);
+                if !ok { let _ = std::fs::remove_file(&part); return Err(format!("downloading {url} failed")); }
+                let got = sha256_file(&part)?;
+                if got != sha { let _ = std::fs::remove_file(&part); return Err(format!("virtio-win ISO SHA-256 {got} does not match the pinned {sha}")); }
+                std::fs::rename(&part, &p).map_err(|e| e.to_string())?;
+            }
+            p
+        }
+    };
+    let got = sha256_file(&path)?;
+    if got != sha { return Err(format!("{}: SHA-256 {got} does not match the pinned virtio-win {sha}", path.display())); }
+    Ok(path)
+}
+
+fn windows_virtio(store: &Store, a: &Value) -> Result<String, String> {
+    let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
+    let mut vm = store.load(name)?;
+    let iso = virtio_iso()?;
+    let p = iso.display().to_string();
+    if !vm.settings.drives.iter().any(|d| d.path.eq_ignore_ascii_case(&p)) {
+        if crate::vm::running(name) { return Err(format!("{name} runs without the virtio-win DVD: stop it, call again to attach it, then start it")); }
+        vm.settings.drives.push(Drive { path: p, dvd: true, read_only: true, ..Default::default() });
+        store.save(&vm)?;
+        return Ok(format!("attached {} to {name}; start it, then call vm_windows_virtio again", iso.display()));
+    }
+    if !crate::vm::running(name) { return Err(format!("start {name}, then call again")); }
+    let script = format!("$ErrorActionPreference = 'Stop'\nfunction Say($l) {{ Write-Output $l }}\n{VIRTIO_FN}\nInstall-Virtio");
+    let (code, out, err) = store.agent_call(name, "exec", &script, "", std::time::Duration::from_secs(300))?;
+    if code != 0 { return Err(format!("driver install failed ({code}): {}{}", out.trim(), err.trim())); }
+    Ok(out.trim().to_string())
+}
+
+/// Guest IPv4 addresses through the agent, without loopback and OpenVMM's per-VM NAT (10.0.0.0/24, isolated per VM).
+fn shared_ips(store: &Store, name: &str, windows: bool) -> Result<Vec<String>, String> {
+    let cmd = if windows { "(Get-NetIPAddress -AddressFamily IPv4).IPAddress" } else { "hostname -I" };
+    let (_, out, _) = store.agent_call(name, "exec", cmd, "", std::time::Duration::from_secs(30))?;
+    Ok(out.split_whitespace().filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok() && !ip.starts_with("127.") && !ip.starts_with("10.0.0.")).map(str::to_string).collect())
+}
+
+/// The Linux address in a /24 the Windows VM also has.
+fn pick_host(win: &[String], lin: &[String]) -> Option<String> {
+    let net = |ip: &str| ip.rsplit_once('.').map(|(n, _)| n.to_string());
+    lin.iter().find(|l| win.iter().any(|w| net(w) == net(l))).cloned()
+}
+
+fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
+    let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let (win, lin) = (s("windows").ok_or("missing argument: windows")?, s("linux").ok_or("missing argument: linux")?);
+    let user = s("linux_user").unwrap_or("rhyper");
+    if !user.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c)) || user.starts_with('-') { return Err("invalid linux_user".into()); }
+    let wuser = s("windows_user");
+    if wuser.is_some_and(|u| !u.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))) { return Err("invalid windows_user".into()); }
+    let host = match s("host") {
+        Some(h) if h.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) => h.to_string(),
+        Some(_) => return Err("invalid host".into()),
+        None => pick_host(&shared_ips(store, win, true)?, &shared_ips(store, lin, false)?)
+            .ok_or("the VMs share no network: put both on one rhyper switch (vm_configure switch, with an address on each), or give host")?,
+    };
+    let t = std::time::Duration::from_secs(120);
+    let (code, hostkey, err) = store.agent_call(lin, "exec", &format!(
+        "command -v docker >/dev/null || {{ echo 'no docker on this VM: vm_linux_apps docker' >&2; exit 3; }}; id {user} >/dev/null || exit 4; \
+         usermod -aG docker {user} && cat /etc/ssh/ssh_host_ed25519_key.pub"), "", t)?;
+    if code != 0 { return Err(format!("{lin}: {}", err.trim())); }
+    let hostkey = hostkey.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    if !hostkey.starts_with("ssh-ed25519 ") { return Err(format!("{lin}: no ed25519 SSH host key")); }
+    let grant = wuser.map(|u| format!(" /grant {u}:R")).unwrap_or_default();
+    let ps = format!(r##"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+$d = "$env:ProgramData\rhyper\docker"; New-Item -ItemType Directory -Force $d | Out-Null
+$k = "$d\id_ed25519"
+if (-not (Test-Path $k)) {{ cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }} }}
+# OpenSSH refuses a private key others can read: SYSTEM, Administrators and the given user only
+icacls $k /inheritance:r /grant SYSTEM:F /grant Administrators:F{grant} | Out-Null
+Set-Content "$d\known_hosts" '{host} {hostkey}' -Encoding ascii
+$c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
+$old = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
+Set-Content $c ($old + "# rhyper-docker begin`nHost rhyper-docker`n  HostName {host}`n  User {user}`n  IdentityFile $k`n  UserKnownHostsFile $d\known_hosts`n  StrictHostKeyChecking yes`n# rhyper-docker end`n") -Encoding ascii
+[Environment]::SetEnvironmentVariable('DOCKER_HOST', 'ssh://rhyper-docker', 'Machine')
+$exe = "$env:ProgramFiles\Docker\docker.exe"
+if (-not (Test-Path $exe)) {{
+    $zip = "$env:TEMP\docker-{DOCKER_VERSION}.zip"
+    Invoke-WebRequest "https://download.docker.com/win/static/stable/x86_64/docker-{DOCKER_VERSION}.zip" -OutFile $zip -UseBasicParsing
+    $h = (Get-FileHash $zip -Algorithm SHA256).Hash; if ($h -ne '{DOCKER_SHA256}') {{ Remove-Item $zip; throw "docker zip SHA-256 $h does not match the pinned {DOCKER_SHA256}" }}
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $z = [IO.Compression.ZipFile]::OpenRead($zip); New-Item -ItemType Directory -Force (Split-Path $exe) | Out-Null
+    try {{ [IO.Compression.ZipFileExtensions]::ExtractToFile(($z.Entries | Where-Object FullName -eq 'docker/docker.exe'), $exe, $true) }} finally {{ $z.Dispose() }}
+    $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$(Split-Path $exe)*") {{ [Environment]::SetEnvironmentVariable('Path', "$mp;$(Split-Path $exe)", 'Machine') }}
+}}
+Get-Content "$k.pub""##);
+    let (code, out, err) = store.agent_call(win, "exec", &ps, "", std::time::Duration::from_secs(300))?;
+    let pubkey = out.lines().map(str::trim).find(|l| l.starts_with("ssh-ed25519 ")).map(str::to_string);
+    let Some(pubkey) = pubkey.filter(|_| code == 0) else { return Err(format!("{win}: {}{}", out.trim(), err.trim())) };
+    if pubkey.contains(['\'', '\n']) { return Err("unexpected public key".into()); }
+    let (code, _, err) = store.agent_call(lin, "exec", &format!(
+        "h=$(getent passwd {user} | cut -d: -f6) && mkdir -p $h/.ssh && touch $h/.ssh/authorized_keys && \
+         (grep -qxF '{pubkey}' $h/.ssh/authorized_keys || echo '{pubkey}' >> $h/.ssh/authorized_keys) && \
+         chown -R {user}: $h/.ssh && chmod 700 $h/.ssh && chmod 600 $h/.ssh/authorized_keys"), "", t)?;
+    if code != 0 { return Err(format!("{lin}: {}", err.trim())); }
+    Ok(format!("{win}: DOCKER_HOST=ssh://rhyper-docker ({user}@{host}, host key pinned) for new sessions; docker uses {lin}'s engine"))
+}
+
 fn media_dir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("install") }
 
 /// Builds `<vm>\install\answers.iso` from the files; the folder gets an ACL for the current user only first.
@@ -568,6 +751,10 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     let iso = PathBuf::from(a.get("iso").and_then(Value::as_str).ok_or("missing argument: iso")?);
     if !iso.is_file() { return Err(format!("file not found: {}", iso.display())); }
     let mut o = opts(a, &name)?;
+    let nested = a.get("nested_virt").and_then(Value::as_bool).unwrap_or(false);
+    o.virtio = nested;
+    // fetched (or found) and verified before anything is created
+    let virtio = if nested { Some(virtio_iso()?) } else { None };
     let names = editions(&iso)?;
     o.edition = pick_edition(&names, &o.edition)?;
     let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
@@ -585,13 +772,16 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
         files.extend(crate::agent_media::files(store, &name, "windows")?.into_iter().map(|(n, b)| (format!("rhyper-agent\\{n}"), b)));
         let media = build_media(&media_dir(store, &name), &files)?;
         let dvd = |p: &Path| Drive { path: p.display().to_string(), dvd: true, read_only: true, ..Default::default() };
+        let mut drives = vec![dvd(&iso), dvd(&media)];
+        drives.extend(virtio.as_deref().map(dvd));
         let settings = Settings {
-            firmware: "uefi".into(), secure_boot: true, secure_boot_template: "windows".into(), tpm: a.get("tpm").and_then(Value::as_bool).unwrap_or(true), network: true, vnc_port: Some(vnc),
-            drives: vec![dvd(&iso), dvd(&media)],
+            // nested_virt: OpenVMM on WHP has no VMBus then, so the BIOS chipset (VGA, IDE) with virtio-net and virtio-input
+            firmware: if nested { "bios" } else { "uefi" }.into(), secure_boot: !nested, secure_boot_template: if nested { "" } else { "windows" }.into(),
+            tpm: !nested && a.get("tpm").and_then(Value::as_bool).unwrap_or(true), network: true, vnc_port: Some(vnc),
+            drives,
             port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
             notes: "unattended Windows install (vm_install_windows)".into(),
-            // not derived from the apps: with it OpenVMM on WHP has no VMBus, so the VM would lose its synthetic NIC and video
-            nested_virt: a.get("nested_virt").and_then(Value::as_bool).unwrap_or(false),
+            nested_virt: nested,
             ..Default::default()
         };
         store.create(VmConfig { name: name.clone(), agent: true, cpus: crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2), memory_mb: crate::mcp::u32_arg(a, "memory_mb")?.unwrap_or(8192), disk: Some(disk), settings, ..Default::default() })
@@ -600,7 +790,9 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
     if a.get("start").and_then(Value::as_bool).unwrap_or(true) {
         let pid = store.start(&name, a.get("force").and_then(Value::as_bool).unwrap_or(false)).inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
-        tap_keys(vnc);
+        // UEFI asks for a key to boot from DVD; BIOS boots the DVD by itself while the disk is empty, and a key later
+        // would start Setup again
+        if !nested { tap_keys(vnc); }
         msg += &format!("; started (openvmm pid {pid}), VNC on 127.0.0.1:{vnc}; follow it with vm_install_status");
     }
     if o.domain.is_some() { msg += "; the domain join needs a domain controller the guest can reach over the NAT network"; }
@@ -678,7 +870,7 @@ mod tests {
     fn o() -> Opts {
         Opts { edition: "Windows 11 Pro".into(), locale: "en-US".into(), timezone: "UTC".into(), computer_name: "w11".into(),
             admin_user: "admin".into(), admin_password: "p<&>\"'w".into(), users: vec![("bob".into(), "b&b".into(), false, "Bob <B>".into())],
-            domain: None, domain_users: vec![], apps: vec!["Tailscale.Tailscale".into(), "Fortinet.FortiClientVPN".into()], windows_updates: true, features: vec![] }
+            domain: None, domain_users: vec![], apps: vec!["Tailscale.Tailscale".into(), "Fortinet.FortiClientVPN".into()], windows_updates: true, features: vec![], virtio: false }
     }
     #[test]
     fn xml_escapes_and_sections() {
@@ -713,6 +905,24 @@ mod tests {
         assert!(s.contains("$Features = @('TelnetClient|Telnet-Client','Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform|Microsoft-Windows-Subsystem-Linux','Foo-Bar|Foo-Bar')"), "{}", &s[..600]);
     }
     #[test]
+    fn nested_install_is_bios_with_virtio() {
+        let mut v = o();
+        v.virtio = true;
+        let x = unattend_xml(&v);
+        assert!(x.contains("<Active>true</Active>") && !x.contains("<Type>EFI</Type>") && x.contains("<PartitionID>2</PartitionID></InstallTo>"), "{x}");
+        let s = setup_ps1(&v, "setup");
+        assert!(s.contains("$Virtio = $true") && s.contains("function Install-Virtio") && s.contains("'NetKVM', 'vioinput'"));
+        assert!(setup_ps1(&o(), "setup").contains("$Virtio = $false"));
+        assert!(DOCKER_SHA256.len() == 64 && DOCKER_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(VIRTIO_WIN.1.len() == 64 && VIRTIO_WIN.1.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+    #[test]
+    fn docker_host_on_a_shared_subnet() {
+        let w = vec!["192.168.123.20".to_string()];
+        assert_eq!(pick_host(&w, &["172.17.0.1".into(), "192.168.123.11".into()]).as_deref(), Some("192.168.123.11"));
+        assert_eq!(pick_host(&w, &["172.17.0.1".into()]), None);
+    }
+    #[test]
     fn every_script_app_has_a_script() {
         let s = setup_ps1(&o(), "apps");
         for id in APPS.iter().flat_map(|(_, ids)| ids.iter()).filter_map(|i| i.strip_prefix("script:")) {
@@ -724,6 +934,7 @@ mod tests {
         let mut v = o();
         v.features = resolve_features(&["telnet".into(), "hyper-v".into()]).unwrap();
         v.apps = resolve_apps(&["vcredist-all".into(), "claude-cli".into()]).unwrap();
+        v.virtio = true;
         for mode in ["setup", "apps"] {
             let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", "$e = $null; [void][Management.Automation.Language.Parser]::ParseInput($env:S, [ref]$null, [ref]$e); $e | % Message; exit $e.Count"])
                 .env("S", setup_ps1(&v, mode)).output().unwrap();

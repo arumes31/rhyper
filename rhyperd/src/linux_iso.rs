@@ -340,6 +340,8 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let ssh_key = s("ssh_key").map(str::to_string);
     if let Some(k) = &ssh_key { if k.contains(['\n', '\r', '\'']) || !k.starts_with("ssh-") && !k.starts_with("ecdsa-") { return Err("ssh_key: one OpenSSH public key line".into()); } }
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
+    // nested_virt VMs run on the BIOS chipset (no VMBus: VGA and IDE); the image boots either way
+    if settings.nested_virt { settings.firmware = "bios".into(); }
     // the installers partition every disk they see (kickstart clearpart --all, autoinstall, d-i): attach data disks after
     if settings.drives.iter().any(|d| !d.dvd && !d.read_only) {
         return Err("drives: attach writable disks after the install; the installer would erase them".into());
