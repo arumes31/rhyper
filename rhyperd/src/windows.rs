@@ -603,6 +603,20 @@ fn ed25519(line: &str) -> Option<String> {
     (t == "ssh-ed25519" && b.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))).then(|| format!("{t} {b}"))
 }
 
+/// PowerShell: `Lock $path $isDir` gives a protected DACL in one Set-Acl; reads the windows_user SID from `$u`.
+const LOCK: &str = r#"# OpenSSH refuses a private key others can read: SYSTEM, Administrators (SIDs: names are localized) and windows_user
+function Lock($p, $dir) {
+    $a = if ($dir) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
+    $a.SetAccessRuleProtection($true, $false)
+    $inh = if ($dir) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+    foreach ($s in @('S-1-5-18', 'S-1-5-32-544') + @($u | Where-Object { $_ })) {
+        $r = if ($s -eq $u) { 'Read' } else { 'FullControl' }
+        $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $s), $r, $inh, 'None', 'Allow')))
+    }
+    Set-Acl $p $a
+}
+"#;
+
 fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     let (win, lin) = (s("windows").ok_or("missing argument: windows")?, s("linux").ok_or("missing argument: linux")?);
@@ -627,23 +641,12 @@ fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
     let sid = wuser.map(|u| format!("(New-Object Security.Principal.NTAccount '{u}').Translate([Security.Principal.SecurityIdentifier]).Value")).unwrap_or("$null".into());
     let (code, out, err) = store.agent_call(win, "exec", &format!(r##"$ErrorActionPreference = 'Stop'
 $u = {sid}
-# OpenSSH refuses a private key others can read: SYSTEM, Administrators (SIDs: names are localized) and windows_user
-function Lock($p, $dir) {{
-    $a = if ($dir) {{ New-Object Security.AccessControl.DirectorySecurity }} else {{ New-Object Security.AccessControl.FileSecurity }}
-    $a.SetAccessRuleProtection($true, $false)
-    $inh = if ($dir) {{ 'ContainerInherit, ObjectInherit' }} else {{ 'None' }}
-    foreach ($s in @('S-1-5-18', 'S-1-5-32-544') + @($u | Where-Object {{ $_ }})) {{
-        $r = if ($s -eq $u) {{ 'Read' }} else {{ 'FullControl' }}
-        $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $s), $r, $inh, 'None', 'Allow')))
-    }}
-    Set-Acl $p $a
-}}
+{LOCK}
 # not under ProgramData\rhyper (administrators only): users must read known_hosts
 $d = "$env:ProgramData\rhyper-docker"; $kd = "$d\key"; New-Item -ItemType Directory -Force $kd | Out-Null
-Lock $kd $true
 $k = "$kd\id_ed25519"
-if (-not (Test-Path $k)) {{ cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }} }}
-Lock $k $false
+# a new key is locked before it is written; an existing key keeps its ACL until the new link is checked (step 4)
+if (-not (Test-Path $k)) {{ Lock $kd $true; cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }}; Lock $k $false }}
 Get-Content "$k.pub""##), "", t)?;
     let pubkey = out.lines().find_map(ed25519).filter(|_| code == 0).ok_or_else(|| format!("{win}: {}{}", out.trim(), err.trim()))?;
     // 3. Linux: authorize the key; docker membership only now, undone below if a later step fails
@@ -655,9 +658,13 @@ Get-Content "$k.pub""##), "", t)?;
     if code != 0 { undo(); return Err(format!("{lin}: {}", err.trim())); }
     // 4. Windows: stage the config, check it with ssh -G (and a connection when SYSTEM may use the key), then
     // publish; a failure leaves the previous link as it was
-    let test = if wuser.is_none() { "& ssh -F $cn rhyper-docker docker version --format '{{{{.Server.Os}}}}'; if ($LASTEXITCODE) { throw \"ssh to the Linux VM failed ($LASTEXITCODE)\" }" } else { "" };
+    let test = if wuser.is_none() { "& ssh -F $cn -o BatchMode=yes -o ConnectTimeout=15 rhyper-docker docker version --format '{{.Server.Os}}'; if ($LASTEXITCODE) { throw \"ssh to the Linux VM failed ($LASTEXITCODE)\" }" } else { "" };
     let (code, out, err) = store.agent_call(win, "exec", &format!(r##"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+$u = {sid}
+{LOCK}
 $d = "$env:ProgramData\rhyper-docker"; $k = "$d\key\id_ed25519"
+$oldkey = Get-Acl "$d\key"; $oldacl = Get-Acl $k
+try {{
 Set-Content "$d\known_hosts.new" '{host} {hostkey}' -Encoding ascii
 $c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
 $rest = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
@@ -665,9 +672,11 @@ $rest = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker
 $block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n# rhyper-docker end`r`n"
 $cn = "$d\ssh_config.new"
 Set-Content $cn (($block -replace [regex]::Escape("$d\known_hosts"), "$d\known_hosts.new") + $rest) -Encoding ascii
+Lock "$d\key" $true; Lock $k $false
 $g = & ssh -G -F $cn rhyper-docker; if ($LASTEXITCODE) {{ throw "ssh -G exited $LASTEXITCODE" }}
 foreach ($want in 'user {user}', 'hostname {host}') {{ if ($g -notcontains $want) {{ throw "ssh -G rhyper-docker does not give '$want'" }} }}
 {test}
+}} catch {{ Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", "$d\ssh_config.new" -ErrorAction SilentlyContinue; throw }}
 Move-Item -Force "$d\known_hosts.new" "$d\known_hosts"
 Set-Content $c ($block + $rest) -Encoding ascii; Remove-Item $cn
 $exe = "$env:ProgramFiles\Docker\docker.exe"
