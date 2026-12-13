@@ -87,7 +87,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_install_linux", "vm_linux_apps", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "vm_windows_role", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_install_linux", "vm_linux_apps", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -276,7 +276,16 @@ fn manage_vms_on_another_node_over_tls() {
 
     // a VM on the node: created, started and controlled from here; it lives in the node's store
     let n = |extra: Value| { let mut a = json!({ "node": "n1", "name": "rv" }); a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); a };
-    let (t, err) = m.tool("vm_create", n(json!({ "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true })));
+    // remote clients' files must be in the node's store or a folder the node allows (host_settings remote_roots)
+    let create = json!({ "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true });
+    let (t, err) = m.tool("vm_create", n(create.clone()));
+    assert!(err && t.contains("outside the folders"), "{t}");
+    let (t, err) = m.tool("vm_create", n(json!({ "kernel": r"\\server\share\vmlinux" })));
+    assert!(err && t.contains("UNC"), "{t}");
+    assert!(on_node.tool("host_settings", json!({ "remote_roots": ["no-such-folder"] })).1);
+    let (t, err) = on_node.tool("host_settings", json!({ "remote_roots": [PKG] }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_create", n(create));
     assert!(!err, "{t}");
     assert!(remote.join("vms").join("rv").join("vm.json").exists() && !local.join("vms").join("rv").exists());
     assert!(m.tool("vm_list", json!({})).0.trim() == "[]", "not on this machine");
