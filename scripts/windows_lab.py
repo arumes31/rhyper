@@ -1,6 +1,6 @@
 """Build the rhyper Windows Server lab from scratch over MCP (see docs/WINDOWS-LAB.md).
 
-    python scripts/windows_lab.py [stage ...]      stages: vms network ad dhcp join ca dfs iis farm w19 check (default: all)
+    python scripts/windows_lab.py [stage ...]      stages: vms network ad dhcp join ca dfs iis farm w19 lease catalog check (default: all)
 
 Every stage is idempotent: re-running skips what exists. Environment:
   RHYPERD               rhyperd.exe to run as the MCP server (default: rhyperd on PATH)
@@ -62,15 +62,18 @@ class Mcp:
         body = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'\ntry {\n" + script + "\n} catch { 'TASK-FAILED: ' + $_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage }"
         b = base64.b64encode(body.encode("utf-8")).decode()
         pw = PW.replace("'", "''")
-        out = self.ps(vm, f"""$f = 'C:\\rhyper\\admin-task.ps1'; $o = "$f.out"; Remove-Item $o -ErrorAction SilentlyContinue
-[IO.File]::WriteAllText($f, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b}')))
-$a = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"& '$f' *> '$o'`""
-Register-ScheduledTask -TaskName rhyper-admin -Action $a -User '{ADMIN}' -Password '{pw}' -RunLevel Highest -Force | Out-Null
-Start-ScheduledTask rhyper-admin; Start-Sleep 3
-$end = (Get-Date).AddSeconds({timeout})
-while ((Get-ScheduledTask rhyper-admin).State -eq 'Running' -and (Get-Date) -lt $end) {{ Start-Sleep 3 }}
-Unregister-ScheduledTask rhyper-admin -Confirm:$false
-Get-Content $o -Raw -ErrorAction SilentlyContinue; Remove-Item $f, $o -ErrorAction SilentlyContinue""", timeout + 120)
+        t = f"rhyper-admin-{int(time.time() * 1000)}"  # unique: an earlier task may still hold its files
+        f = f"C:\\rhyper\\{t}.ps1"
+        self.ps(vm, f"""[IO.File]::WriteAllText('{f}', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b}')))
+$a = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"& '{f}' *> '{f}.out'`""
+Register-ScheduledTask -TaskName {t} -Action $a -User '{ADMIN}' -Password '{pw}' -RunLevel Highest -Force | Out-Null
+Start-ScheduledTask {t}""")
+        # poll from here: a long wait inside one vm_exec would hold the agent, which runs one command at a time.
+        # Done once the task has written its output file and is no longer running (it can take a while to start).
+        end = time.time() + timeout; time.sleep(5)
+        while time.time() < end and self.ps(vm, f"if ((Test-Path '{f}.out') -and (Get-ScheduledTask {t}).State -ne 'Running') {{ 'done' }} else {{ 'wait' }}") != "done": time.sleep(10)
+        out = self.ps(vm, f"""Stop-ScheduledTask {t} -ErrorAction SilentlyContinue; Unregister-ScheduledTask {t} -Confirm:$false
+Get-Content '{f}.out' -Raw -ErrorAction SilentlyContinue; Remove-Item '{f}', '{f}.out' -ErrorAction SilentlyContinue; exit 0""")
         if "TASK-FAILED" in out: raise RuntimeError(f"{vm} (as {ADMIN}): {out}")
         return out
 
@@ -216,6 +219,8 @@ New-Item -ItemType Directory -Force C:\rhyper | Out-Null
 foreach ($d in "$env:windir\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files", "$env:windir\Temp") { icacls $d /grant 'LAB\svc-iis:(OI)(CI)M' /Q | Out-Null }
 # Centralized Certificate Store and shared configuration, both on the DFS namespace
 $ccs = Get-ItemProperty HKLM:\SOFTWARE\Microsoft\IIS\CentralCertProvider -ErrorAction SilentlyContinue
+# http.sys needs a CCS binding on 443 on every node (shared configuration does not create it)
+if (-not (netsh http show sslcert ccs=443 | Select-String 'Central Certificate Store')) { netsh http add sslcert ccs=443 appid='{4dc3e181-e14b-4a21-b022-59fc669b0914}' | Out-Null; 'ccs 443 bound' }
 if (-not $ccs.Enabled) { Enable-WebCentralCertProvider -CertStoreLocation '\\lab.rhyper.test\lab\iis-certs' -UserName 'LAB\svc-iis' -Password $pw -PrivateKeyPassword $pw; 'ccs enabled' }
 """
 
@@ -271,17 +276,26 @@ def iis():
     for n in w: log(f"{n}: " + m.admin(n, sub(IIS_NODE)))
     log("lab-web1: " + m.admin("lab-web1", sub(IIS_FIRST)))
     for n in w: log(f"{n} shared config: " + m.admin(n, sub(IIS_SHARED)))
+    # WAS can read a half-written app pool config while shared configuration switches over (500.19): restart and check
+    for n in w: log(f"{n} serves: " + m.ps(n, "iisreset /restart | Out-Null; Start-Sleep 3; (Invoke-WebRequest http://localhost/node.aspx -UseBasicParsing).Content", 300))
 
 
 NLB = r"""
 Import-Module NetworkLoadBalancingClusters
 $nic = (Get-NetIPAddress -IPAddress '__IP__').InterfaceAlias
-if (-not (Get-NlbCluster -ErrorAction SilentlyContinue)) {
-  if ('__FIRST__' -eq '1') { New-NlbCluster -InterfaceName $nic -ClusterPrimaryIP '__VIP__' -SubnetMask 255.255.255.0 -ClusterName farm -OperationMode Multicast -Force | Out-Null
-    Get-NlbClusterPortRule | Remove-NlbClusterPortRule -Force; Add-NlbClusterPortRule -StartPort 80 -EndPort 80 -Protocol Tcp -Affinity None | Out-Null; Add-NlbClusterPortRule -StartPort 443 -EndPort 443 -Protocol Tcp -Affinity Single | Out-Null }
-}
-Get-NlbClusterNode | Out-String
+# multicast: unicast mode rewrites the adapter's MAC, which the rhyper switch port does not allow
+if (-not (Get-NlbCluster -ErrorAction SilentlyContinue)) { New-NlbCluster -InterfaceName $nic -ClusterPrimaryIP '__VIP__' -SubnetMask 255.255.255.0 -ClusterName farm -OperationMode Multicast -Force | Out-Null }
+$c = Get-NlbCluster
+if (-not (Get-NlbClusterNode | Where-Object Name -like 'LAB-WEB2*')) {
+  $n2 = Invoke-Command LAB-WEB2 { (Get-NetIPAddress -IPAddress '__IP2__').InterfaceAlias }
+  try { Add-NlbClusterNode -InputObject $c -NewNodeName LAB-WEB2.lab.rhyper.test -NewNodeInterface $n2 | Out-Null } catch { if ("$_" -notmatch 'already bound') { throw } } }
+# New-NlbCluster's default rule is replaced by one per port: 80 without affinity, 443 sticky per client
+@(Get-NlbClusterPortRule -InputObject $c -ErrorAction SilentlyContinue) | Where-Object { $_.StartPort -eq 0 } | Remove-NlbClusterPortRule -Force -ErrorAction SilentlyContinue
+foreach ($p in 80, 443) { if (-not (@(Get-NlbClusterPortRule -InputObject $c -ErrorAction SilentlyContinue) | Where-Object { $_.StartPort -le $p -and $_.EndPort -ge $p })) {
+  Add-NlbClusterPortRule -InputObject $c -StartPort $p -EndPort $p -Protocol Tcp -Mode Multiple -Affinity $(if ($p -eq 80) { 'None' } else { 'Single' }) | Out-Null } }
+(Get-NlbClusterNode | ForEach-Object { "$($_.Name)=$($_.State)" }) -join ', '
 """
+
 
 def farm():
     """Load balancer for web1/web2: NLB (multicast) if the VIP answers, else ARR on lab-ca. Host port forward to it with netsh portproxy."""
@@ -290,8 +304,7 @@ def farm():
     target = VIP
     if lb == "nlb":
         parallel(["lab-web1", "lab-web2"], lambda m, n: m.role(n, "features", names=["NLB", "RSAT-NLB"]))
-        m.admin("lab-web1", NLB.replace("__IP__", NET + "104").replace("__VIP__", VIP).replace("__FIRST__", "1"), 600)
-        m.admin("lab-web1", f"if (-not (Get-NlbClusterNode | Where-Object Name -eq 'LAB-WEB2')) {{ Get-NlbCluster | Add-NlbClusterNode -NewNodeName LAB-WEB2.{DOMAIN} -NewNodeInterface (Invoke-Command LAB-WEB2 {{ (Get-NetIPAddress -IPAddress '{NET}105').InterfaceAlias }}) | Out-Null }}; Get-NlbClusterNode | Out-String", 600)
+        log("NLB: " + m.admin("lab-web1", NLB.replace("__IP__", NET + "104").replace("__IP2__", NET + "105").replace("__VIP__", VIP), 900).strip())
     else:
         target = NET + "106"
         m.role("lab-ca", "features", names=["Web-Server", "Web-Mgmt-Console"])
@@ -334,18 +347,85 @@ def w19():
     log("lab-w19 IIS: " + m.ps("lab-w19", "(Invoke-WebRequest http://localhost -UseBasicParsing).StatusCode; (Get-CimInstance Win32_ComputerSystem).Domain; (Get-CimInstance Win32_OperatingSystem).Caption"))
 
 
+def lease():
+    """The lab's DHCP server from a member: lab-w19 takes a lease from LAB-DC1, then gets its static address back."""
+    m = Mcp()
+    log("lab-w19 on DHCP: " + m.ps("lab-w19", r"""$i = (Get-NetIPAddress -IPAddress 192.168.123.107 -ErrorAction SilentlyContinue).InterfaceIndex; if (-not $i) { $i = (Get-NetAdapter | Where-Object Status -eq Up | Select-Object -First 1).ifIndex }
+Remove-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 -Confirm:$false -ErrorAction SilentlyContinue; Remove-NetRoute -InterfaceIndex $i -DestinationPrefix 0.0.0.0/0 -Confirm:$false -ErrorAction SilentlyContinue
+Set-NetIPInterface -InterfaceIndex $i -Dhcp Enabled; Set-DnsClientServerAddress -InterfaceIndex $i -ResetServerAddresses; ipconfig /renew | Out-Null; Start-Sleep 10
+(ipconfig /all | Select-String 'IPv4|DHCP Server|Lease Obtained') -join '; '""", 180))
+    log("leases on LAB-DC1: " + m.ps("lab-dc1", "Get-DhcpServerv4Lease -ScopeId 192.168.123.0 | ForEach-Object { \"$($_.IPAddress) $($_.HostName) $($_.AddressState)\" } | Out-String"))
+    m.role("lab-w19", "network", ip=NET + "107", prefix_length=24, gateway=NET + "1", dns=DNS, mtu=1280)
+
+
+def catalog():
+    """Other roles, each tried and reported (works / fails and why); never stops the build."""
+    def tryit(name, fn):
+        try: log(f"ROLE {name}: WORKS: {fn()}")
+        except Exception as e: log(f"ROLE {name}: FAILS: {e}")
+    def print_server(m, n="lab-fs2"):
+        m.role(n, "features", names=["Print-Services", "Print-Server"])
+        return m.ps(n, r"""if (-not (Get-PrinterPort LAB-PDF -ErrorAction SilentlyContinue)) { Add-PrinterPort -Name LAB-PDF -PrinterHostAddress 192.168.123.250 }
+if (-not (Get-Printer LabPrinter -ErrorAction SilentlyContinue)) { Add-Printer -Name LabPrinter -DriverName 'Microsoft Print To PDF' -PortName LAB-PDF -Shared -ShareName LabPrinter }
+(Get-Printer LabPrinter | ForEach-Object { "$($_.Name) shared=$($_.Shared) driver=$($_.DriverName)" }) + '; spooler ' + (Get-Service Spooler).Status""")
+    def ftp(m, n="lab-fs2"):
+        m.role(n, "features", names=["Web-Ftp-Server", "Web-Mgmt-Console"])
+        return m.ps(n, r"""Import-Module WebAdministration; New-Item -ItemType Directory -Force C:\inetpub\ftproot | Out-Null
+if (-not (Get-Website lab-ftp -ErrorAction SilentlyContinue)) { New-WebFtpSite -Name lab-ftp -Port 21 -PhysicalPath C:\inetpub\ftproot | Out-Null
+  Set-ItemProperty IIS:\Sites\lab-ftp -Name ftpServer.security.ssl.controlChannelPolicy -Value 0; Set-ItemProperty IIS:\Sites\lab-ftp -Name ftpServer.security.ssl.dataChannelPolicy -Value 0 }
+$c = New-Object Net.Sockets.TcpClient('127.0.0.1', 21); $r = New-Object IO.StreamReader($c.GetStream()); $l = $r.ReadLine(); $c.Close(); "ftp banner: $l" """)
+    def wsus(m, n="lab-ca"):
+        m.role(n, "features", names=["UpdateServices", "UpdateServices-WidDB", "UpdateServices-Services", "UpdateServices-UI"])
+        return m.ps(n, r"""New-Item -ItemType Directory -Force C:\WSUS | Out-Null; & "$env:ProgramFiles\Update Services\Tools\wsusutil.exe" postinstall CONTENT_DIR=C:\WSUS | Out-Null
+$w = Get-WsusServer; "WSUS $($w.Version) on port $($w.PortNumber)" """, 1800)
+    def rds(m, n="lab-w19"):
+        m.role(n, "features", names=["RDS-RD-Server"])
+        return m.ps(n, "(Get-WindowsFeature RDS-RD-Server).InstallState.ToString() + '; TermService ' + (Get-Service TermService).Status + '; licensing grace period applies (no RD Licensing server)'")
+    def cluster(m):
+        for n in ("lab-fs1", "lab-fs2"): m.role(n, "features", names=["Failover-Clustering", "RSAT-Clustering-PowerShell"])
+        return m.admin("lab-fs1", r"""if (-not (Get-Cluster -Name lab-clu -ErrorAction SilentlyContinue)) { New-Cluster -Name lab-clu -Node LAB-FS1,LAB-FS2 -StaticAddress 192.168.123.111 -NoStorage -Force | Out-Null }
+Set-ClusterQuorum -Cluster lab-clu -FileShareWitness \\LAB-DC2\SYSVOL -ErrorAction SilentlyContinue | Out-Null
+$n = Get-ClusterNode -Cluster lab-clu | ForEach-Object { "$($_.Name)=$($_.State)" }
+$d = Get-ClusterAvailableDisk -Cluster lab-clu -ErrorAction SilentlyContinue
+"cluster lab-clu nodes: $($n -join ', '); shared disks available: $(@($d).Count)" """, 1800)
+    def nested_hyperv(m, n="lab-fs2"):
+        return m.ps(n, r"""$r = Install-WindowsFeature Hyper-V -IncludeManagementTools -WhatIf -ErrorAction SilentlyContinue 2>&1 | Out-String
+$v = (Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled; $h = (Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+if (-not $v) { throw "the guest CPU has no virtualization extensions (VirtualizationFirmwareEnabled=$v, HypervisorPresent=$h): rhyper's nested_virt is off because OpenVMM on WHP cannot run nested virtualization with VMBus" }
+$r""")
+    def wac(m, n="lab-fs2"):
+        return m.ps(n, r"""$ProgressPreference = 'SilentlyContinue'
+if (-not (Get-Service ServerManagementGateway, WindowsAdminCenter -ErrorAction SilentlyContinue)) {
+  $f = "$env:TEMP\WAC.exe"; Invoke-WebRequest https://aka.ms/WACDownload -OutFile $f -UseBasicParsing
+  if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Microsoft') { throw 'WAC installer not signed by Microsoft' }
+  $p = Start-Process $f '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru; if ($p.ExitCode) { throw "WAC installer exited $($p.ExitCode)" } }
+$s = Get-Service ServerManagementGateway, WindowsAdminCenter -ErrorAction SilentlyContinue | Select-Object -First 1
+$r = try { (Invoke-WebRequest https://localhost -UseBasicParsing -TimeoutSec 30).StatusCode } catch { $_.Exception.Message }
+"$($s.Name) $($s.Status); https://localhost: $r" """, 1800)
+    m = Mcp()
+    for name, fn in (("Print Server", print_server), ("FTP", ftp), ("RDS Session Host", rds), ("WSUS", wsus), ("nested Hyper-V", nested_hyperv),
+                     ("Failover Clustering", cluster), ("Windows Admin Center", wac)):
+        tryit(name, lambda: fn(m))
+
+
 def check():
     m = Mcp()
     log("replication: " + m.ps("lab-dc1", "repadmin /replsummary | Out-String"))
     log("domain members: " + m.ps("lab-dc1", "Get-ADComputer -Filter * | ForEach-Object Name | Sort-Object | Out-String"))
     log("DHCP authorized: " + m.ps("lab-dc1", "Get-DhcpServerInDC | Out-String; Get-DhcpServerv4Lease -ScopeId 192.168.123.0 | Out-String"))
     for n in ("lab-web1", "lab-web2"): log(f"{n}: " + m.ps(n, "(Invoke-WebRequest http://localhost/node.aspx -UseBasicParsing).Content"))
-    for u in (f"http://127.0.0.1:{PORT}/node.aspx", f"https://127.0.0.1:{PORT + 363}/node.aspx"):
-        r = subprocess.run(["curl.exe", "-sk", "--resolve", f"{FARM}:{PORT + 363}:127.0.0.1", u.replace("127.0.0.1", FARM) if "https" in u else u, "-w", " %{http_code}"], capture_output=True, text=True)
-        log(f"host curl {u}: {r.stdout.strip()}")
+    # the lab root CA, so the host checks the farm's certificate chain
+    pem = m.ps("lab-ca", "$c = Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object Subject -like 'CN=rhyper Lab Root CA*' | Select-Object -First 1; "
+               "'-----BEGIN CERTIFICATE-----'; [Convert]::ToBase64String($c.RawData, 'InsertLineBreaks'); '-----END CERTIFICATE-----'").replace("\r", "")
+    ca = os.path.join(os.environ.get("TEMP", "."), "rhyper-lab-root.pem"); open(ca, "w").write(pem + "\n")
+    for i in range(4):
+        r = subprocess.run(["curl.exe", "-s", "-m", "10", f"http://127.0.0.1:{PORT}/node.aspx", "-w", " %{http_code}"], capture_output=True, text=True)
+        log(f"host http://127.0.0.1:{PORT}/node.aspx: {r.stdout.strip()}")
+    r = subprocess.run(["curl.exe", "-s", "-m", "10", "--ssl-no-revoke", "--cacert", ca, "--resolve", f"{FARM}:{PORT + 363}:127.0.0.1", f"https://{FARM}:{PORT + 363}/node.aspx", "-w", " %{http_code}"], capture_output=True, text=True)
+    log(f"host https://{FARM}:{PORT + 363}/node.aspx (chain checked against the lab root CA): {r.stdout.strip()} {r.stderr.strip()}")
 
 
-STAGES = {"vms": vms, "network": network, "ad": ad, "dhcp": dhcp, "join": join, "ca": ca, "dfs": dfs, "iis": iis, "farm": farm, "w19": w19, "check": check}
+STAGES = {"vms": vms, "network": network, "ad": ad, "dhcp": dhcp, "join": join, "ca": ca, "dfs": dfs, "iis": iis, "farm": farm, "w19": w19, "lease": lease, "catalog": catalog, "check": check}
 
 if __name__ == "__main__":
     for s in sys.argv[1:] or list(STAGES):
