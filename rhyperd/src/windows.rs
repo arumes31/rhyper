@@ -738,5 +738,11 @@ mod tests {
         let xml = "<WIM><IMAGE INDEX=\"1\"><NAME>Windows 11 Home</NAME></IMAGE><IMAGE INDEX=\"2\"><NAME>Windows 11 Pro</NAME></IMAGE></WIM>";
         let b: Vec<u8> = xml.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         assert_eq!(wim_names(&b), ["Windows 11 Home", "Windows 11 Pro"]);
+        // malformed XML: odd length, no NAME, unclosed NAME, garbage
+        assert_eq!(wim_names(&b[..b.len() - 1]), ["Windows 11 Home", "Windows 11 Pro"]);
+        let enc = |x: &str| -> Vec<u8> { x.encode_utf16().flat_map(|c| c.to_le_bytes()).collect() };
+        assert!(wim_names(&enc("<IMAGE INDEX=\"1\"></IMAGE>")).is_empty());
+        assert_eq!(wim_names(&enc("<IMAGE x><NAME>cut")), ["cut"]);
+        assert!(wim_names(&[0xff; 7]).is_empty() && wim_names(&[]).is_empty());
     }
 }

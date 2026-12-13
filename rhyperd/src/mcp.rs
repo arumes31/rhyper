@@ -143,8 +143,8 @@ fn vm_tools(name: &Value) -> Value {
 
 /// Settings given in the arguments, over `base`: fields not given keep their value.
 pub(crate) fn settings_arg(a: &Value, base: Settings) -> Result<Settings, String> {
-    let mut v = serde_json::to_value(base).unwrap();
-    for (k, val) in v.as_object_mut().unwrap().iter_mut() {
+    let mut v = serde_json::to_value(base).map_err(|e| e.to_string())?;
+    for (k, val) in v.as_object_mut().into_iter().flatten() {
         if let Some(x) = a.get(k) { *val = x.clone(); }
     }
     serde_json::from_value(v).map_err(|e| format!("invalid settings: {e}"))

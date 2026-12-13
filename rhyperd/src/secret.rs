@@ -4,6 +4,7 @@
 //!     where they can read the file. They start with MAGIC_USER.
 //!   - The daemon's client token (daemon.json) must be unsealed by the clients: for the service it is sealed
 //!     machine-wide (that file's ACL admits only SYSTEM, Administrators and the installing user). It starts with MAGIC.
+//!
 //! Files with MAGIC (machine-wide, from `migrate`) or plaintext (older versions) are re-sealed MAGIC_USER on first read.
 
 use std::path::Path;
