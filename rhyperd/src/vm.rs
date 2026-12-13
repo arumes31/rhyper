@@ -86,6 +86,7 @@ fn winsxs(prefix: &str, file: &str) -> Option<String> {
 /// VMs paused through OpenVMM's console (its REPL).
 /// name -> (last refresh, IPs, refresh running)
 static IPS: Mutex<Option<HashMap<String, (Option<std::time::Instant>, Vec<String>, bool)>>> = Mutex::new(None);
+static AGENT_CALLS: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
 static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn paused(name: &str) -> bool { PAUSED.lock().unwrap().iter().any(|n| n == name) }
@@ -576,7 +577,7 @@ impl Store {
         let mut g = IPS.lock().unwrap();
         let map = g.get_or_insert_with(HashMap::new);
         let e = map.entry(vm.name.clone()).or_insert((None, Vec::new(), false));
-        if !e.2 && e.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
+        if !e.2 && !paused(&vm.name) && e.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
             e.2 = true;
             let (store, vm) = (Store { root: self.root.clone(), openvmm: self.openvmm.clone() }, vm.clone());
             std::thread::spawn(move || {
@@ -955,6 +956,9 @@ impl Store {
         let vm = self.load(name)?;
         if !vm.agent { return Err(format!("{name} has no guest agent (create it with agent: true)")); }
         if !running(name) { return Err(format!("{name} is not running")); }
+        // one call per VM at a time: OpenVMM's COM2 listener takes a single connection
+        let lock = AGENT_CALLS.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()).or_default().clone();
+        let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
         // take the connection out so a long command does not block other VMs' calls
         let (port, conn) = {
             let mut g = AGENTS.lock().unwrap();
