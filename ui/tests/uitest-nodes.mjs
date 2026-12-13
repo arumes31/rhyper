@@ -4,7 +4,7 @@ setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 8 * 60
 const PKG = String.raw`D:\BUILD\openvmm\.packages\underhill-deps-private\x64`;
 const VM = "nodevm";
 import { spawn, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,6 +41,9 @@ const treeHas = (label) => js(`[...document.querySelectorAll('#tree div span:fir
 const RHYPERD = process.env.RHYPERD_EXE || String.raw`D:\BUILD\rhyper\rhyperd\target\debug\rhyperd.exe`;
 const nodeHome = mkdtempSync(join(tmpdir(), "rhyper-uinode-"));
 const env = { ...process.env, RHYPER_HOME: join(nodeHome, "vms"), RHYPER_RUNTIME: join(nodeHome, "run") };
+// remote clients may only use files under the store or remote_roots: allow the test kernel folder
+mkdirSync(join(nodeHome, "run"), { recursive: true });
+writeFileSync(join(nodeHome, "run", "host_settings.json"), JSON.stringify({ remote_roots: [PKG] }));
 const port = 17000 + Math.floor(Math.random() * 2000);
 const daemon = spawn(RHYPERD, ["serve", "--listen", `127.0.0.1:${port}`], { env, stdio: "ignore" });
 await sleep(1500);

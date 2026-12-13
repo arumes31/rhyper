@@ -58,7 +58,7 @@ try {
   check("screenshot saved", await until(`!!dock?.shot`, 10000), await js(`document.getElementById('error').textContent`));
   const shot = await js(`dock.shot`);
   check("screenshot is a PNG file", !!shot && existsSync(shot) && readFileSync(shot).subarray(1, 4).toString() === "PNG", shot);
-  if (shot && existsSync(shot)) rmSync(shot);
+  if (shot && existsSync(shot)) rmSync(shot, { force: true, maxRetries: 10, retryDelay: 200 });
 
   // Scale to fit
   check("scale to fit on by default", (await pressed("vnc-scale")) && (await js(`dock.rfb.scaleViewport`)));

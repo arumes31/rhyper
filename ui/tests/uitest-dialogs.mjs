@@ -156,7 +156,7 @@ try {
   await sec("processor"); await edit(`f.cpus.value = 3; f.nested_virt.checked = true`);
   await sec("drives"); await js(`document.getElementById('vmset-add-drive').click(); document.querySelector('#vmset-drives li:last-child [data-k=path]').value = ${JSON.stringify(ISO)}; const d = document.querySelector('#vmset-drives li:last-child [data-k=dvd]'); d.checked = true; d.dispatchEvent(new Event('change', { bubbles: true }))`);
   check("SCSI controller: the new DVD drive shows in the tree", await js(`[...document.querySelectorAll('#vmset-tree button')].some(b => b.textContent.startsWith('DVD drive: ubuntu'))`));
-  await sec("network"); await edit(`f.network.checked = true; f.mac.value = '00-15-5D-01-02-03'; document.getElementById('vmset-add-fwd').click(); const li = document.querySelector('#vmset-fwd li'); li.querySelector('[data-k=host]').value = 8080; li.querySelector('[data-k=guest]').value = 80`);
+  await sec("network"); await edit(`f.network.checked = true; f.mac.value = '00-15-5D-01-02-03'; document.getElementById('vmset-add-fwd').click(); const li = document.querySelector('#vmset-fwd li'); li.querySelector('[data-k=host]').value = 38080; li.querySelector('[data-k=guest]').value = 80`);
   await sec("console"); await edit(`f.vnc_port.value = 25901`);
   await sec("notes"); await edit(`f.notes.value = 'dialog test'`);
   await sec("auto"); await edit(`f.auto_start.checked = true; f.start_order.value = 2; f.auto_start_delay_s.value = 5; f.on_guest_reset.value = 'halt'`);
@@ -168,14 +168,14 @@ try {
   // the same edits again, then Apply
   await sec("firmware"); await edit(`f.firmware.value = ''`);
   await edit(`f.secure_boot.checked = true; f.tpm.checked = true; f.memory_mb.value = 768; f.cpus.value = 3; f.nested_virt.checked = true; f.network.checked = true; f.mac.value = '00-15-5D-01-02-03';
-    document.getElementById('vmset-add-fwd').click(); const li = document.querySelector('#vmset-fwd li'); li.querySelector('[data-k=host]').value = 8080; li.querySelector('[data-k=guest]').value = 80;
+    document.getElementById('vmset-add-fwd').click(); const li = document.querySelector('#vmset-fwd li'); li.querySelector('[data-k=host]').value = 38080; li.querySelector('[data-k=guest]').value = 80;
     f.vnc_port.value = 25901; f.notes.value = 'dialog test'; f.auto_start.checked = true; f.start_order.value = 2; f.auto_start_delay_s.value = 5; f.on_guest_reset.value = 'halt';
     document.getElementById('vmset-add-drive').click(); document.querySelector('#vmset-drives li:last-child [data-k=path]').value = ${JSON.stringify(ISO)}; document.querySelector('#vmset-drives li:last-child [data-k=dvd]').checked = true`);
   await js(`document.getElementById('vmset-apply').click()`);
   check("Apply keeps the dialog open and clears the marks", await until(`document.getElementById('vmset-error').hidden && !document.querySelector('#vmset-tree .rx-changed') && document.getElementById('vmset-apply').disabled`, 10000) && await js(`document.getElementById('vmset').open`), await js(`document.getElementById('vmset-error').textContent`));
   const cs = await cfg(V.disk);
   check("every section stored", cs.firmware !== "bios" && cs.secure_boot && cs.tpm && cs.memory_mb === 768 && cs.cpus === 3 && cs.nested_virt && cs.drives[0]?.dvd && cs.network && cs.mac === "00-15-5D-01-02-03"
-    && cs.port_forwards.join() === "tcp::8080-:80" && cs.vnc_port === 25901 && cs.notes === "dialog test" && cs.auto_start && cs.start_order === 2 && cs.auto_start_delay_s === 5 && cs.on_guest_reset === "halt", cs);
+    && cs.port_forwards.join() === "tcp::38080-:80" && cs.vnc_port === 25901 && cs.notes === "dialog test" && cs.auto_start && cs.start_order === 2 && cs.auto_start_delay_s === 5 && cs.on_guest_reset === "halt", cs);
   await sec("name");
   check("Name is read-only", await js(`document.getElementById('vmset-name').readOnly && document.getElementById('vmset-name').value === '${V.disk}'`));
   await sec("integration");
