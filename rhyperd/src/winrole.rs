@@ -41,7 +41,7 @@ fn q(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 fn list(v: &[String]) -> String { format!("@({})", v.iter().map(|s| q(s)).collect::<Vec<_>>().join(",")) }
 
 const PRELUDE: &str = r#"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
-function P($m) { Write-Output "PROGRESS: $m" }
+function P($m) { [Console]::Out.WriteLine("PROGRESS: $m") }  # not pipeline output: functions return their pipeline
 function Need-Features($n) {
     $r = Install-WindowsFeature -Name $n -IncludeManagementTools
     if (-not $r.Success) { throw "Install-WindowsFeature $n failed ($($r.ExitCode))" }
@@ -168,7 +168,7 @@ fn run(store: &Store, a: &Value) -> Result<String, String> {
         match result.as_deref() {
             Some("done") if code == 0 => return Ok(serde_json::to_string_pretty(&json!({ "role": role, "done": true, "rounds": round, "progress": progress })).unwrap()),
             Some("reboot") => {
-                note(&format!("round {round}: rebooting the guest"), &mut progress);
+                note(&format!("round {round}: rebooting the guest (output: {})", out.trim().replace('\n', " / ")), &mut progress);
                 let _ = store.agent_call(name, "exec", "shutdown.exe /r /t 5 /f /d p:4:1", "", Duration::from_secs(60));
                 std::thread::sleep(Duration::from_secs(60));
                 wait_agent(store, name, end)?;
