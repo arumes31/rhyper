@@ -25,9 +25,16 @@ pub fn host_key() -> Result<SigningKey, String> {
 /// With `create`, made when missing; otherwise a VM without one (created before per-VM keys) uses the per-user host key.
 pub fn vm_key(vm_dir: &Path, create: bool) -> Result<SigningKey, String> {
     let path = vm_dir.join("agent.key");
-    if let Ok(b) = crate::secret::read(&path) {
-        let seed = zeroize::Zeroizing::new(<[u8; 32]>::try_from(b.as_slice()).map_err(|_| format!("{} is corrupt", path.display()))?);
-        return Ok(SigningKey::from_bytes(&seed));
+    match crate::secret::read(&path) {
+        Ok(b) => {
+            let seed = zeroize::Zeroizing::new(<[u8; 32]>::try_from(b.as_slice()).map_err(|_| format!("{} is corrupt", path.display()))?);
+            return Ok(SigningKey::from_bytes(&seed));
+        }
+        // sealed for another account (a user-mode daemon's key under the service): the host key would only be rejected
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot unseal the agent key ({e}); run `rhyperd migrate-store <store folder>` as the user who created the VM"));
+        }
+        Err(_) => {}
     }
     if !create { return host_key(); }
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);

@@ -89,8 +89,34 @@ pub fn migrate(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Re-seals every `<dir>\<vm>\agent.key` machine-wide, so the service (LocalSystem) can sign for VMs a user-mode
+/// daemon created. Runs as the user who sealed them; the store's ACL keeps other users out. Returns the count.
+pub fn reseal_store(dir: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
+        let key = e.path().join("agent.key");
+        let Ok(raw) = std::fs::read(&key) else { continue };
+        // sealed for another account (e.g. already for the service): not ours to re-seal
+        let Ok(plain) = unprotect(&raw) else { eprintln!("{}: sealed for another account, left as is", key.display()); continue };
+        std::fs::write(&key, protect_scope(&plain, true)?).map_err(|e| format!("{}: {e}", key.display()))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reseal_store_seals_machine_wide() {
+        let d = std::env::temp_dir().join(format!("rhyper-reseal-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("vm1")).unwrap();
+        super::write(&d.join("vm1").join("agent.key"), b"seed").unwrap();
+        assert_eq!(super::reseal_store(&d).unwrap(), 1);
+        let raw = std::fs::read(d.join("vm1").join("agent.key")).unwrap();
+        assert!(raw.starts_with(super::MAGIC));
+        assert_eq!(*super::unprotect(&raw).unwrap(), b"seed");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
     #[test]
     fn round_trip_and_migration() {
         let p = super::protect(b"s3cret").unwrap();

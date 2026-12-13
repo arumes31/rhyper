@@ -18,11 +18,19 @@ fn main() {
                 _ => { eprintln!("usage: rhyperd migrate-runtime FROM TO"); std::process::exit(2) }
             }
         }
+        // re-seal VM agent keys machine-wide so the service can sign for VMs a user-mode daemon created
+        Some("migrate-store") => {
+            let dirs: Vec<String> = std::env::args().skip(2).collect();
+            if dirs.is_empty() { eprintln!("usage: rhyperd migrate-store DIR..."); std::process::exit(2) }
+            for d in dirs {
+                match rhyperd::secret::reseal_store(d.as_ref()) { Ok(n) => println!("{d}: {n} agent key(s) sealed for the service"), Err(e) => { eprintln!("{e}"); std::process::exit(1) } }
+            }
+        }
         // ssh runs rhyperd as SSH_ASKPASS (its argument is the prompt): print the password it was given. Only
         // when no subcommand matched, so an inherited RHYPER_ASKPASS never shadows serve, service or migrate-runtime
         _ if std::env::var_os("RHYPER_ASKPASS").is_some() => println!("{}", std::env::var("RHYPER_ASKPASS").unwrap_or_default()),
         _ => {
-            eprintln!("usage: rhyperd serve [--listen ADDR] | rhyperd mcp | rhyperd service | rhyperd migrate-runtime FROM TO");
+            eprintln!("usage: rhyperd serve [--listen ADDR] | rhyperd mcp | rhyperd service | rhyperd migrate-runtime FROM TO | rhyperd migrate-store DIR...");
             std::process::exit(2);
         }
     }

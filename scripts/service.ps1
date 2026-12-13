@@ -32,6 +32,12 @@ if (-not [Environment]::GetEnvironmentVariable('RHYPER_HOME', 'User') -and -not 
 }
 $old = Join-Path $env:LOCALAPPDATA 'rhyper'
 if (Test-Path $old) { & "$InstallDir\rhyperd.exe" migrate-runtime $old $rt; if ($LASTEXITCODE) { throw 'migrate-runtime failed' } }
+# VM agent keys a user-mode daemon sealed for this user: re-seal them machine-wide so the service can sign for those VMs
+$stores = @([Environment]::GetEnvironmentVariable('RHYPER_HOME', 'User'), [Environment]::GetEnvironmentVariable('RHYPER_HOME', 'Machine'))
+$hs = Join-Path $rt 'host_settings.json'
+if (Test-Path $hs) { $stores += (Get-Content $hs -Raw | ConvertFrom-Json).vm_dir }
+$stores = @($stores | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)
+if ($stores) { & "$InstallDir\rhyperd.exe" migrate-store @stores; if ($LASTEXITCODE) { throw 'migrate-store failed' } }
 
 $bin = "`"$InstallDir\rhyperd.exe`" service"
 # not sc.exe binPath=: Windows PowerShell mangles the embedded quotes
