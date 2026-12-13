@@ -418,14 +418,17 @@ def check():
     log("replication: " + m.ps("lab-dc1", "repadmin /replsummary | Out-String"))
     log("domain members: " + m.ps("lab-dc1", "Get-ADComputer -Filter * | ForEach-Object Name | Sort-Object | Out-String"))
     log("DHCP authorized: " + m.ps("lab-dc1", "Get-DhcpServerInDC | Out-String; Get-DhcpServerv4Lease -ScopeId 192.168.123.0 | Out-String"))
+    log("AD-integrated DNS zones: " + m.ps("lab-dc1", "Get-DnsServerZone | Where-Object IsDsIntegrated | Format-Table ZoneName,ReplicationScope -AutoSize | Out-String"))
+    log("AD objects: " + m.ps("lab-dc1", "Get-ADOrganizationalUnit -Filter * | ForEach-Object DistinguishedName | Out-String; "
+                              "Get-ADGroup -Filter 'Name -like \"Lab-*\"' | ForEach-Object { \"$($_.Name): $((Get-ADGroupMember $_ | ForEach-Object SamAccountName) -join ', ')\" } | Out-String"))
+    log("DFS: " + m.ps("lab-fs2", "Get-DfsnFolder -Path '\\\\lab.rhyper.test\\lab\\*' | ForEach-Object Path | Out-String; Get-ChildItem C:\\Shares\\files\\dfs-proof-* | Select-Object -Last 1 | Get-Content"))
     for n in ("lab-web1", "lab-web2"): log(f"{n}: " + m.ps(n, "(Invoke-WebRequest http://localhost/node.aspx -UseBasicParsing).Content"))
     # the lab root CA, so the host checks the farm's certificate chain
     pem = m.ps("lab-ca", "$c = Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object Subject -like 'CN=rhyper Lab Root CA*' | Select-Object -First 1; "
                "'-----BEGIN CERTIFICATE-----'; [Convert]::ToBase64String($c.RawData, 'InsertLineBreaks'); '-----END CERTIFICATE-----'").replace("\r", "")
     ca = os.path.join(os.environ.get("TEMP", "."), "rhyper-lab-root.pem"); open(ca, "w").write(pem + "\n")
-    for i in range(4):
-        r = subprocess.run(["curl.exe", "-s", "-m", "10", f"http://127.0.0.1:{PORT}/node.aspx", "-w", " %{http_code}"], capture_output=True, text=True)
-        log(f"host http://127.0.0.1:{PORT}/node.aspx: {r.stdout.strip()}")
+    hits = [subprocess.run(["curl.exe", "-s", "-m", "10", f"http://127.0.0.1:{PORT}/node.aspx"], capture_output=True, text=True).stdout.strip() for _ in range(20)]
+    log(f"host http://127.0.0.1:{PORT}/node.aspx x20: " + ", ".join(f"{n} {hits.count(n)}" for n in sorted(set(hits))))
     r = subprocess.run(["curl.exe", "-s", "-m", "10", "--ssl-no-revoke", "--cacert", ca, "--resolve", f"{FARM}:{PORT + 363}:127.0.0.1", f"https://{FARM}:{PORT + 363}/node.aspx", "-w", " %{http_code}"], capture_output=True, text=True)
     log(f"host https://{FARM}:{PORT + 363}/node.aspx (chain checked against the lab root CA): {r.stdout.strip()} {r.stderr.strip()}")
 

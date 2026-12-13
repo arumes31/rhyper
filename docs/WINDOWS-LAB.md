@@ -62,7 +62,28 @@ curl.exe --ssl-no-revoke --cacert $env:TEMP\rhyper-lab-root.pem --resolve www.la
 
 ## What works on OpenVMM, what does not
 
-RESULTS_PLACEHOLDER
+Measured on this lab (Server 2022 unless noted), from the `catalog` and `check` stages:
+
+| Item | Result | Evidence / why |
+|---|---|---|
+| AD DS, 2 DCs | works | `repadmin /replsummary`: LAB-DC1 and LAB-DC2 0/5 fails |
+| AD-integrated DNS | works | `lab.rhyper.test` (Domain), `_msdcs.lab.rhyper.test` (Forest) |
+| DHCP | works | authorized `lab-dc1.lab.rhyper.test`; `lab-w19` leased 192.168.123.200 from .100 |
+| DFS-N + DFS-R | works | file written on LAB-FS1 read on LAB-FS2 |
+| IIS shared config + CCS | works | both nodes serve the site from the namespace; HTTPS by SNI from the CCS |
+| NLB | works (multicast) | VIP .110; 20 host requests: LAB-WEB1 11, LAB-WEB2 9. ARR not needed |
+| AD CS | works | `CN=www.lab.rhyper.test` issued by `rhyper Lab Root CA`; host curl checks the chain |
+| Server 2019 member | works | domain member, IIS 200 |
+| Print Server | works | `LabPrinter` shared as `\\LAB-FS2\LabPrinter` (Generic / Text Only; Microsoft Print to PDF is not on Server) |
+| FTP | works | `220 Microsoft FTP Service` |
+| RDS Session Host | works | TermService running; licensing grace period (no RD Licensing server) |
+| WSUS | works | WSUS 10.0.20348.143 on 8530 (no sync run: it downloads tens of GB) |
+| Failover Clustering | works, no storage | `lab-clu` (.111), both nodes Up; no shared disks (rhyper has no shared VHDX / iSCSI target in the lab) |
+| Windows Admin Center | works | service running, gateway answers HTTPS (403 to an unauthenticated curl) |
+| Nested Hyper-V, WSL 2, Docker Desktop, Sandbox | does not run | the features install, but OpenVMM on WHP cannot give a VMBus guest virtualization extensions (`synic ports are not supported with nested virtualization on Windows`) |
+
+Timings on this host (Ryzen, NVMe): an unattended Server install to the agent about 12 min, AD forest 6 min,
+second DC 8 min, the whole lab about 3 h. The OpenSSH capability and the winget bootstrap dominate app installs.
 
 ## Pitfalls met on the way
 
