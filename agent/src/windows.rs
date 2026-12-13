@@ -55,6 +55,9 @@ pub fn make_raw(f: &std::fs::File) {
             dcb._bitfield = 1 | (1 << 4) | (1 << 12); // fBinary, DTR on, RTS on; no flow control
             SetCommState(h, &dcb);
         }
+        // serial.sys keeps 4 KB of input by default and, without flow control, drops what overflows: a request line
+        // over ~4 KB (a long vm_exec script) arrived cut and was refused. Room for the longest line the agent accepts.
+        if SetupComm(h, (super::MAX_LINE as u32) * 2, 4096) == 0 { log("SetupComm failed: requests over 4 KB may arrive cut"); }
         let t = COMMTIMEOUTS { ReadIntervalTimeout: u32::MAX, ReadTotalTimeoutMultiplier: u32::MAX, ReadTotalTimeoutConstant: 1000, WriteTotalTimeoutMultiplier: 0, WriteTotalTimeoutConstant: 0 };
         SetCommTimeouts(h, &t);
     }

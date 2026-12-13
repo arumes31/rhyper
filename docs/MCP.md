@@ -386,7 +386,7 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `timezone` | string |  | Windows time zone id, e.g. W. Europe Standard Time |
 | `tpm` | boolean |  | virtual TPM (Windows 11 needs it; Server 2019 does not) |
 | `users` | array |  | more local accounts |
-| `vnc_port` | integer |  |  |
+| `vnc_port` | integer |  | Default: a free port |
 | `windows_updates` | boolean |  |  |
 
 ## `vm_install_apps`

@@ -97,13 +97,13 @@ def parallel(names, fn):
     if errs: raise RuntimeError("; ".join(errs))
 
 
-def vms():
+def vms(table=VMS, memory_mb=8192):
     """Unattended installs (NAT during setup), then move each VM to the lab switch and start it."""
     def one(m, n):
-        octet, iso, vnc = VMS[n]
+        octet, iso, vnc = table[n]
         have = {v["vm"]["name"]: v for v in json.loads(m.tool("vm_list"))}
         if n not in have:
-            log(m.tool("vm_install_windows", name=n, iso=iso, admin_user="rhadmin", admin_password=PW, computer_name=n.upper(), cpus=2, memory_mb=8192,
+            log(m.tool("vm_install_windows", name=n, iso=iso, admin_user="rhadmin", admin_password=PW, computer_name=n.upper(), cpus=2, memory_mb=memory_mb,
                        windows_updates=False, tpm=iso != ISO19, vnc_port=vnc, force=True))
         while True:
             st = json.loads(m.tool("vm_install_status", name=n, lines=1))
@@ -117,7 +117,7 @@ def vms():
             m.tool("vm_configure", name=n, switch=SWITCH, network=False, port_forwards=[])
             log(f"{n}: on switch {SWITCH}")
         if not v["running"]: log(m.tool("vm_start", name=n, force=True))
-    parallel(VMS, one)
+    parallel(list(table), one)
 
 
 def network():
@@ -438,8 +438,42 @@ def check():
     log(f"host https://{FARM}:{PORT + 363}/node.aspx (chain checked against the lab root CA): {r.stdout.strip()} {r.stderr.strip()}")
 
 
-STAGES = {"vms": vms, "network": network, "ad": ad, "dhcp": dhcp, "join": join, "ca": ca, "dfs": dfs, "iis": iis, "farm": farm, "w19": w19, "lease": lease, "catalog": catalog, "check": check}
+# RDS farm (opt-in stage "rds"): broker + RD Web + licensing, gateway, two session hosts
+RDS = {"rds-cb": (112, ISO, 5981), "rds-gw": (113, ISO, 5982), "rds-sh1": (114, ISO, 5983), "rds-sh2": (115, ISO, 5984)}
+RDS_DEPLOY = r"""if (-not (Get-Module -ListAvailable RemoteDesktop)) { Install-WindowsFeature RSAT-RDS-Tools | Out-Null }
+Import-Module RemoteDesktop
+$cb = 'rds-cb.__D__'; $sh = 'rds-sh1.__D__', 'rds-sh2.__D__'
+if (-not (Get-RDServer -ConnectionBroker $cb -ErrorAction SilentlyContinue)) { New-RDSessionDeployment -ConnectionBroker $cb -WebAccessServer $cb -SessionHost $sh }
+$s = Get-RDServer -ConnectionBroker $cb
+if (-not ($s | Where-Object Roles -contains 'RDS-LICENSING')) { Add-RDServer -Server $cb -Role RDS-LICENSING -ConnectionBroker $cb }
+if (-not ($s | Where-Object Roles -contains 'RDS-GATEWAY')) { Add-RDServer -Server 'rds-gw.__D__' -Role RDS-GATEWAY -ConnectionBroker $cb -GatewayExternalFqdn 'rds-gw.__D__' }
+if (-not (Get-RDSessionCollection -ConnectionBroker $cb -ErrorAction SilentlyContinue)) { New-RDSessionCollection -CollectionName Lab -SessionHost $sh -ConnectionBroker $cb }
+Set-RDSessionCollectionConfiguration -CollectionName Lab -UserGroup 'LAB\RDS-Users' -ConnectionBroker $cb
+Set-RDLicenseConfiguration -LicenseServer $cb -Mode PerUser -ConnectionBroker $cb -Force
+Set-RDDeploymentGatewayConfiguration -GatewayMode Custom -GatewayExternalFqdn 'rds-gw.__D__' -LogonMethod Password -UseCachedCredentials $true -BypassLocal $false -ConnectionBroker $cb -Force
+Get-RDServer -ConnectionBroker $cb | Format-Table Server, Roles -AutoSize | Out-String -Width 200
+Get-RDSessionHost -CollectionName Lab -ConnectionBroker $cb | Format-Table -AutoSize | Out-String -Width 200""".replace("__D__", DOMAIN)
+
+
+def rds():
+    """4 Server 2022 VMs (6 GB): RDS session deployment with gateway (lab CA certificate), collection Lab, PerUser licensing."""
+    vms(RDS, 6144)
+    m = Mcp()
+    def one(m, n):
+        m.role(n, "network", ip=f"{NET}{RDS[n][0]}", prefix_length=24, gateway=NET + "1", dns=DNS, mtu=1280)
+        m.role(n, "domain_join", domain=DOMAIN, user=ADMIN, password=PW, ou="OU=Servers,OU=Lab,DC=lab,DC=rhyper,DC=test")
+    parallel(list(RDS), one)
+    m.role("lab-dc1", "ad_objects", groups=["RDS-Users"], users=[{"name": "rdsuser1", "password": PW, "ou": "Lab/Users", "groups": ["RDS-Users"]}])
+    log(m.admin("rds-cb", RDS_DEPLOY, timeout=3600))
+    # the gateway's TLS certificate: the lab CA's Machine template (domain computers enroll as SYSTEM)
+    log("gateway: " + m.ps("rds-gw", "Import-Module RemoteDesktopServices; $c = Get-ChildItem Cert:\\LocalMachine\\My | Where-Object Issuer -like '*rhyper Lab Root CA*' | Select-Object -First 1; "
+                         "if (-not $c) { $c = (Get-Certificate -Template Machine -CertStoreLocation Cert:\\LocalMachine\\My).Certificate }; "
+                         "Set-Item RDS:\\GatewayServer\\SSLCertificate\\Thumbprint -Value $c.Thumbprint; Restart-Service TSGateway -Force; \"$($c.Subject) $((Get-Service TSGateway).Status)\""))
+
+
+STAGES = {"vms": vms, "network": network, "ad": ad, "dhcp": dhcp, "join": join, "ca": ca, "dfs": dfs, "iis": iis, "farm": farm, "w19": w19, "lease": lease, "catalog": catalog, "check": check, "rds": rds}
+DEFAULT = [s for s in STAGES if s != "rds"]  # the RDS farm is opt-in: python scripts\windows_lab.py rds
 
 if __name__ == "__main__":
-    for s in sys.argv[1:] or list(STAGES):
+    for s in sys.argv[1:] or DEFAULT:
         log(f"== {s}"); STAGES[s]()

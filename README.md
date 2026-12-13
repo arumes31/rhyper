@@ -138,7 +138,7 @@ development and tests:
 | `RHYPER_RUNTIME` | `%ProgramData%\rhyper\runtime` if installed, else `%LOCALAPPDATA%\rhyper` | No | Daemon runtime folder: endpoint file, logs, `host_settings.json` |
 | `RHYPER_OPENVMM` | `openvmm.exe` beside `rhyperd.exe`, else the dev build | No | Path to `openvmm.exe` |
 | `RHYPER_AGENT` | `rhyper-agent` beside `rhyperd.exe`, else the dev build | No | Linux guest agent binary |
-| `RHYPER_AGENT_WINDOWS` | `agent/target/x86_64-pc-windows-msvc/release/rhyper-agent.exe` | No | Windows guest agent binary |
+| `RHYPER_AGENT_WINDOWS` | `rhyper-agent.exe` beside rhyperd.exe (installed), else `agent/target/x86_64-pc-windows-msvc/release/rhyper-agent.exe` | No | Windows guest agent binary |
 | `RHYPER_QEMU_IMG` | `qemu-img` on `PATH` | For disk tools | Path to `qemu-img` |
 | `RHYPER_LISTEN` | unset (local only) | No | Remote TLS listen address, same as `--listen` (e.g. `0.0.0.0:7443`) |
 | `RHYPER_DEVTOOLS_PORT` | unset | No | Debug builds of the app: WebView DevTools port for the UI tests |

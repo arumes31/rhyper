@@ -31,7 +31,7 @@ pub fn tools() -> Value {
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
             "tpm": { "type": "boolean", "default": true, "description": "virtual TPM (Windows 11 needs it; Server 2019 does not)" },
-            "vnc_port": { "type": "integer", "default": 5950 },
+            "vnc_port": { "type": "integer", "description": "Default: a free port" },
             "ssh_port_forward": { "type": "integer", "description": "host port forwarded to the guest's SSH port 22 (tcp::<port>-:22)" },
             "start": { "type": "boolean", "default": true, "description": "false: create only" },
             "force": { "type": "boolean", "default": false, "description": "start despite the host memory check (see vm_start)" } } } },
@@ -251,12 +251,14 @@ function Install-FromManifest($id) {
     $url = & $get 'InstallerUrl'; $type = & $get 'InstallerType'; $silent = & $get 'Silent'; $sha = & $get 'InstallerSha256'
     if (-not $url) { throw "no installer for $id in winget-pkgs" }
     if ($sha -notmatch '^[0-9A-Fa-f]{64}$') { throw "no InstallerSha256 for $id in winget-pkgs" }
-    $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } else { 'exe' }
+    $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } elseif ($type -in 'msix', 'appx') { 'msixbundle' } else { 'exe' }
     $f = "$env:TEMP\$id.$ext"
     Say "downloading $id $ver ($type) from $url"
     Invoke-WebRequest $url -OutFile $f -UseBasicParsing
     # the manifest's hash (winget checks the same one): a swapped download is not run
     if ((Get-FileHash $f -Algorithm SHA256).Hash -ne $sha.ToUpper()) { Remove-Item $f -Force; throw "$id download does not match its winget-pkgs SHA-256" }
+    # an MSIX (PowerShell 7) is no executable: provision it for all users (Add-AppxPackage fails as SYSTEM)
+    if ($ext -eq 'msixbundle') { Add-AppxProvisionedPackage -Online -PackagePath $f -SkipLicense | Out-Null; return }
     if ($ext -eq 'msi') { $p = Start-Process msiexec.exe -ArgumentList "/i `"$f`" /qn /norestart" -Wait -PassThru }
     else {
         if (-not $silent) { $silent = @{ inno = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; nullsoft = '/S'; burn = '/quiet /norestart' }[$type] }
@@ -554,7 +556,8 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     let names = editions(&iso)?;
     o.edition = pick_edition(&names, &o.edition)?;
     let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
-    let vnc = num("vnc_port", 5950) as u16;
+    // a free port by default (as vm_install_linux): a fixed default made a second install at the same time fail
+    let mut vnc = match a.get("vnc_port").and_then(Value::as_u64) { Some(p) => u16::try_from(p).map_err(|_| "vnc_port must be 1024-65535")?, None => crate::agent::free_port()? };
     let dir = store.vm_dir(&name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = (|| {
@@ -582,7 +585,17 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
     if a.get("start").and_then(Value::as_bool).unwrap_or(true) {
-        let pid = store.start(&name, a.get("force").and_then(Value::as_bool).unwrap_or(false)).inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
+        let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let mut started = store.start(&name, force);
+        // a picked port can be taken between free_port and start (another install): pick again once
+        if a.get("vnc_port").is_none() && started.as_ref().is_err_and(|e| e.contains("vnc_port")) {
+            let mut vm = store.load(&name)?;
+            vnc = crate::agent::free_port()?;
+            vm.settings.vnc_port = Some(vnc);
+            store.save(&vm)?;
+            started = store.start(&name, force);
+        }
+        let pid = started.inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
         tap_keys(vnc);
         msg += &format!("; started (openvmm pid {pid}), VNC on 127.0.0.1:{vnc}; follow it with vm_install_status");
     }
@@ -684,6 +697,7 @@ mod tests {
         assert!(s.starts_with("$Apps = @('Tailscale.Tailscale','Fortinet.FortiClientVPN')\n$DomainUsers = @('CORP\\o''neil')\n$Updates = $true\n"));
         assert!(!s.contains("p<&>") && !s.contains("b&b"), "no passwords in the script");
         assert!(s.contains("RHYPER-SETUP-DONE") && s.contains("OpenSSH.Server") && s.contains("-LocalPort 22"));
+        assert!(s.contains("'msix', 'appx'") && s.contains("Add-AppxProvisionedPackage"), "MSIX manifests are provisioned, not run");
         v.apps.clear();
         assert!(setup_ps1(&v, "apps").starts_with("$Apps = @()\n") && setup_ps1(&v, "apps").contains("$Mode = 'apps'"));
         assert!(opts(&json!({ "admin_user": "a", "admin_password": "b", "apps": ["x; rm"] }), "vm").is_err(), "winget ids are checked");
