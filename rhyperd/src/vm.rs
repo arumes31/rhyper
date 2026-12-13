@@ -793,6 +793,17 @@ impl Store {
         self.start(name, force)
     }
 
+    /// Start a VM whose VNC port an installer picked with free_port: another process can take that port before the
+    /// start, so pick once more on a vnc_port conflict. `picked` false: the caller chose the port; a conflict is an error.
+    pub fn start_picked_vnc(&self, name: &str, force: bool, picked: bool) -> Result<u32, String> {
+        let r = self.start(name, force);
+        if !picked || !r.as_ref().is_err_and(|e| e.contains("vnc_port")) { return r; }
+        let mut vm = self.load(name)?;
+        vm.settings.vnc_port = Some(crate::agent::free_port()?);
+        self.save(&vm)?;
+        self.start(name, force)
+    }
+
     /// `force`: start even when the VM's memory plus the host reserve exceeds the free host RAM.
     pub fn start(&self, name: &str, force: bool) -> Result<u32, String> {
         // a switch created moments ago may not take ports yet

@@ -351,9 +351,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     if settings.firmware == "bios" && matches!(d, Distro::Debian | Distro::Kali) {
         return Err("Debian and Kali ISO installs need UEFI: their BIOS boot menu (isolinux) cannot load the preseed from the seed disc".into());
     }
-    if settings.switch.is_empty() { settings.network = true; } // per-VM NAT: its own DHCP and DNS
-    if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = crate::linux::random_mac(); }
-    if settings.vnc_port.is_none() { settings.vnc_port = Some(crate::agent::free_port()?); }
+    crate::linux::install_defaults(&mut settings)?;
     let vnc = settings.vnc_port.unwrap();
     let hash = crate::linux::hash_password(password)?;
     let o = Opts { host, user, hash, ssh_key, desktop: a.get("desktop").and_then(Value::as_bool), disk: if settings.virtio_root_disk() { "/dev/vda" } else { "/dev/sda" } };
@@ -382,9 +380,11 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         crate::agent_media::build_iso(&files, &seed, match d { Distro::Ubuntu => "cidata", Distro::Fedora | Distro::Rocky => "OEMDRV", _ => "RHYPERSEED" })?;
         crate::agent_media::private(&seed)?; // the password hash
         if !start { return Ok(format!("created {name}; it installs when vm_install_linux starts it (start: true)")); }
-        store.start(&name, force)?;
+        store.start_picked_vnc(&name, force, a.get("vnc_port").is_none())?;
         Ok(String::new())
     })();
+    // the port the VM really got (start_picked_vnc may have picked another)
+    let vnc = if r.is_ok() { store.load(&name).ok().and_then(|v| v.settings.vnc_port).unwrap_or(vnc) } else { vnc };
     let msg = match r {
         Err(e) => { if !store.exists(&name) { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
         Ok(m) if !m.is_empty() => return Ok(m),

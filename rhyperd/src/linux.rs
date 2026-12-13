@@ -112,7 +112,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
     // nested_virt VMs run on the BIOS chipset (no VMBus: VGA and IDE); the image boots either way
     if settings.nested_virt { settings.firmware = "bios".into(); settings.virtio_root = true; }
-    if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = random_mac(); }
+    install_defaults(&mut settings)?;
     if s("ip").is_some() && settings.switch.is_empty() { return Err("ip is for the switch adapter: give switch".into()); }
     let vm = VmConfig {
         name: name.clone(), cpus: crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2),
@@ -163,7 +163,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
             store.save(&vm)?;
             if !start { return Ok(format!("created {name}; start it, then poll vm_install_status")); }
             job(&name, false, "starting");
-            store.start(&name, force)?;
+            store.start_picked_vnc(&name, force, a.get("vnc_port").is_none())?;
             Ok(format!("{name} started; cloud-init installs the agent on first boot"))
         })();
         match r {
@@ -302,8 +302,27 @@ pub fn apps(store: &Store, a: &Value) -> Result<String, String> {
     Ok(serde_json::to_string_pretty(&out).unwrap())
 }
 
+/// What every Linux install promises in its schema: per-VM NAT unless a switch is given, a static MAC on the switch
+/// adapter (vm_docker_link finds the guest by it), and a VNC console on a free port.
+pub(crate) fn install_defaults(settings: &mut Settings) -> Result<(), String> {
+    if settings.switch.is_empty() { settings.network = true; } // per-VM NAT: its own DHCP and DNS
+    if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = random_mac(); }
+    if settings.vnc_port.is_none() { settings.vnc_port = Some(crate::agent::free_port()?); }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_defaults_give_nat_or_a_switch_mac_and_vnc() {
+        let mut s = super::Settings::default();
+        super::install_defaults(&mut s).unwrap();
+        assert!(s.network && s.mac.is_empty() && s.vnc_port.is_some_and(|p| p > 0));
+        let mut s = super::Settings { switch: "lab".into(), vnc_port: Some(5901), ..Default::default() };
+        super::install_defaults(&mut s).unwrap();
+        assert!(!s.network && s.mac.len() == 17 && s.vnc_port == Some(5901));
+    }
+
     use super::*;
 
     #[test]
