@@ -84,6 +84,8 @@ fn winsxs(prefix: &str, file: &str) -> Option<String> {
 }
 
 /// VMs paused through OpenVMM's console (its REPL).
+/// name -> (last refresh, IPs, refresh running)
+static IPS: Mutex<Option<HashMap<String, (Option<std::time::Instant>, Vec<String>, bool)>>> = Mutex::new(None);
 static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn paused(name: &str) -> bool { PAUSED.lock().unwrap().iter().any(|n| n == name) }
@@ -566,7 +568,23 @@ impl Store {
     }
 
     /// The guest's IPv4 addresses: through the agent when it is connected, else from DHCP leases.
+    /// Cached guest IPs, refreshed in the background so listing VMs never waits on guest agents.
     pub fn guest_ips(&self, vm: &VmConfig) -> Vec<String> {
+        let mut g = IPS.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        let e = map.entry(vm.name.clone()).or_insert((None, Vec::new(), false));
+        if !e.2 && e.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
+            e.2 = true;
+            let (store, vm) = (Store { root: self.root.clone(), openvmm: self.openvmm.clone() }, vm.clone());
+            std::thread::spawn(move || {
+                let ips = store.guest_ips_now(&vm);
+                IPS.lock().unwrap().get_or_insert_with(HashMap::new).insert(vm.name.clone(), (Some(std::time::Instant::now()), ips, false));
+            });
+        }
+        e.1.clone()
+    }
+
+    fn guest_ips_now(&self, vm: &VmConfig) -> Vec<String> {
         let connected = vm.agent && AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).get(&vm.name).is_some_and(|e| e.1.is_some());
         if connected {
             // Windows guests: the agent's info op; Linux agents refuse it at once
