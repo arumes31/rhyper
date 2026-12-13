@@ -98,6 +98,10 @@ function UserSet([switch]$Admin) {
 function Health {
   if ((Sql 'SELECT 1' | Select-Object -Skip 1) -ne '1') { Die 'health: SELECT 1 failed' }
   if ($U -and $P) {
+    if (-not $PORT) {  # not given: the instance's TCP port
+      $inst = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL').($svc.Name -replace '^MSSQL\$', '' -replace '^MSSQLSERVER$', 'MSSQLSERVER')
+      $script:PORT = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$inst\MSSQLServer\SuperSocketNetLib\Tcp\IPAll").TcpPort
+    }
     # the builder quotes each value: a password holding ;Integrated Security=true stays a password
     $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     $b['Data Source'] = "tcp:127.0.0.1,$PORT"; $b['User ID'] = $U; $b['Password'] = $P; $b['TrustServerCertificate'] = $true; $b['Connect Timeout'] = 15

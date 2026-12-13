@@ -505,8 +505,8 @@ fn copy(store: &Store, vm: &str, a: &Value) -> Result<String, String> {
     let bytes = std::fs::read(host).map_err(|e| format!("{host}: {e}"))?;
     let part = if windows { format!("{dir}\\{file}.part") } else { format!("{dir}/{file}.part") };
     ex(&if windows { format!("New-Item -ItemType Directory -Force '{dir}' | Out-Null; Set-Content -LiteralPath '{part}' -Value $null") } else { format!("mkdir -p '{dir}' && : > '{part}'") })?;
-    // scripts go on stdin (no command-line limit); a chunk's base64 stays under the agent's 1 MiB request line
-    for c in bytes.chunks(512_000) {
+    // small requests: the serial channel is slow, and each request must finish within the call's deadline
+    for c in bytes.chunks(64_000) {
         let e = b64.encode(c);
         ex(&if windows { format!("$f = [IO.File]::Open('{part}', 'Append'); $b = [Convert]::FromBase64String('{e}'); $f.Write($b, 0, $b.Length); $f.Close()") } else { format!("printf %s '{e}' | base64 -d >> '{part}'") })?;
     }
