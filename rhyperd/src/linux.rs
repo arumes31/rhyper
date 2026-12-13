@@ -43,8 +43,9 @@ fn seed(a: &Value, name: &str, mac: &str, pw_hash: Option<String>, agent: Vec<(S
         if k.contains(['\n', '\r']) || !k.starts_with("ssh-") && !k.starts_with("ecdsa-") { return Err("ssh_key: one OpenSSH public key line".into()); }
         u["ssh_authorized_keys"] = json!([k]);
     }
-    // the seed DVD holds install.sh, the agent and the VM's public key; find it among the CD drives
-    let install = "mkdir -p /run/rhyper-seed; for d in /dev/sr*; do mount -o ro $d /run/rhyper-seed 2>/dev/null || continue; \
+    // the seed DVD holds install.sh, the agent and the VM's public key; find it among the CD drives, or by its label
+    // when it is an NVMe namespace (nested_virt VMs have no VMBus SCSI DVD)
+    let install = "mkdir -p /run/rhyper-seed; for d in /dev/sr* /dev/disk/by-label/cidata; do mount -o ro $d /run/rhyper-seed 2>/dev/null || continue; \
         if [ -f /run/rhyper-seed/install.sh ]; then sh /run/rhyper-seed/install.sh; umount /run/rhyper-seed; break; fi; umount /run/rhyper-seed; done";
     let user_data = json!({ "hostname": host, "users": [u], "ssh_pwauth": pw_hash.is_some(), "runcmd": [["sh", "-c", install]] });
     let nic = mac.replace('-', ":").to_lowercase();
@@ -91,7 +92,7 @@ pub(crate) fn hash_password(p: &str) -> Result<String, String> {
     sha_crypt::ShaCrypt::SHA512.hash_password_with_salt(p.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| format!("hashing the password: {e:?}"))
 }
 
-fn random_mac() -> String {
+pub(crate) fn random_mac() -> String {
     let mut b = [0u8; 3];
     getrandom::fill(&mut b).expect("OS random generator");
     format!("00-15-5D-{:02X}-{:02X}-{:02X}", b[0], b[1], b[2])
@@ -109,6 +110,8 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     if crate::vm::lock(&JOBS).as_ref().and_then(|j| j.get(&name)).is_some_and(|(done, _)| !done) { return Err(format!("{name} is being installed")); }
     let gb = a.get("disk_gb").and_then(Value::as_u64).unwrap_or(20);
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
+    // nested_virt VMs run on the BIOS chipset (no VMBus: VGA and IDE); the image boots either way
+    if settings.nested_virt { settings.firmware = "bios".into(); settings.virtio_root = true; }
     if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = random_mac(); }
     if s("ip").is_some() && settings.switch.is_empty() { return Err("ip is for the switch adapter: give switch".into()); }
     let vm = VmConfig {

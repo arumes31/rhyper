@@ -33,7 +33,8 @@ impl Distro {
     }
 }
 
-pub struct Opts { pub host: String, pub user: String, pub hash: String, pub ssh_key: Option<String>, pub desktop: Option<bool> }
+/// `disk`: the target disk device (`/dev/vda` for nested_virt VMs, whose Linux sees the boot disk only on virtio-blk).
+pub struct Opts { pub host: String, pub user: String, pub hash: String, pub ssh_key: Option<String>, pub desktop: Option<bool>, pub disk: &'static str }
 
 fn serial(phase: &str) -> String { format!("echo 'RHYPER-SETUP: phase={phase}' > /dev/ttyS0") }
 
@@ -96,7 +97,7 @@ pub fn preseed(d: Distro, o: &Opts) -> String {
     l("clock-setup/utc", "boolean", "true");
     l("time/zone", "string", "UTC");
     l("clock-setup/ntp", "boolean", "false");
-    l("partman-auto/disk", "string", "/dev/sda");
+    l("partman-auto/disk", "string", o.disk);
     l("partman-auto/method", "string", "regular");
     l("partman-auto/choose_recipe", "select", "atomic");
     l("partman-lvm/device_remove_lvm", "boolean", "true");
@@ -122,19 +123,19 @@ pub fn preseed(d: Distro, o: &Opts) -> String {
 /// Alpine: the answer file and the script typed at the live root prompt runs (from the seed, mounted on /s).
 pub fn alpine(o: &Opts) -> (String, String) {
     let answers = format!("KEYMAPOPTS=\"us us\"\nHOSTNAMEOPTS={}\nDEVDOPTS=mdev\nINTERFACESOPTS=\"auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n\"\n\
-        DNSOPTS=none\nTIMEZONEOPTS=UTC\nPROXYOPTS=none\nAPKREPOSOPTS=\"-1 -c\"\nUSEROPTS=none\nSSHDOPTS=openssh\nNTPOPTS=none\nDISKOPTS=\"-m sys /dev/sda\"\nLBUOPTS=none\nAPKCACHEOPTS=none\n", o.host);
+        DNSOPTS=none\nTIMEZONEOPTS=UTC\nPROXYOPTS=none\nAPKREPOSOPTS=\"-1 -c\"\nUSEROPTS=none\nSSHDOPTS=openssh\nNTPOPTS=none\nDISKOPTS=\"-m sys {}\"\nLBUOPTS=none\nAPKCACHEOPTS=none\n", o.host, o.disk);
     let key = o.ssh_key.as_ref().map(|k| format!("mkdir -p /mnt/home/{u}/.ssh; echo '{k}' > /mnt/home/{u}/.ssh/authorized_keys; chroot /mnt chown -R {u}:{u} /home/{u}/.ssh\n", u = o.user)).unwrap_or_default();
     let script = format!("#!/bin/sh\n# rhyper: unattended Alpine install, run from the seed on /s\nset -e\n{}\n\
         trap \"echo 'RHYPER-SETUP-FAILED: setup-alpine failed' > /dev/ttyS0\" EXIT\n\
-        ERASE_DISKS=/dev/sda setup-alpine -e -f /s/answers\n\
-        root=$(ls /dev/sda[0-9]* | sort | tail -1)\nmount $root /mnt\n\
+        ERASE_DISKS={d} setup-alpine -e -f /s/answers\n\
+        root=$(ls {d}[0-9]* | sort | tail -1)\nmount $root /mnt\n\
         mkdir -p /mnt/tmp/rhyper; cp /s/install.sh /s/agent.pub /s/rhyper-agent /s/rhyper-agent.service /s/rhyper-agent.openrc /mnt/tmp/rhyper/\n\
         chroot /mnt sh /tmp/rhyper/install.sh; rm -rf /mnt/tmp/rhyper\n\
         apk --root /mnt add curl sudo || true\n\
         chroot /mnt adduser -D -s /bin/sh {u}\nchroot /mnt addgroup {u} wheel\n\
         mkdir -p /mnt/etc/sudoers.d; echo '%wheel ALL=(ALL:ALL) ALL' > /mnt/etc/sudoers.d/wheel\n\
         printf '%s\\n' 'root:{h}' '{u}:{h}' | chroot /mnt chpasswd -e\n{key}\
-        umount /mnt\n{}\ntrap - EXIT\npoweroff\n", serial("installing"), serial("agent-installed"), u = o.user, h = o.hash);
+        umount /mnt\n{}\ntrap - EXIT\npoweroff\n", serial("installing"), serial("agent-installed"), u = o.user, h = o.hash, d = o.disk);
     (answers, script)
 }
 
@@ -340,6 +341,8 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let ssh_key = s("ssh_key").map(str::to_string);
     if let Some(k) = &ssh_key { if k.contains(['\n', '\r', '\'']) || !k.starts_with("ssh-") && !k.starts_with("ecdsa-") { return Err("ssh_key: one OpenSSH public key line".into()); } }
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
+    // nested_virt VMs run on the BIOS chipset (no VMBus: VGA and IDE); the image boots either way
+    if settings.nested_virt { settings.firmware = "bios".into(); settings.virtio_root = true; }
     // the installers partition every disk they see (kickstart clearpart --all, autoinstall, d-i): attach data disks after
     if settings.drives.iter().any(|d| !d.dvd && !d.read_only) {
         return Err("drives: attach writable disks after the install; the installer would erase them".into());
@@ -349,10 +352,11 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         return Err("Debian and Kali ISO installs need UEFI: their BIOS boot menu (isolinux) cannot load the preseed from the seed disc".into());
     }
     if settings.switch.is_empty() { settings.network = true; } // per-VM NAT: its own DHCP and DNS
+    if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = crate::linux::random_mac(); }
     if settings.vnc_port.is_none() { settings.vnc_port = Some(crate::agent::free_port()?); }
     let vnc = settings.vnc_port.unwrap();
     let hash = crate::linux::hash_password(password)?;
-    let o = Opts { host, user, hash, ssh_key, desktop: a.get("desktop").and_then(Value::as_bool) };
+    let o = Opts { host, user, hash, ssh_key, desktop: a.get("desktop").and_then(Value::as_bool), disk: if settings.virtio_root_disk() { "/dev/vda" } else { "/dev/sda" } };
     let num = |k: &str, def: u64| a.get(k).and_then(Value::as_u64).unwrap_or(def);
     let gb = num("disk_gb", if d == Distro::Kali || o.desktop == Some(true) || iso.to_ascii_lowercase().contains("desktop") { 40 } else { 20 });
     let dir = store.vm_dir(&name);
@@ -398,7 +402,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn o() -> Opts { Opts { host: "deb".into(), user: "ann".into(), hash: "$6$salt$hash".into(), ssh_key: None, desktop: None } }
+    fn o() -> Opts { Opts { host: "deb".into(), user: "ann".into(), hash: "$6$salt$hash".into(), ssh_key: None, desktop: None, disk: "/dev/sda" } }
 
     #[test]
     fn iso_install_refuses_writable_data_disks() {

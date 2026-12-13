@@ -19,6 +19,24 @@ If the rhyper host is itself a VM, the outer hypervisor must expose virtualizati
 Without that, WHP is not available in the host. To run a hypervisor inside a rhyper VM, set the VM's
 `nested_virt` setting (OpenVMM `--nested-virt`).
 
+## Nested virtualization in a VM (`nested_virt`)
+
+WHP rejects the hypercall exit OpenVMM needs for VMBus messages on a nested partition, so a `nested_virt` VM
+runs without VMBus: Generation 1 (`firmware: bios`, which the Linux installers pick for it), IDE disks and DVDs,
+VGA on VNC with a virtio keyboard and tablet, virtio-net NICs, and for Linux the boot disk also on virtio-blk
+(Linux's `ata_piix` ignores IDE disks under Hyper-V's BIOS). `vm_install_linux` sets that up (setting `virtio_root`); set `virtio_root` too when switching a Linux VM to
+`nested_virt` by hand, or it stops in its initramfs. Its initramfs must also hold `virtio_pci` and `virtio_blk` (Ubuntu 24.04 cloud images have them; a host-only dracut image, as on Fedora or Rocky, may not): before switching, run `dracut -f --add-drivers "virtio_pci virtio_blk"` (dracut) or add both to `/etc/initramfs-tools/modules` and run `update-initramfs -u`. Switching by hand needs a disk that boots with BIOS (a GRUB in the MBR or a BIOS boot partition; a disk with only an EFI boot loader stops before its initramfs), a raw disk image (not VHD or VHDX), and no UEFI-only settings (`secure_boot`, `tpm`). The Debian and Kali ISO installs need UEFI (their BIOS boot menu cannot load the preseed), so `nested_virt` works with their cloud images, not their ISOs. Extra data disks of a nested Linux VM are not visible to it. Linux guests get `/dev/kvm` (Docker, KVM). Windows
+Server 2022 Setup did not get past its boot logo without VMBus (debug build, up to 10 minutes per configuration;
+Linux's log shows the PCAT firmware still advertises VMBus, `hv_vmbus: hv_post_msg() failed`), so
+`vm_install_windows` refuses `nested_virt`.
+
+Stock OpenVMM refuses `--pcat` with `--no-vmbus` and has no `--virtio-input`. Apply
+`scripts/openvmm-nested.patch` to the OpenVMM checkout (it is against microsoft/openvmm 3410437) and build it,
+e.g. `git -C D:\BUILD\openvmm apply <rhyper>\scripts\openvmm-nested.patch`, then `scripts/install.ps1` (or
+`-OpenVmm` with a separate checkout). The patch: PCAT without VMBus (no IDE accelerator, high MMIO range kept),
+virtio on plain PCI without VMBus (32-bit BAR on the PCAT bus, one chipset name per slot), virtio-blk on PCI, and a
+new `virtio_input` device.
+
 ## OpenVMM: "failed to find vmbus"
 
 VMBus devices (SCSI disks, network adapters) on a Linux direct-boot VM need the Hyper-V

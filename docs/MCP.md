@@ -38,7 +38,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
-| `nested_virt` | boolean |  | Expose virtualization extensions to the guest |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows Server 2022 Setup did not get past its boot logo without VMBus in tests. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch) |
 | `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `notes` | string |  |  |
@@ -61,6 +61,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
+| `virtio_root` | boolean |  | nested_virt Linux: the boot disk also on virtio-blk (IDE then read-only), since Linux ignores IDE disks under Hyper-V's BIOS. vm_install_linux sets it; set it when making a Linux VM nested by hand. Not for Windows (no inbox virtio-blk driver) |
 | `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
 | `vps_per_socket` | [integer,null] |  | Virtual processors per socket (sockets = cpus / this); null = one socket |
 
@@ -235,7 +236,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
-| `nested_virt` | boolean |  | Expose virtualization extensions to the guest |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows Server 2022 Setup did not get past its boot logo without VMBus in tests. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch) |
 | `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `notes` | string |  |  |
@@ -257,6 +258,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
+| `virtio_root` | boolean |  | nested_virt Linux: the boot disk also on virtio-blk (IDE then read-only), since Linux ignores IDE disks under Hyper-V's BIOS. vm_install_linux sets it; set it when making a Linux VM nested by hand. Not for Windows (no inbox virtio-blk driver) |
 | `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
 | `vps_per_socket` | [integer,null] |  | Virtual processors per socket (sockets = cpus / this); null = one socket |
 
@@ -376,12 +378,13 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `force` | boolean |  | start despite the host memory check (see vm_start) |
 | `iso` | string | yes | Windows 10/11 ISO path |
 | `locale` | string |  |  |
+| `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX of the switch adapter; default: a random one |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
-| `nested_virt` | boolean |  | expose virtualization extensions. OpenVMM on WHP cannot combine it with VMBus (synic), which the network and disks need, so such a VM does not start; Hyper-V, WSL 2, Sandbox and Docker Desktop install but do not run without it |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `ssh_port_forward` | integer |  | host port forwarded to the guest's SSH port 22 (tcp::<port>-:22) |
 | `start` | boolean |  | false: create only |
+| `switch` | string |  | Also an adapter on this virtual switch (switch_create), besides the NAT adapter |
 | `tailscale_authkey` | string |  | tailscale up --authkey after the apps (install Tailscale.Tailscale in apps) |
 | `timezone` | string |  | Windows time zone id, e.g. W. Europe Standard Time |
 | `tpm` | boolean |  | virtual TPM (Windows 11 needs it; Server 2019 does not) |
@@ -402,6 +405,19 @@ Install catalog apps and Windows features on a running Windows VM over SSH (Open
 | `password` | string | yes |  |
 | `ssh_port` | integer |  | host port forwarded to the guest's 22; default: from the VM's port_forwards |
 | `user` | string | yes | a local administrator |
+
+## `vm_docker_link`
+
+Give a Windows VM a docker CLI that uses a Linux VM's Docker Engine over SSH: makes a key in the Windows guest, authorizes it for linux_user on the Linux VM, pins the Linux VM's SSH host key, writes a machine-wide ssh_config host 'rhyper-docker', and sets DOCKER_HOST=ssh://rhyper-docker machine-wide (not when the Windows VM runs its own Docker Engine: then use docker -H ssh://rhyper-docker). Checks the link before it replaces a previous one; host: the Linux VM's address, default its address on the rhyper switch both VMs are on (needs a static mac on the Linux VM, which vm_install_linux sets). Installs the pinned docker CLI if missing. Both VMs must run with the guest agent and share a rhyper switch (or give host); the Linux VM needs Docker (vm_linux_apps docker).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `host` | string |  | address of the Linux VM as the Windows VM reaches it; default: its address on the rhyper switch both VMs are on |
+| `linux` | string | yes | VM name: letters, digits, '-' or '_' |
+| `linux_user` | string |  | account on the Linux VM; it joins the docker group |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `windows` | string | yes | VM name: letters, digits, '-' or '_' |
+| `windows_user` | string |  | the Windows account that runs docker: the key is readable by it (and SYSTEM and Administrators), and OpenSSH then refuses it to everyone else, SYSTEM included. Without it only SYSTEM and elevated administrator sessions can use it |
 
 ## `windows_catalog`
 
@@ -483,7 +499,7 @@ Press key combos in order on a VM's keyboard (needs vnc_port), e.g. ctrl+alt+del
 
 ## `vm_mouse`
 
-Move or click the mouse at x, y in vm_screenshot pixels (needs vnc_port). The pointer is Hyper-V's absolute synthetic mouse: it works in Windows and Linux desktops, not in UEFI/BIOS screens or text consoles.
+Move or click the mouse at x, y in vm_screenshot pixels (needs vnc_port). The pointer is Hyper-V's absolute synthetic mouse (nested_virt VMs: a virtio tablet): it works in Windows and Linux desktops, not in UEFI/BIOS screens or text consoles.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|

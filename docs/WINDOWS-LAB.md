@@ -80,7 +80,9 @@ Measured on this lab (Server 2022 unless noted), from the `catalog` and `check` 
 | WSUS | works | WSUS 10.0.20348.143 on 8530 (no sync run: it downloads tens of GB) |
 | Failover Clustering | works, no storage | `lab-clu` (.111), both nodes Up; no shared disks (rhyper has no shared VHDX / iSCSI target in the lab) |
 | Windows Admin Center | works | service running, gateway answers HTTPS (403 to an unauthenticated curl) |
-| Nested Hyper-V, WSL 2, Docker Desktop, Sandbox | does not run | the features install, but OpenVMM on WHP cannot give a VMBus guest virtualization extensions (`synic ports are not supported with nested virtualization on Windows`) |
+| Nested Hyper-V, WSL 2, Docker Desktop, Sandbox | does not run | WHP refuses the hypercall exit OpenVMM needs for VMBus messages on a nested partition (`set up partition`: invalid parameter), so `nested_virt` VMs run without VMBus. Server 2022 Setup on the BIOS chipset without VMBus stops at its boot logo (0% CPU); with the Hyper-V enlightenments also hidden (and the reference-time MSR emulated for the BIOS) it spins after reading 400 MB of the DVD. `vm_install_windows` refuses `nested_virt` |
+| Docker Engine, Windows containers (Server 2022) | works | `docker-ce` app + `containers` feature; `docker run --rm --isolation=process mcr.microsoft.com/windows/nanoserver:ltsc2022 cmd /c ver`: `Microsoft Windows [Version 10.0.20348.6019]` |
+| Linux containers from a Windows guest | works | `vm_docker_link` to a `nested_virt` Linux Docker VM on a shared rhyper switch: `docker run --rm alpine uname -sm`: `Linux x86_64` |
 
 Rough timings on this host: an unattended Server install to the agent about 12 min, AD forest 6 min,
 second DC 8 min, the whole lab about 3 h. The OpenSSH capability and the winget bootstrap dominate app installs.
@@ -199,7 +201,7 @@ signed-in user. RD Licensing is installed but not activated (grace period). Afte
 
 - `vm_install_windows` used to turn on `nested_virt` for Hyper-V, WSL and Docker Desktop. OpenVMM on WHP refuses
   VMBus (synic) with nested virtualization, and the network and disks need VMBus, so such a VM did not start.
-  `nested_virt` is now opt-in; those features install but their hypervisor does not run.
+  `nested_virt` is now refused for Windows; those features install but their hypervisor does not run.
 - `Add-WindowsCapability OpenSSH.Server` hung for about an hour on Windows 11 26H2; it is bounded to 15 minutes,
   then Microsoft's Win32-OpenSSH MSI (signature checked) is installed. `Repair-WinGetPackageManager` spun for over
   an hour on Server 2022; the winget bootstrap is bounded to 10 minutes, then apps install from their winget-pkgs
