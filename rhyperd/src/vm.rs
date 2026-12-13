@@ -362,6 +362,7 @@ impl Settings {
         }
         for d in &self.drives {
             if !Path::new(&d.path).is_file() { return Err(format!("file not found: {}", d.path)); }
+            no_comma(&d.path)?;
             one_of(&d.bus, &["scsi", "nvme"], "drive bus")?;
             if d.bus == "nvme" && (d.dvd || self.firmware == "bios") { return Err("bus nvme takes hard disks on UEFI or Linux VMs, not DVDs or BIOS".into()); }
         }
@@ -491,6 +492,7 @@ impl Store {
         for f in [&vm.kernel, &vm.initrd, &vm.disk].into_iter().flatten() {
             if !Path::new(f).is_file() { return Err(format!("file not found: {f}")); }
         }
+        if let Some(d) = &vm.disk { no_comma(d)?; }
         vm.settings.validate(vm.kernel.is_some())?;
         if vm.settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         self.mac_unique(&vm.name, &vm.settings.mac)?;
@@ -1117,6 +1119,11 @@ pub(crate) fn tail_lines(path: &Path, lines: usize) -> String {
         if from == 0 || all.len() > lines { return all[all.len().saturating_sub(lines)..].join("\n"); }
         want *= 4;
     }
+}
+
+/// Disk paths go into OpenVMM's comma-separated `file:PATH,ro,...` options: a comma would add options.
+fn no_comma(path: &str) -> Result<(), String> {
+    if path.contains(',') { Err(format!("disk paths cannot contain a comma: {path}")) } else { Ok(()) }
 }
 
 #[cfg(test)]

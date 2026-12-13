@@ -103,8 +103,8 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = random_mac(); }
     if s("ip").is_some() && settings.switch.is_empty() { return Err("ip is for the switch adapter: give switch".into()); }
     let vm = VmConfig {
-        name: name.clone(), cpus: a.get("cpus").and_then(Value::as_u64).unwrap_or(2) as u32,
-        memory_mb: a.get("memory_mb").and_then(Value::as_u64).unwrap_or(4096) as u32,
+        name: name.clone(), cpus: crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2),
+        memory_mb: crate::mcp::u32_arg(a, "memory_mb")?.unwrap_or(4096),
         kernel: None, initrd: None, cmdline: String::new(), disk: None, pid: None, run: None, agent: true, settings,
     };
     vm.settings.validate(false)?;

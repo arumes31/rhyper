@@ -141,6 +141,11 @@ fn vm_tools(name: &Value) -> Value {
     ])
 }
 
+/// An optional integer argument that must fit u32 (no silent truncation of 2^32 + 2 to 2).
+pub(crate) fn u32_arg(a: &Value, k: &str) -> Result<Option<u32>, String> {
+    a.get(k).and_then(Value::as_u64).map(|v| u32::try_from(v).map_err(|_| format!("{k} is out of range"))).transpose()
+}
+
 /// Settings given in the arguments, over `base`: fields not given keep their value.
 pub(crate) fn settings_arg(a: &Value, base: Settings) -> Result<Settings, String> {
     let mut v = serde_json::to_value(base).map_err(|e| e.to_string())?;
@@ -169,8 +174,8 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         "vm_create" => {
             let vm = VmConfig {
                 name: name()?,
-                cpus: a.get("cpus").and_then(Value::as_u64).unwrap_or(2) as u32,
-                memory_mb: a.get("memory_mb").and_then(Value::as_u64).unwrap_or(1024) as u32,
+                cpus: u32_arg(a, "cpus")?.unwrap_or(2),
+                memory_mb: u32_arg(a, "memory_mb")?.unwrap_or(1024),
                 kernel: s("kernel"), initrd: s("initrd"), cmdline: s("cmdline").unwrap_or_default(), disk: s("disk"), pid: None, run: None,
                 agent: a.get("agent").and_then(Value::as_bool).unwrap_or(false),
                 settings: settings_arg(a, Default::default())?,
@@ -256,8 +261,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         "vm_configure" => {
             let n = name()?;
             let current = store.load(&n)?.settings;
-            let num = |k: &str| a.get(k).and_then(Value::as_u64).map(|v| v as u32);
-            store.configure(&n, settings_arg(a, current)?, num("cpus"), num("memory_mb")).map(|_| {
+            store.configure(&n, settings_arg(a, current)?, u32_arg(a, "cpus")?, u32_arg(a, "memory_mb")?).map(|_| {
                 let vm = store.load(&n).unwrap();
                 let mut v = serde_json::to_value(&vm.settings).unwrap();
                 v["cpus"] = json!(vm.cpus);

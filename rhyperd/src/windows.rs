@@ -577,7 +577,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             nested_virt: a.get("nested_virt").and_then(Value::as_bool).unwrap_or(false),
             ..Default::default()
         };
-        store.create(VmConfig { name: name.clone(), agent: true, cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 8192) as u32, disk: Some(disk), settings, ..Default::default() })
+        store.create(VmConfig { name: name.clone(), agent: true, cpus: crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2), memory_mb: crate::mcp::u32_arg(a, "memory_mb")?.unwrap_or(8192), disk: Some(disk), settings, ..Default::default() })
     })();
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
