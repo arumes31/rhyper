@@ -9,15 +9,15 @@ rust-version = "1.87"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-base64 = "0.22"
+base64 = "0.23"
 png = "0.18"
-getrandom = "0.3"
+getrandom = "0.4"
 ed25519-dalek = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rcgen = "0.13"
+rcgen = "0.14"
 ring = "0.17"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_HostComputeNetwork", "Win32_System_Com", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_EventLog", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Hypervisor", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
-sha-crypt = "0.5"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_HostComputeNetwork", "Win32_System_Com", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_EventLog", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Hypervisor", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+sha-crypt = "0.6"
 subtle = "2.6"
 zeroize = "1"
 

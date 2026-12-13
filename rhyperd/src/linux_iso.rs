@@ -351,7 +351,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     if settings.switch.is_empty() { settings.network = true; } // per-VM NAT: its own DHCP and DNS
     if settings.vnc_port.is_none() { settings.vnc_port = Some(crate::agent::free_port()?); }
     let vnc = settings.vnc_port.unwrap();
-    let hash = sha_crypt::sha512_simple(password, &sha_crypt::Sha512Params::default()).map_err(|e| format!("hashing the password: {e:?}"))?;
+    let hash = crate::linux::hash_password(password)?;
     let o = Opts { host, user, hash, ssh_key, desktop: a.get("desktop").and_then(Value::as_bool) };
     let num = |k: &str, def: u64| a.get(k).and_then(Value::as_u64).unwrap_or(def);
     let gb = num("disk_gb", if d == Distro::Kali || o.desktop == Some(true) || iso.to_ascii_lowercase().contains("desktop") { 40 } else { 20 });
