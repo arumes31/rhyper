@@ -162,6 +162,8 @@ pub fn is_install(store: &Store, name: &str) -> bool {
 pub fn status(store: &Store, name: &str) -> Result<String, String> {
     let j = JOBS.lock().unwrap().as_ref().and_then(|j| j.get(name).cloned());
     if let Some((false, m)) = &j { return Ok(json!({ "phase": "installing", "detail": m }).to_string()); }
+    // an ISO install that failed leaves the installer running: say so, not "booting"
+    if let Some((true, m)) = &j { if m.starts_with("failed") && store.vm_dir(name).join("seed.iso").exists() { return Ok(json!({ "phase": "failed", "detail": m }).to_string()); } }
     if !store.exists(name) || !crate::vm::running(name) {
         // a failed start is stale once the VM runs (e.g. started by hand afterwards)
         if let Some((true, m)) = &j { if m.starts_with("failed") { return Ok(json!({ "phase": "failed", "detail": m }).to_string()); } }

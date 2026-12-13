@@ -119,7 +119,7 @@ pub fn preseed(d: Distro, o: &Opts) -> String {
 /// Alpine: the answer file and the script typed at the live root prompt runs (from the seed, mounted on /s).
 pub fn alpine(o: &Opts) -> (String, String) {
     let answers = format!("KEYMAPOPTS=\"us us\"\nHOSTNAMEOPTS={}\nDEVDOPTS=mdev\nINTERFACESOPTS=\"auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n\"\n\
-        DNSOPTS=none\nTIMEZONEOPTS=UTC\nPROXYOPTS=none\nAPKREPOSOPTS=\"-1\"\nUSEROPTS=none\nSSHDOPTS=openssh\nNTPOPTS=none\nDISKOPTS=\"-m sys /dev/sda\"\nLBUOPTS=none\nAPKCACHEOPTS=none\n", o.host);
+        DNSOPTS=none\nTIMEZONEOPTS=UTC\nPROXYOPTS=none\nAPKREPOSOPTS=\"-1 -c\"\nUSEROPTS=none\nSSHDOPTS=openssh\nNTPOPTS=none\nDISKOPTS=\"-m sys /dev/sda\"\nLBUOPTS=none\nAPKCACHEOPTS=none\n", o.host);
     let key = o.ssh_key.as_ref().map(|k| format!("mkdir -p /mnt/home/{u}/.ssh; echo '{k}' > /mnt/home/{u}/.ssh/authorized_keys; chroot /mnt chown -R {u}:{u} /home/{u}/.ssh\n", u = o.user)).unwrap_or_default();
     let script = format!("#!/bin/sh\n# rhyper: unattended Alpine install, run from the seed on /s\nset -e\n{}\n\
         trap \"echo 'RHYPER-SETUP-FAILED: setup-alpine failed' > /dev/ttyS0\" EXIT\n\
@@ -129,7 +129,7 @@ pub fn alpine(o: &Opts) -> (String, String) {
         chroot /mnt sh /tmp/rhyper/install.sh; rm -rf /mnt/tmp/rhyper\n\
         apk --root /mnt add curl sudo || true\n\
         chroot /mnt adduser -D -s /bin/sh {u}\nchroot /mnt addgroup {u} wheel\n\
-        echo '%wheel ALL=(ALL:ALL) ALL' > /mnt/etc/sudoers.d/wheel\n\
+        mkdir -p /mnt/etc/sudoers.d; echo '%wheel ALL=(ALL:ALL) ALL' > /mnt/etc/sudoers.d/wheel\n\
         printf '%s\\n' 'root:{h}' '{u}:{h}' | chroot /mnt chpasswd -e\n{key}\
         umount /mnt\n{}\ntrap - EXIT\npoweroff\n", serial("installing"), serial("agent-installed"), u = o.user, h = o.hash);
     (answers, script)

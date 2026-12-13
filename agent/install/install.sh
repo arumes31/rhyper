@@ -12,13 +12,14 @@ cp "$d/agent.pub" /etc/rhyper/agent.pub.new
 chown root:root /etc/rhyper/agent.pub.new
 chmod 0644 /etc/rhyper/agent.pub.new
 mv /etc/rhyper/agent.pub.new /etc/rhyper/agent.pub
+booted=; [ -d /run/systemd/system ] && ! systemd-detect-virt -q --chroot 2>/dev/null && booted=1
 if command -v systemctl >/dev/null; then
-  [ -d /run/systemd/system ] && systemctl stop rhyper-agent.service 2>/dev/null || true
+  [ -n "$booted" ] && systemctl stop rhyper-agent.service 2>/dev/null || true
   cp "$d/rhyper-agent" /usr/local/bin/rhyper-agent
   chmod 0755 /usr/local/bin/rhyper-agent
   cp "$d/rhyper-agent.service" /etc/systemd/system/rhyper-agent.service
   chmod 0644 /etc/systemd/system/rhyper-agent.service
-  if [ -d /run/systemd/system ]; then
+  if [ -n "$booted" ]; then
     systemctl daemon-reload
     systemctl enable --now rhyper-agent.service
   else
@@ -31,7 +32,8 @@ elif command -v rc-update >/dev/null; then
   cp "$d/rhyper-agent.openrc" /etc/init.d/rhyper-agent
   chmod 0755 /etc/init.d/rhyper-agent
   rc-update add rhyper-agent default
-  [ -d /run/openrc ] && rc-service rhyper-agent start || true
+  # started only on a booted system, not from an installer's chroot
+  [ -f /run/openrc/softlevel ] && rc-service rhyper-agent start || true
 else
   echo "neither systemd nor OpenRC found" >&2; exit 1
 fi
