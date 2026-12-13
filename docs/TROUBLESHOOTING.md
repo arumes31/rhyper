@@ -19,6 +19,21 @@ If the rhyper host is itself a VM, the outer hypervisor must expose virtualizati
 Without that, WHP is not available in the host. To run a hypervisor inside a rhyper VM, set the VM's
 `nested_virt` setting (OpenVMM `--nested-virt`).
 
+## Nested virtualization in a VM (`nested_virt`)
+
+WHP rejects the hypercall exit OpenVMM needs for VMBus messages on a nested partition, so a `nested_virt` VM
+runs without VMBus: Generation 1 (`firmware: bios`, which the Linux installers pick for it), IDE disks and DVDs,
+VGA on VNC with a virtio keyboard and tablet, virtio-net NICs, and for Linux the boot disk also on virtio-blk
+(Linux's `ata_piix` ignores IDE disks under Hyper-V's BIOS). Linux guests get `/dev/kvm` (Docker, KVM). Windows
+guests do not boot without VMBus, so `vm_install_windows` refuses `nested_virt`.
+
+Stock OpenVMM refuses `--pcat` with `--no-vmbus` and has no `--virtio-input`. Apply
+`scripts/openvmm-nested.patch` to the OpenVMM checkout (it is against microsoft/openvmm 3410437) and build it,
+e.g. `git -C D:\BUILD\openvmm apply <rhyper>\scripts\openvmm-nested.patch`, then `scripts/install.ps1` (or
+`-OpenVmm` with a separate checkout). The patch: PCAT without VMBus (no IDE accelerator, high MMIO range kept),
+virtio on plain PCI without VMBus (32-bit BAR on the PCAT bus, one chipset name per slot), virtio-blk on PCI, and a
+new `virtio_input` device.
+
 ## OpenVMM: "failed to find vmbus"
 
 VMBus devices (SCSI disks, network adapters) on a Linux direct-boot VM need the Hyper-V

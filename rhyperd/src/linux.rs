@@ -102,7 +102,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let gb = a.get("disk_gb").and_then(Value::as_u64).unwrap_or(20);
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
     // nested_virt VMs run on the BIOS chipset (no VMBus: VGA and IDE); the image boots either way
-    if settings.nested_virt { settings.firmware = "bios".into(); }
+    if settings.nested_virt { settings.firmware = "bios".into(); settings.virtio_root = true; }
     if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = random_mac(); }
     if s("ip").is_some() && settings.switch.is_empty() { return Err("ip is for the switch adapter: give switch".into()); }
     let vm = VmConfig {

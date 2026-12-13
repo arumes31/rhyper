@@ -259,6 +259,10 @@ pub struct Settings {
     pub secure_boot_template: String,
     pub tpm: bool,
     pub nested_virt: bool,
+    /// nested_virt Linux: the boot disk also on virtio-blk. Linux's ata_piix ignores IDE disks under Hyper-V's BIOS
+    /// (it expects storvsc over VMBus), so the BIOS boots from IDE and Linux mounts the same disk over virtio-blk.
+    /// Windows has no inbox virtio-blk driver and stays on IDE.
+    pub virtio_root: bool,
     /// More hard disks and DVD drives (ISO files).
     pub drives: Vec<Drive>,
     /// A network adapter on rhyper's NAT (user-mode, outbound plus port forwards).
@@ -549,10 +553,7 @@ impl Store {
             push(&["--pcat", "--pcat-firmware", &bios, "--vga-firmware", &vga]);
             if nested {
                 push(&["--no-vmbus"]);
-                // Linux's ata_piix ignores IDE disks under Hyper-V's BIOS (it expects storvsc over VMBus), so the BIOS
-                // boots from IDE and Linux mounts the same disk over virtio-blk. Windows has no inbox virtio-blk driver
-                // and uses IDE (rhyper installs no viostor, so it never sees the disk twice).
-                if let Some(d) = &vm.disk { push(&["--virtio-blk", &format!("file:{d}")]); }
+                if st.virtio_root { if let Some(d) = &vm.disk { push(&["--virtio-blk", &format!("file:{d}")]); } }
             }
             if !st.boot_order.is_empty() { push(&["--pcat-boot-order", &st.boot_order.join(",")]); }
             if drives.len() > 4 { return Err("BIOS VMs have 2 IDE channels: at most 4 drives".into()); }
@@ -1148,7 +1149,7 @@ mod tests {
     #[test]
     fn nested_runs_gen1_without_vmbus() {
         let store = Store { root: std::env::temp_dir(), openvmm: PathBuf::from(r"C:\x\openvmm.exe") };
-        let mut st = Settings { nested_virt: true, network: true, vnc_port: Some(5999), ..Default::default() };
+        let mut st = Settings { nested_virt: true, virtio_root: true, network: true, vnc_port: Some(5999), ..Default::default() };
         st.drives.push(Drive { path: "seed.iso".into(), dvd: true, read_only: true, ..Default::default() });
         let vm = VmConfig { name: "n".into(), cpus: 1, memory_mb: 512, kernel: None, initrd: None, cmdline: String::new(),
             disk: Some("disk.img".into()), pid: None, run: None, agent: true, settings: st };

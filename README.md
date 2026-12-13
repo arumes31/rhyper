@@ -57,6 +57,9 @@ rhyper is a local VM manager that replaces the Hyper-V *role* but keeps the Wind
 - **Disks and checkpoints**: raw, VHD, VHDX, VMDK, QCOW2 and more through `qemu-img`, differencing disks,
   compact/resize/merge, checkpoints of stopped VMs.
 - **WSL and Docker views**: manage WSL distros (never deleted) and Docker containers by compose stack.
+- **Nested virtualization (Linux guests)**: `nested_virt` gives a Linux VM `/dev/kvm` (Docker, KVM) with a VGA
+  console on VNC; needs the OpenVMM patch in `scripts/openvmm-nested.patch`. `vm_docker_link` points a Windows
+  VM's docker CLI at such a VM.
 
 The full list, the Hyper-V Manager parity checklist and the host migration notes are in
 [docs/FEATURES.md](docs/FEATURES.md).
