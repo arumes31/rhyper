@@ -112,3 +112,13 @@
 .ctab-x { width: 22px; height: 22px; }
 .ctab-x svg { width: 10px; height: 10px; }
 .vnc-pane { position: absolute; inset: 0; }
+/* Databases view */
+.dbview .grid.dbs { background: var(--bg); border: 1px solid var(--line); }
+.dbview .grid td { padding: 5px 10px; }
+.dbview .grid td.orphan { color: #c0392b; font-weight: 600; }
+.dbview .acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dbdet .grid { background: var(--bg2, var(--bg)); border: 1px solid var(--line); }
+.dbdet .dbq { flex: 1; min-width: 320px; font: 12px var(--mono, monospace); padding: 5px 7px; border: 1px solid var(--line); }
+.dbout { margin: 0; max-height: 320px; overflow: auto; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); font: 12px var(--mono, monospace); white-space: pre-wrap; user-select: text; }
+.dbout:empty { display: none; }
+dialog.dbdlg form { max-height: 85vh; overflow: auto; }

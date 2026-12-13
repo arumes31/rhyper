@@ -52,7 +52,7 @@ main() {
   case "$ACTION" in
     detect) detect ;;
     access) e_access ;;
-    install) e_install && e_configure && e_user_set admin && { [ -z "$DB" ] || e_db_create; } && e_health ;;
+    install) e_install && { [ "$ENGINE" = redis ] || [ "$ENGINE" = mssql ] || e_access; } && e_configure && e_user_set admin && { [ -z "$DB" ] || e_db_create; } && e_health ;;
     config) e_configure && e_health ;;
     service) svc ;;
     health) e_health ;;

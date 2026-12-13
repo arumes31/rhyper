@@ -52,7 +52,7 @@
         } else if (f.type === "textarea") input = h("textarea", { name: f.name, rows: 5, value: f.value ?? "" });
         else input = h("input", { name: f.name, type: f.type || "text", value: f.value ?? "", placeholder: f.placeholder || "", required: !!f.required, autocomplete: "off" });
         let l;
-        if (f.type === "checkbox") { input.checked = !!f.value; l = h("label", { className: "chk" }, [input, ` ${f.label}`]); } else l = h("label", {}, [`${f.label} `, input]);
+        if (f.type === "checkbox") { input.checked = !!f.value; l = h("label", { className: "inline" }, [input, ` ${f.label}`]); } else l = h("label", {}, [`${f.label} `, input]);
         l.dataset.f = f.name;
         if (f.onchange) input.addEventListener("change", () => f.onchange(form));
         return l;
@@ -136,10 +136,11 @@
     { name: "port", label: "Port in the VM (empty: default)", type: "number" },
     { name: "host_port", label: "Host port to forward (new VM; existing VMs: Config while stopped)", type: "number" },
   ];
-  async function newDatabase() {
+  async function newDatabase(vm) {
+    if (!st.t) st.rows = await scan(false).catch(() => []);
     const opts = await targetOptions();
     const v = await ask("New database", [
-      { name: "target", label: "Server", type: "select", options: opts },
+      { name: "target", label: "Server", type: "select", options: opts, value: vm ? `v:${vm.node || ""}/${vm.name}` : undefined },
       ...engineFields(),
       { name: "database", label: "Database name", required: true, check: (x) => (/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(x) ? "" : "Database: letters, digits and _") },
       { name: "user", label: "User (owner; for a new server its admin)" },
@@ -188,6 +189,9 @@
     });
   }
 
+  // VM context menu (Machines): Add database… on a running VM with the agent
+  (window.rhyperUI = window.rhyperUI || {}).addDatabase = (vm) => newDatabase(vm);
+
   // ---------- running an action: busy state, output, refresh ----------
   async function run(label, fn) {
     st.busy = true; st.out = `${label}…`; render();
@@ -224,7 +228,7 @@
     const table = h("table", { className: "grid dbs" }, [h("thead", {}, [head]), h("tbody", {}, body.length ? body : [h("tr", { className: "empty" }, [h("td", { colSpan: 8, textContent: "No database servers found in running VMs with the guest agent." })])])]);
     const b = (text, fn) => { const x = h("button", { className: "btn", textContent: text, disabled: st.busy }); x.onclick = fn; return x; };
     const bar = h("div", { className: "bar" }, [h("h2", { textContent: "Database servers" }), h("div", { className: "acts" }, [
-      b("New database…", newDatabase), b("Import…", () => importDialog()), b("Rescan", () => { st.rescan = true; st.t = 0; refresh(); })])]);
+      b("New database…", () => newDatabase()), b("Import…", () => importDialog()), b("Rescan", () => { st.rescan = true; st.t = 0; refresh(); })])]);
     const kids = [bar, table];
     if (sel) kids.push(detail(sel));
     else if (st.out) kids.push(h("pre", { className: "dbout", textContent: st.out }));

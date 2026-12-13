@@ -98,7 +98,7 @@ try {
   await openMenu(A);
   check("context menu opens for an rhyper VM", await js(`!!document.getElementById('vmmenu') && document.getElementById('ctxmenu').hidden`));
   const labels = await js(`[...document.querySelectorAll('#vmmenu > li[role=menuitem]')].map(l => l.firstChild.textContent).join()`);
-  check("menu items", labels === "Connect console,Start,Shut down,Turn off,Pause,Checkpoint,Revert to,Clone,Move to node,Move to folder…,Edit tags…,Copy IP address,Open folder,Settings…,Delete", labels);
+  check("menu items", labels === "Connect console,Start,Shut down,Turn off,Pause,Checkpoint,Revert to,Clone,Move to node,Move to folder…,Edit tags…,Copy IP address,Add database…,Open folder,Settings…,Delete", labels);
   const dis = (l) => js(`${menuItem(l)}.getAttribute('aria-disabled') === 'true'`);
   check("running VM: Start, Checkpoint, Delete, Clone disabled; Shut down, Pause enabled", (await dis("Start")) && (await dis("Checkpoint")) && (await dis("Delete")) && (await dis("Clone")) && !(await dis("Shut down")) && !(await dis("Pause")));
   check("no nodes: Move to node disabled; console disabled without VNC", (await dis("Move to node")) && (await dis("Connect console")));

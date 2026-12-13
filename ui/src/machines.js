@@ -340,6 +340,7 @@
       { label: "Edit tags…", run: () => editTags(r) },
       "-",
       { label: "Copy IP address", disabled: !r.running || r.paused || !r.agent, run: () => copyIp(r) },
+      { label: "Add database…", disabled: !r.running || r.paused || !r.agent, run: () => UI.addDatabase?.(r) },
       { label: "Open folder", disabled: !!r.node, run: () => rhyper("vm_open_folder", { name: r.name }).then((p) => say(`Opened ${p}`), fail) },
       { label: "Settings…", disabled: a("settings"), run: () => run("settings") },
       "-",

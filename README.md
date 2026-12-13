@@ -56,6 +56,9 @@ rhyper is a local VM manager that replaces the Hyper-V *role* but keeps the Wind
   hosts as nodes over TLS 1.3 with a pinned certificate and a token.
 - **Disks and checkpoints**: raw, VHD, VHDX, VMDK, QCOW2 and more through `qemu-img`, differencing disks,
   compact/resize/merge, checkpoints of stopped VMs.
+- **Databases in VMs**: PostgreSQL, MariaDB, Redis and SQL Server installed from the vendors' repositories,
+  detected when installed by hand, and managed (service, databases, users, backups, imports, queries, logs) from
+  the Databases view and the `vm_database` tool, on this host and on nodes. See [docs/DATABASES.md](docs/DATABASES.md).
 - **WSL and Docker views**: manage WSL distros (never deleted) and Docker containers by compose stack.
 
 The full list, the Hyper-V Manager parity checklist and the host migration notes are in
@@ -156,6 +159,7 @@ The lab scripts (`scripts/windows_lab.py`, the Docker lab e2e) read their own `R
 | [docs/SECURITY.md](docs/SECURITY.md) | Security model and threat model |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common problems |
 | [docs/LINUX-ISO.md](docs/LINUX-ISO.md) | Unattended Linux installs from installer ISOs |
+| [docs/DATABASES.md](docs/DATABASES.md) | Databases in VMs: engines, licences, security defaults, examples |
 | [docs/LINUX-LAB.md](docs/LINUX-LAB.md) | Three-VM Docker lab |
 | [docs/WINDOWS-LAB.md](docs/WINDOWS-LAB.md) | Eight-VM Windows Server lab |
 | [docs/BACKLOG.md](docs/BACKLOG.md) | Planned improvements |

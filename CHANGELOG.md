@@ -8,6 +8,9 @@ grouped by date from `git log`, newest first.
 
 ### Added
 
+- Databases in VMs: `vm_database` (install, detect, access, service, databases, users, grants, backups, import
+  and copy, query, logs, config and host port forwards, upgrade, uninstall) and `vm_databases` for PostgreSQL,
+  MariaDB, Redis and SQL Server; a Databases view with New database and Import flows, and Add database… on a VM.
 - rhyper 0.1.0 state: `rhyperd` Windows service with MCP tools, Tauri desktop app (Light Graphite theme),
   Linux and Windows guest agents with signed exec, unattended Windows 11 / Server 2019/2022/2025 and Linux
   (Ubuntu, Debian, Kali, Alpine, Fedora, Rocky) installs, virtual switches with DHCP, nodes over pinned TLS,
