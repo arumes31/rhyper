@@ -30,7 +30,7 @@ pub fn tools() -> Value {
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
             "tpm": { "type": "boolean", "default": true, "description": "virtual TPM (Windows 11 needs it; Server 2019 does not)" },
-            "vnc_port": { "type": "integer", "default": 5950 },
+            "vnc_port": { "type": "integer", "description": "Default: a free port" },
             "ssh_port_forward": { "type": "integer", "description": "host port forwarded to the guest's SSH port 22 (tcp::<port>-:22)" },
             "start": { "type": "boolean", "default": true, "description": "false: create only" },
             "force": { "type": "boolean", "default": false, "description": "start despite the host memory check (see vm_start)" } } } },
@@ -247,6 +247,8 @@ function Stop-Autologon {
     Set-ItemProperty $w AutoAdminLogon '0'; Remove-ItemProperty $w DefaultPassword -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName 'rhyper-setup' -Confirm:$false -ErrorAction SilentlyContinue
 }
+# Publishers whose manifest URL is unversioned: their Authenticode signer (subject CN) replaces the outdated hash.
+$Signers = @{ 'Google.Chrome' = 'Google LLC' }
 # Without winget: the newest manifest of the id in microsoft/winget-pkgs, its x64 (or neutral) installer, silently.
 function Install-FromManifest($id) {
     $parts = $id.Split('.')
@@ -258,23 +260,35 @@ function Install-FromManifest($id) {
     $ver = $vers | Sort-Object { try { [version]($_ -replace '[^0-9.]', '') } catch { [version]'0.0' } } | Select-Object -Last 1
     $y = (Invoke-WebRequest "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/$path/$ver/$id.installer.yaml" -UseBasicParsing -Headers $h).Content
     $blocks = $y -split '(?m)^- '
-    $b = ($blocks | Where-Object { $_ -match 'Architecture:\s*x64' -and $_ -notmatch 'Scope:\s*user' } | Select-Object -First 1)
-    if (-not $b) { $b = $blocks | Where-Object { $_ -match 'InstallerUrl' } | Select-Object -First 1 }
+    # an architecture the guest runs (x64, then x86) before machine scope: arm64 never wins over a per-user x64 installer
+    $b = foreach ($arch in 'x64', 'x86|neutral') { foreach ($user in $false, $true) { $blocks | Where-Object { $_ -match 'InstallerUrl' -and $_ -match "Architecture:\s*($arch)" -and ($user -or $_ -notmatch 'Scope:\s*user') } | Select-Object -First 1 } }
+    $b = @($b) + @($blocks | Where-Object { $_ -match 'InstallerUrl' }) | Select-Object -First 1
     $get = { param($k) foreach ($t in @($b, $y)) { if ($t -match "(?m)^\s*${k}:\s*'?([^'\r\n]+)'?") { return $Matches[1].Trim() } } }
     $url = & $get 'InstallerUrl'; $type = & $get 'InstallerType'; $silent = & $get 'Silent'; $sha = & $get 'InstallerSha256'
+    # the block's own switches (Python: InstallAllUsers=1 PrependPath=1, WinSCP: /ALLUSERS); without them Python's burn
+    # installs per-user (JustForMe), which as SYSTEM fails with 0x80070003 (path not found) and exits 3
+    $custom = if ($b -match "(?m)^\s*Custom:\s*'?([^'\r\n]+)'?") { $Matches[1].Trim() }
     if (-not $url) { throw "no installer for $id in winget-pkgs" }
     if ($sha -notmatch '^[0-9A-Fa-f]{64}$') { throw "no InstallerSha256 for $id in winget-pkgs" }
-    $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } else { 'exe' }
+    $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } elseif ($type -in 'msix', 'appx') { 'msixbundle' } else { 'exe' }
     $f = "$env:TEMP\$id.$ext"
     Say "downloading $id $ver ($type) from $url"
-    Invoke-WebRequest $url -OutFile $f -UseBasicParsing
+    # a non-browser agent: SourceForge (WinSCP) answers a browser with an HTML page, other clients with a redirect to the file
+    Invoke-WebRequest $url -OutFile $f -UseBasicParsing -UserAgent 'rhyper-setup'
     # the manifest's hash (winget checks the same one): a swapped download is not run
-    if ((Get-FileHash $f -Algorithm SHA256).Hash -ne $sha.ToUpper()) { Remove-Item $f -Force; throw "$id download does not match its winget-pkgs SHA-256" }
-    if ($ext -eq 'msi') { $p = Start-Process msiexec.exe -ArgumentList "/i `"$f`" /qn /norestart" -Wait -PassThru }
+    if ((Get-FileHash $f -Algorithm SHA256).Hash -ne $sha.ToUpper()) {
+        # an unversioned URL (Chrome's enterprise MSI) outdates its manifest hash: only its publisher's valid signature stands in
+        $sig = Get-AuthenticodeSignature $f; $signer = $Signers[$id]
+        if (-not $signer -or $sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch "^CN=$([regex]::Escape($signer)),") { Remove-Item $f -Force; throw "$id download does not match its winget-pkgs SHA-256" }
+        Say "$id hash differs from its manifest (unversioned URL); signed by $signer"
+    }
+    # an MSIX (PowerShell 7) is no executable: provision it for all users (Add-AppxPackage fails as SYSTEM)
+    if ($ext -eq 'msixbundle') { Add-AppxProvisionedPackage -Online -PackagePath $f -SkipLicense | Out-Null; return }
+    if ($ext -eq 'msi') { $p = Start-Process msiexec.exe -ArgumentList "/i `"$f`" /qn /norestart $custom" -Wait -PassThru }
     else {
         if (-not $silent) { $silent = @{ inno = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; nullsoft = '/S'; burn = '/quiet /norestart' }[$type] }
         if (-not $silent) { $silent = '/quiet /norestart' }
-        $p = Start-Process $f -ArgumentList $silent -Wait -PassThru
+        $p = Start-Process $f -ArgumentList "$silent $custom" -Wait -PassThru
     }
     if ($p.ExitCode -notin 0, 3010, 1641) { throw "$id installer exited $($p.ExitCode)" }
 }
@@ -659,7 +673,8 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     let names = editions(&iso)?;
     o.edition = pick_edition(&names, &o.edition)?;
     let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
-    let vnc = num("vnc_port", 5950) as u16;
+    // a free port by default (as vm_install_linux): a fixed default made a second install at the same time fail
+    let mut vnc = match a.get("vnc_port").and_then(Value::as_u64) { Some(p) => u16::try_from(p).map_err(|_| "vnc_port must be 1024-65535")?, None => crate::agent::free_port()? };
     let dir = store.vm_dir(&name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = (|| {
@@ -685,7 +700,17 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
     if a.get("start").and_then(Value::as_bool).unwrap_or(true) {
-        let pid = store.start(&name, a.get("force").and_then(Value::as_bool).unwrap_or(false)).inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
+        let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let mut started = store.start(&name, force);
+        // a picked port can be taken between free_port and start (another install): pick again once
+        if a.get("vnc_port").is_none() && started.as_ref().is_err_and(|e| e.contains("vnc_port")) {
+            let mut vm = store.load(&name)?;
+            vnc = crate::agent::free_port()?;
+            vm.settings.vnc_port = Some(vnc);
+            store.save(&vm)?;
+            started = store.start(&name, force);
+        }
+        let pid = started.inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
         tap_keys(vnc);
         msg += &format!("; started (openvmm pid {pid}), VNC on 127.0.0.1:{vnc}; follow it with vm_install_status");
     }
@@ -787,6 +812,7 @@ mod tests {
         assert!(s.starts_with("$Apps = @('Tailscale.Tailscale','Fortinet.FortiClientVPN')\n$DomainUsers = @('CORP\\o''neil')\n$Updates = $true\n"));
         assert!(!s.contains("p<&>") && !s.contains("b&b"), "no passwords in the script");
         assert!(s.contains("RHYPER-SETUP-DONE") && s.contains("OpenSSH.Server") && s.contains("-LocalPort 22"));
+        assert!(s.contains("'msix', 'appx'") && s.contains("Add-AppxProvisionedPackage"), "MSIX manifests are provisioned, not run");
         v.apps.clear();
         assert!(setup_ps1(&v, "apps").starts_with("$Apps = @()\n") && setup_ps1(&v, "apps").contains("$Mode = 'apps'"));
         assert!(opts(&json!({ "admin_user": "a", "admin_password": "b", "apps": ["x; rm"] }), "vm").is_err(), "winget ids are checked");
@@ -827,6 +853,43 @@ mod tests {
                 .env("S", setup_ps1(&v, mode)).output().unwrap();
             assert!(out.status.success(), "{mode}: {}", String::from_utf8_lossy(&out.stdout));
         }
+    }
+    /// Install-FromManifest with mocked downloads: machine-scope x64 block and its Custom switches, and the
+    /// signer fallback for Google.Chrome only when its manifest hash is outdated.
+    #[test]
+    fn manifest_install_picks_and_verifies() {
+        let t = r#"
+$ErrorActionPreference = 'Stop'
+$e = $null; $ast = [Management.Automation.Language.Parser]::ParseInput($env:S, [ref]$null, [ref]$e)
+$ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'Install-FromManifest', 'Say' }, $true) | % { . ([scriptblock]::Create($_.Extent.Text)) }
+$Signers = @{ 'Google.Chrome' = 'Google LLC' }
+function Emit($l) { }
+function Invoke-RestMethod { @([pscustomobject]@{ type = 'dir'; name = '3.13.17' }) }
+function Invoke-WebRequest { param($Uri, $OutFile, [switch]$UseBasicParsing, $Headers, $UserAgent)
+    if (-not $OutFile) { return [pscustomobject]@{ Content = $global:Y } }
+    if ($UserAgent -ne 'rhyper-setup') { throw 'browser agent' }; $global:Url = $Uri; Set-Content $OutFile 'x' }
+function Get-FileHash { [pscustomobject]@{ Hash = $global:H } }
+$global:Cn = 'CN=Google LLC, O=Google LLC'
+function Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = $global:Cn } } }
+function Start-Process { param($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru) $global:Sw = $ArgumentList; [pscustomobject]@{ ExitCode = 0 } }
+$sha = 'A' * 64; $global:H = $sha
+$global:Y = "InstallerType: burn`nInstallers:`n- Architecture: x64`n  Scope: user`n  InstallerUrl: https://p/user.exe`n  InstallerSha256: $sha`n  InstallerSwitches:`n    Custom: InstallAllUsers=0`n- Architecture: x64`n  Scope: machine`n  InstallerUrl: https://p/machine.exe`n  InstallerSha256: $sha`n  InstallerSwitches:`n    Custom: InstallAllUsers=1 PrependPath=1`n"
+Install-FromManifest 'Python.Python.3.13'
+if ($Url -ne 'https://p/machine.exe' -or $Sw -ne '/quiet /norestart InstallAllUsers=1 PrependPath=1') { throw "python: $Url $Sw" }
+$global:H = 'B' * 64
+Install-FromManifest 'Google.Chrome'
+try { Install-FromManifest 'Python.Python.3.13'; throw 'unsigned-fallback' } catch { if ($_.Exception.Message -notmatch 'SHA-256') { throw } }
+$global:Cn = 'CN=Google LLC Evil, O=x'
+try { Install-FromManifest 'Google.Chrome'; throw 'other-signer' } catch { if ($_.Exception.Message -notmatch 'SHA-256') { throw } }
+$global:H = $sha
+$global:Y = "Installers:`n- Architecture: x86`n  InstallerType: inno`n  Scope: user`n  InstallerUrl: https://w/u.exe`n  InstallerSha256: $sha`n  InstallerSwitches:`n    Custom: /CURRENTUSER`n- Architecture: x86`n  InstallerType: inno`n  Scope: machine`n  InstallerUrl: https://w/m.exe`n  InstallerSha256: $sha`n  InstallerSwitches:`n    Custom: /ALLUSERS`n"
+Install-FromManifest 'WinSCP.WinSCP'
+if ($Url -ne 'https://w/m.exe' -or $Sw -ne '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS') { throw "winscp: $Url $Sw" }
+'ok'
+"#;
+        let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", "iex $env:T"]).env("T", t).env("S", setup_ps1(&o(), "apps")).output().unwrap();
+        let so = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && so.trim_end().ends_with("ok"), "{so}{}", String::from_utf8_lossy(&out.stderr));
     }
     #[test]
     fn status_lines() {

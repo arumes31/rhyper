@@ -28,7 +28,7 @@ helper polls the task with short `vm_exec` calls instead of waiting inside one.
 ## The lab
 
 `scripts/windows_lab.py` builds it from scratch over MCP (stages `vms network ad dhcp join ca dfs iis farm w19
-lease catalog check`, each idempotent):
+lease catalog check`, each idempotent; `rds` builds the RDS farm on request):
 
 ```powershell
 $env:RHYPERD = 'C:\Program Files\rhyper\rhyperd.exe'   # or a build
@@ -97,6 +97,106 @@ services run and `Get-VMHost` answers, but `Start-VM` fails ("one of the Hyper-V
 virtualization extensions in the guest), and Docker Desktop starts and stops at "WSL not installed" for the same
 reason (WSL 2 needs the hypervisor).
 
+### Apps and features, 2026-12-13
+
+After a hard power-off (hung ~10 h in an update shutdown) `win11-test` booted, the agent answered, `chkdsk C: /scan`
+found no problems (0 KB in bad sectors), Windows Update had 0 pending updates and no reboot pending (UBR 10251),
+and the earlier apps were all still registered (7-Zip, Acrobat, Docker Desktop, FortiClient VPN, Notepad++,
+Tailscale, VC++ runtimes).
+
+The apps ran through setup.ps1's `apps` mode (the same script `vm_install_apps` copies over), started as a SYSTEM
+scheduled task through `vm_exec`, because `vm_install_apps` needs a local admin's password for SSH and the lab
+password is not on the host. winget as SYSTEM is not on `PATH`: the bootstrap (`Repair-WinGetPackageManager`)
+fails under Windows PowerShell ("not supported in Windows PowerShell"), then setup finds `winget.exe` by path.
+
+| App | Result | Path | Evidence |
+|---|---|---|---|
+| firefox | installed | winget | `firefox.exe` 162.0 |
+| git | installed | winget | `git --version`: 2.56.1.windows.2 |
+| nodejs | installed | winget | `node --version` v26.15.0, `npm` 11.21.3 |
+| putty | installed | winget | `plink -V`: Release 0.85 |
+| vlc | installed | winget | `vlc.exe` 3.0.24.0 |
+| powershell7 | installed | manifest (after fix) | winget `-2147024809`; the manifest is an `.msixbundle`, which setup ran as an exe ("not a valid application"). Now provisioned with `Add-AppxProvisionedPackage`: `pwsh -v` PowerShell 7.7.1 |
+| chrome | not installed | manifest refused | winget `-1978335215` x3; the manifest URL is Google's unversioned "latest" MSI, so its SHA-256 no longer matches the manifest: setup refused it |
+| winscp | not installed | manifest refused | winget `-1978334964`; the manifest URL is a SourceForge `/download` page (HTML), SHA-256 mismatch: refused |
+| python | not installed | both failed | winget `-1978335226` (installer failed, as SYSTEM); the manifest's burn installer exited 3 |
+
+Checks: the manifest fallback verifies the download's SHA-256 against `InstallerSha256` (refusals above show it
+runs; success is not logged). Authenticode is checked only for the Win32-OpenSSH MSI and FortiClient, not for
+winget/manifest apps; winget checks its own hash.
+
+### Apps over SSH (`vm_install_apps` path), `rds-sh1` (Server 2022), 2026-12-13
+
+`vm_install_apps` copies setup.ps1 (`apps` mode) to the guest and runs it over SSH as the local admin. Over SSH the
+winget bootstrap cannot work: App Installer's MSIX deployment fails with `0x80073D19` ("a user was logged off"),
+because an SSH logon has no interactive profile session. So on Server every app takes the winget-pkgs manifest path.
+The earlier winget codes decode as: Chrome `0x8A150011` installer hash mismatch, WinSCP `0x8A15010C` install
+cancelled, Python `0x8A150006` installer failed.
+
+Root causes in the manifest path, and the fixes:
+
+- **Chrome**: the manifest URL is Google's unversioned enterprise MSI (served 159.0.8154.59 while the manifest
+  said 157.0.8103.79), so its SHA-256 is stale. Now a hash mismatch is accepted only for ids in `$Signers`
+  (`Google.Chrome` = `Google LLC`), when the file has a valid Authenticode signature with that subject CN. Every
+  other id still requires the manifest hash.
+- **WinSCP**: SourceForge's `/download` URL returns an HTML page to a browser user agent and a redirect to the
+  file to other clients. Downloads now use the `rhyper-setup` user agent, and the manifest SHA-256 matches.
+- **Python**: burn exit 3 is `0x80070003` (path not found) from the per-user (`JustForMe`) MSI packages when
+  run as SYSTEM, reproduced with `/log`. The block's `InstallerSwitches: Custom` was never passed. Setup now picks
+  the machine-scope block and passes its switches (`InstallAllUsers=1 PrependPath=1`, WinSCP `/ALLUSERS`).
+
+Verified in a fresh SSH session as `rhadmin` with the machine `PATH`:
+
+| App | Result | Path | Evidence |
+|---|---|---|---|
+| chrome | installed | manifest, Authenticode `CN=Google LLC` | `chrome.exe` 159.0.8154.59 |
+| winscp | installed | manifest, SHA-256 | `C:\Program Files (x86)\WinSCP\WinSCP.exe` 6.7.2.0 |
+| python | installed (all users) | manifest, SHA-256 | `C:\Program Files\Python313\python.exe`, `python --version` 3.13.17 |
+| firefox | installed | manifest | `firefox.exe` 162.0 |
+| git | installed | manifest | `git --version` 2.56.1.windows.2 |
+| nodejs | installed | manifest | `node --version` v26.15.0, `npm` 11.21.3 |
+| putty | installed | manifest | `plink -V` Release 0.85 |
+| vlc | installed | manifest | `vlc.exe` 3.0.24.0 |
+| powershell7 | provisioned | manifest (`.msixbundle`) | `Microsoft.PowerShell` provisioned package; `pwsh` is registered per user at the next interactive logon, so it was not run over SSH |
+
+Not proven against the installed service: the service runs the released build, so the fixed setup.ps1 was copied
+and run with the same SSH steps `vm_install_apps` uses.
+
+| Feature | Windows 11 | Server 2022 (`rds-gw`, via `vm_windows_role features`) |
+|---|---|---|
+| `containers` | `Containers` Enabled after a reboot (dism) | `Containers` Installed after a reboot; `vmcompute` (Manual) starts |
+| `netfx3` | `NetFx3` Enabled (`NDP\v3.5 Install=1`), from Windows Update, about 14 min | `NET-Framework-Core` Installed |
+
+## RDS farm
+
+Four Server 2022 VMs (6144 MB, 2 vCPUs) on the `lab` switch, joined to `lab.rhyper.test`; `python
+scripts\windows_lab.py rds` builds it (opt-in stage).
+
+| VM | IP | Role |
+|---|---|---|
+| `rds-cb` | .112 | RD Connection Broker, RD Web Access, RD Licensing (PerUser) |
+| `rds-gw` | .113 | RD Gateway, certificate `CN=RDS-GW.lab.rhyper.test` from `rhyper Lab Root CA` (Machine template) |
+| `rds-sh1`, `rds-sh2` | .114, .115 | RD Session Hosts, collection `Lab` (user group `LAB\RDS-Users`) |
+
+Steps: `vm_install_windows`, then `vm_configure` onto the switch, `vm_windows_role network` and `domain_join`;
+`New-RDSessionDeployment`, `Add-RDServer` (RDS-LICENSING, RDS-GATEWAY), `New-RDSessionCollection`,
+`Set-RDLicenseConfiguration -Mode PerUser` and `Set-RDDeploymentGatewayConfiguration` run on `rds-cb` as a domain
+account that is local admin on all four (a scheduled task: the RemoteDesktop module needs a user, not SYSTEM). The
+gateway certificate is enrolled as SYSTEM on `rds-gw` and bound with `RDS:\GatewayServer\SSLCertificate\Thumbprint`.
+
+| Check | Result |
+|---|---|
+| `Get-RDServer` | RDS-CB {CONNECTION-BROKER, WEB-ACCESS, LICENSING}, RDS-GW {GATEWAY}, RDS-SH1/2 {RD-SERVER} |
+| Collection | `Lab`, PooledUnmanaged, size 2, both hosts NewConnectionAllowed |
+| RD Web | `https://rds-cb.lab.rhyper.test/RDWeb` 200 (login page) from the host |
+| RD Gateway | TSGateway running; 443 serves the lab CA certificate; CAP `RDG_CAP_AllUsers`, RAPs `RDG_AllDomainComputers`, `RDG_RDConnectionBrokers` |
+| RDP direct | FreeRDP 3 (`xfreerdp3 +auth-only` in Docker) to rds-sh1 and rds-sh2 as `LAB\rdsuser1`: NLA passes and the server reaches licensing; 4624 on both from 192.168.123.1. A wrong password fails NLA |
+| RDP via gateway | `/gateway:g:rds-gw...,type:http` to both hosts: gateway events 200 (CAP, NTLM), 300 (RAP), 302 connected, 303; 4624 on the hosts from .113 |
+
+Not tested: a full graphical session (FreeRDP `+auth-only` stops after licensing) and RD Web's feed with a
+signed-in user. RD Licensing is installed but not activated (grace period). After a reboot `TSGateway`
+(Automatic) was found stopped once and was started by hand.
+
 ## Pitfalls met on the way
 
 - `vm_install_windows` used to turn on `nested_virt` for Hyper-V, WSL and Docker Desktop. OpenVMM on WHP refuses
@@ -119,3 +219,9 @@ reason (WSL 2 needs the hypervisor).
   `iisreset` fixes it. http.sys needs `netsh http add sslcert ccs=443` on every node for the CCS. ASP.NET compiles
   as the UNC user, so `svc-iis` needs write access to `Temporary ASP.NET Files`. NLB rules: the cluster-wide
   default rule is replaced by one per port, else the default host takes all traffic.
+- A `vm_exec` command over about 4 KB never got an answer on Windows guests (timeout): serial.sys keeps 4 KB of
+  COM2 input and, without flow control, drops the rest, so the signed request line arrived cut. The agent now sets
+  a 2 MiB input queue (`SetupComm`); guests need the new agent (vm_agent_install) to take longer commands.
+- The installed service looked for the Windows agent in the build tree (`vm_install_windows` failed: "guest agent
+  not found"); the installer now ships `rhyper-agent.exe` beside `rhyperd.exe`. Two `vm_install_windows` at once
+  failed on the fixed VNC port 5950; the default is now a free port.

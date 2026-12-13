@@ -36,12 +36,15 @@ if (-not $DebugOpenVmm) {
 }
 $agent = Join-Path $repo 'agent\target\release\rhyper-agent'   # built in Docker (CONTRIBUTING.md)
 if (-not (Test-Path $agent)) { $agent = 'D:\BUILD\rhyper\agent\target\release\rhyper-agent' }
+# Windows guest agent (vm_install_windows, vm_agent_install): built on the host, shipped beside rhyperd.exe
+Invoke-Step 'rhyper-agent.exe (release)' { cargo build --release --manifest-path "$repo\agent\Cargo.toml" --target x86_64-pc-windows-msvc }
 # Microsoft firmware is not in git: bundled from the local openvmm .packages at build time
 $fd = '.packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd'
 $res = [ordered]@{
   "$target\release\rhyperd.exe" = 'rhyperd.exe'
   "$OpenVmm\target\$vmmProfile\openvmm.exe" = 'openvmm.exe'
   $agent = 'rhyper-agent'
+  "$target\x86_64-pc-windows-msvc\release\rhyper-agent.exe" = 'rhyper-agent.exe'
   "$OpenVmm\$fd" = $fd
 }
 $legacy = "$OpenVmm\.packages\mu_msvm-legacy\MSVM.fd"   # optional, preferred when present (CONTRIBUTING.md)

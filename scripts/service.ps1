@@ -54,6 +54,13 @@ foreach ($n in 'RHYPER_HOME', 'RHYPER_QEMU_IMG', 'RHYPER_LISTEN') {
 }
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$svc" -Name Environment -Type MultiString -Value $envs
 
-$others = Get-Process rhyperd -ErrorAction SilentlyContinue | Where-Object { $_.Path -and -not $_.Path.StartsWith("$InstallDir\", 'OrdinalIgnoreCase') }
-if ($others) { Write-Warning "service registered, not started: another rhyperd runs ($($others.Path -join ', ')); stop it, then Start-Service $svc"; return }
+# only a daemon on the service's own store blocks it (it holds the store's .rhyperd.lock unshared); dev and test
+# daemons on other stores do not
+$store = ($envs | Where-Object { $_ -like 'RHYPER_HOME=*' } | Select-Object -First 1) -replace '^RHYPER_HOME=', ''
+if (-not $store) { $store = Join-Path $env:ProgramData 'rhyper\vms' }
+$lock = Join-Path $store '.rhyperd.lock'
+if (Test-Path $lock) {
+  try { [IO.File]::Open($lock, 'Open', 'ReadWrite', 'None').Dispose() }
+  catch { Write-Warning "service registered, not started: another rhyperd serves $store; stop it, then Start-Service $svc"; return }
+}
 Start-Service $svc

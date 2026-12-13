@@ -83,6 +83,15 @@ fn seed(a: &Value, name: &str, mac: &str, pw_hash: Option<String>, agent: Vec<(S
     Ok(f)
 }
 
+/// SHA-512 crypt string ("$6$rounds=5000$salt$hash") for cloud-init, kickstart and preseed
+pub(crate) fn hash_password(p: &str) -> Result<String, String> {
+    use sha_crypt::PasswordHasher;
+    // glibc crypt() reads at most 16 salt characters: 12 random bytes encode to exactly 16
+    let mut salt = [0u8; 12];
+    getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+    sha_crypt::ShaCrypt::SHA512.hash_password_with_salt(p.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| format!("hashing the password: {e:?}"))
+}
+
 fn random_mac() -> String {
     let mut b = [0u8; 3];
     getrandom::fill(&mut b).expect("OS random generator");
@@ -113,7 +122,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     vm.settings.validate(false)?;
     // only the SHA-512 crypt hash goes on the seed; the password itself is used here and dropped
     let pw_hash = match s("password") {
-        Some(p) => Some(sha_crypt::sha512_simple(p, &sha_crypt::Sha512Params::default()).map_err(|e| format!("hashing the password: {e:?}"))?),
+        Some(p) => Some(hash_password(p)?),
         None => None,
     };
     seed(a, &name, &vm.settings.mac, pw_hash.clone(), Vec::new())?; // validate before going to the background
@@ -325,8 +334,11 @@ mod tests {
         assert!(seed(&json!({ "ip": "300.1.1.1/24" }), "x", "", None, vec![]).is_err());
         assert!(seed(&json!({ "user": "Root;rm" }), "x", "", None, vec![]).is_err());
         assert!(seed(&json!({ "ssh_key": "ssh-rsa A\nruncmd" }), "x", "", None, vec![]).is_err());
-        let h = sha_crypt::sha512_simple("pw", &sha_crypt::Sha512Params::default()).unwrap();
+        let h = hash_password("pw").unwrap();
+        use sha_crypt::PasswordVerifier;
+        sha_crypt::ShaCrypt::SHA512.verify_password(b"pw", &sha_crypt::PasswordHash::new(&h).unwrap()).unwrap();
         assert!(h.starts_with("$6$") && !h.contains("pw"));
+        assert_eq!(h.split('$').nth(3).unwrap().len(), 16, "glibc truncates longer salts: {h}");
         assert!(APPS.iter().all(|(_, s)| !s.contains('\r')));
     }
 }
