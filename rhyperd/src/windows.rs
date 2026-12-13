@@ -682,7 +682,7 @@ $c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Spl
 $rest = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
 # first in the file: OpenSSH takes the first value it finds, so a later 'Host *' cannot override these
 # ends with 'Host *', so options the file had before the block apply to every host again, as they did
-$block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n  BatchMode yes`r`n  ConnectTimeout 15`r`nHost *`r`n# rhyper-docker end`r`n"
+$block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n  BatchMode yes`r`nHost *`r`n# rhyper-docker end`r`n"
 $cn = "$d\ssh_config.new"
 Set-Content $cn (($block -replace [regex]::Escape("$d\known_hosts"), "$d\known_hosts.new") + $rest) -Encoding ascii
 Lock "$d\key" $true; Lock $k $false
