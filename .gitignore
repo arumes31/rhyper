@@ -3,3 +3,4 @@ graphify-out/
 ui/src-tauri/gen/schemas/
 .claude/worktrees/
 target-int/
+__pycache__/

@@ -365,7 +365,7 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 |---|---|---|---|
 | `admin_password` | string | yes |  |
 | `admin_user` | string | yes |  |
-| `apps` | array |  | catalog names (windows_catalog) or winget package ids; Hyper-V, WSL, Sandbox and Docker Desktop turn on nested_virt |
+| `apps` | array |  | catalog names (windows_catalog) or winget package ids |
 | `computer_name` | string |  | default: the VM name (15 characters at most) |
 | `cpus` | integer |  |  |
 | `disk_size_gb` | integer |  |  |
@@ -378,6 +378,7 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `locale` | string |  |  |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `nested_virt` | boolean |  | expose virtualization extensions. OpenVMM on WHP cannot combine it with VMBus (synic), which the network and disks need, so such a VM does not start; Hyper-V, WSL 2, Sandbox and Docker Desktop install but do not run without it |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `ssh_port_forward` | integer |  | host port forwarded to the guest's SSH port 22 (tcp::<port>-:22) |
 | `start` | boolean |  | false: create only |
@@ -419,6 +420,36 @@ Progress of vm_install_windows or vm_install_linux. Windows: phase, progress lin
 | `lines` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_windows_role`
+
+Configure a Windows Server role in a running VM through the guest agent: idempotent (re-running skips what is done), reboots the guest and resumes when the role needs it, and returns the PROGRESS lines (also appended to <vm>\windows-role.log). Roles: network (static IPv4: ip, prefix_length, gateway, dns, mtu), ad_forest (new forest: domain, netbios, safe_mode_password; password becomes DOMAIN\Administrator's), ad_dc (extra DC: domain, user, password, safe_mode_password), domain_join (domain, user, password, ou; dns first), ad_objects (ous, groups, users [{name, password, ou, groups}]), dhcp (scope_start, scope_end, prefix_length, router, dns, domain; authorized in AD), ca (Enterprise Root CA: user, password, ca_name), features (Install-WindowsFeature names). Passwords are used for this call only and never stored.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `ca_name` | string |  |  |
+| `dns` | array |  |  |
+| `domain` | string |  |  |
+| `gateway` | string |  |  |
+| `groups` | array |  |  |
+| `ip` | string |  |  |
+| `mtu` | integer |  |  |
+| `name` | string | yes |  |
+| `names` | array |  |  |
+| `netbios` | string |  |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `ou` | string |  |  |
+| `ous` | array |  |  |
+| `password` | string |  |  |
+| `prefix_length` | integer |  |  |
+| `role` | `"network"`, `"ad_forest"`, `"ad_dc"`, `"domain_join"`, `"ad_objects"`, `"dhcp"`, `"ca"`, `"features"` | yes |  |
+| `router` | string |  |  |
+| `safe_mode_password` | string |  | DSRM password |
+| `scope_end` | string |  |  |
+| `scope_start` | string |  |  |
+| `timeout_s` | integer |  | whole call, reboots included |
+| `user` | string |  | domain admin, e.g. LAB\Administrator |
+| `users` | array |  |  |
 
 ## `vm_screenshot`
 
