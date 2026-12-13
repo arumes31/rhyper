@@ -599,7 +599,7 @@ $d = "$env:ProgramData\rhyper\docker"; New-Item -ItemType Directory -Force $d | 
 $k = "$d\id_ed25519"
 if (-not (Test-Path $k)) {{ cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }} }}
 # OpenSSH refuses a private key others can read: SYSTEM, Administrators (SIDs: names are localized) and the given user
-icacls $k /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F'{grant} | Out-Null
+icacls $k /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F'{grant} | Out-Null; if ($LASTEXITCODE) {{ throw "icacls exited $LASTEXITCODE (unknown windows_user?)" }}
 Set-Content "$d\known_hosts" '{host} {hostkey}' -Encoding ascii
 $c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
 $old = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
