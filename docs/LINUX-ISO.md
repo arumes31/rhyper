@@ -56,8 +56,11 @@ first user; Alpine: `wheel` with a sudoers drop-in; Fedora/Rocky: `wheel`); root
 | Fedora 45 Server | Fedora-Server-netinst-x86_64-45-1.4.iso | UEFI | installed, rebooted from disk, agent, curl |
 | Fedora 45 Workstation | same netinst, `desktop: true` | UEFI | as above, GDM and GNOME; the synthetic mouse works |
 | Rocky 10.3 | Rocky-10.3-x86_64-minimal.iso | UEFI | installed, rebooted from disk, agent, curl |
+| Ubuntu Desktop 24.04.5 | ubuntu-24.04.5.1-desktop-amd64.iso | UEFI | installed, rebooted from disk, agent, curl (not preinstalled; apt), GDM; the synthetic mouse works |
+| Ubuntu Desktop 26.04.1 | ubuntu-26.04.1-desktop-amd64.iso | UEFI | as Ubuntu Desktop 24.04 |
 
 Pitfalls found on the way: the Desktop installer's late-commands have no `curtin` (the agent goes in with
 chroot); BIOS GRUB drops keys typed 10 ms apart (keys are paced 60 ms); Alpine runs a getty on ttyS1, the
 agent's port (install.sh comments it out); the BIOS text console is not readable over VNC (installer logs
-can be sent to `/dev/ttyS0` and read with `vm_serial`).
+can be sent to `/dev/ttyS0` and read with `vm_serial`); d-i's apt-cdrom scans every CD drive and waits for "the next disc" when the seed is a CD,
+so Debian and Kali get the seed as a read-only disk. Ubuntu Desktop has no `curl` preinstalled.
