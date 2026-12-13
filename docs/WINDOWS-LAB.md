@@ -82,7 +82,7 @@ Measured on this lab (Server 2022 unless noted), from the `catalog` and `check` 
 | Windows Admin Center | works | service running, gateway answers HTTPS (403 to an unauthenticated curl) |
 | Nested Hyper-V, WSL 2, Docker Desktop, Sandbox | does not run | the features install, but OpenVMM on WHP cannot give a VMBus guest virtualization extensions (`synic ports are not supported with nested virtualization on Windows`) |
 
-Timings on this host (Ryzen, NVMe): an unattended Server install to the agent about 12 min, AD forest 6 min,
+Rough timings on this host: an unattended Server install to the agent about 12 min, AD forest 6 min,
 second DC 8 min, the whole lab about 3 h. The OpenSSH capability and the winget bootstrap dominate app installs.
 
 ## Pitfalls met on the way
