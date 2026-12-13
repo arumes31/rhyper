@@ -247,8 +247,8 @@ function Install-FromManifest($id) {
     $ver = $vers | Sort-Object { try { [version]($_ -replace '[^0-9.]', '') } catch { [version]'0.0' } } | Select-Object -Last 1
     $y = (Invoke-WebRequest "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/$path/$ver/$id.installer.yaml" -UseBasicParsing -Headers $h).Content
     $blocks = $y -split '(?m)^- '
-    # x64 before x86, machine scope first
-    $b = foreach ($arch in 'x64', 'x86|neutral', '.') { $blocks | Where-Object { $_ -match 'InstallerUrl' -and $_ -match "Architecture:\s*($arch)" -and $_ -notmatch 'Scope:\s*user' } | Select-Object -First 1 }
+    # an architecture the guest runs (x64, then x86) before machine scope: arm64 never wins over a per-user x64 installer
+    $b = foreach ($arch in 'x64', 'x86|neutral') { foreach ($user in $false, $true) { $blocks | Where-Object { $_ -match 'InstallerUrl' -and $_ -match "Architecture:\s*($arch)" -and ($user -or $_ -notmatch 'Scope:\s*user') } | Select-Object -First 1 } }
     $b = @($b) + @($blocks | Where-Object { $_ -match 'InstallerUrl' }) | Select-Object -First 1
     $get = { param($k) foreach ($t in @($b, $y)) { if ($t -match "(?m)^\s*${k}:\s*'?([^'\r\n]+)'?") { return $Matches[1].Trim() } } }
     $url = & $get 'InstallerUrl'; $type = & $get 'InstallerType'; $silent = & $get 'Silent'; $sha = & $get 'InstallerSha256'
