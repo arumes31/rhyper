@@ -138,7 +138,8 @@ impl AgentConn {
     /// `shell`: "" for the guest's default shell, or "cmd" (Windows guests).
     fn request_in(&mut self, op: &str, sh: &str, shell: &str, timeout: Duration) -> Result<Value, String> {
         let n = self.next_n();
-        let mut msg = json!({ "n": n, "op": op, "sh": sh });
+        // t: the agent kills the command when the host stops waiting
+        let mut msg = json!({ "n": n, "op": op, "sh": sh, "t": timeout.as_secs().max(1) });
         if !shell.is_empty() { msg["shell"] = shell.into(); }
         if let Some(sess) = &self.session { msg["s"] = sess.as_str().into(); }
         let msg = msg.to_string();

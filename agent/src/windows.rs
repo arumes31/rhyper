@@ -14,7 +14,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn command(msg: &super::Msg) -> std::process::Command {
     let mut c = if msg.shell == "cmd" {
         let mut c = std::process::Command::new("cmd.exe");
-        c.arg("/C").raw_arg(&msg.sh); // cmd parses its own command line; std's quoting would break it
+        // cmd parses its own command line (std's quoting would break it); /S with one outer pair keeps inner quotes
+        c.args(["/S", "/C"]).raw_arg(format!("\"{}\"", msg.sh));
         c
     } else {
         let mut c = std::process::Command::new("powershell.exe");
@@ -35,7 +36,7 @@ $ips = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne 
   mem_available_mb = [int]($os.FreePhysicalMemory / 1024); ips = $ips; users = $users } | ConvertTo-Json -Compress"#;
 
 pub fn info() -> std::process::Command {
-    command(&super::Msg { n: 0, op: "exec".into(), sh: INFO_PS.into(), shell: String::new(), s: String::new() })
+    command(&super::Msg { n: 0, op: "exec".into(), sh: INFO_PS.into(), shell: String::new(), s: String::new(), t: 0 })
 }
 
 /// 115200 8N1, and reads that return as soon as any byte arrives (or after 1 s with none, see `Waiting`).
@@ -129,7 +130,7 @@ mod tests {
     use super::super::*;
 
     fn msg(sh: &str, shell: &str) -> Msg {
-        Msg { n: 1, op: "exec".into(), sh: sh.into(), shell: shell.into(), s: String::new() }
+        Msg { n: 1, op: "exec".into(), sh: sh.into(), shell: shell.into(), s: String::new(), t: 0 }
     }
 
     #[test]
@@ -138,11 +139,14 @@ mod tests {
         assert_eq!((r["out"].as_str().map(str::trim), r["err"].as_str().map(str::trim), r["code"].as_i64()), (Some("out"), Some("err"), Some(3)), "{r}");
         let r = run(&msg(r#"echo "a b" & exit /b 4"#, "cmd"), "S");
         assert_eq!((r["out"].as_str().map(str::trim), r["code"].as_i64()), (Some("\"a b\""), Some(4)), "{r}");
+        // a quoted program path stays quoted (cmd /S /C)
+        let r = run(&msg(r#""C:\Windows\System32\where.exe" /Q cmd.exe & exit /b 5"#, "cmd"), "S");
+        assert_eq!(r["code"].as_i64(), Some(5), "{r}");
     }
 
     #[test]
     fn info_reports_host_details() {
-        let r = run(&Msg { n: 2, op: "info".into(), sh: String::new(), shell: String::new(), s: String::new() }, "S");
+        let r = run(&Msg { n: 2, op: "info".into(), sh: String::new(), shell: String::new(), s: String::new(), t: 0 }, "S");
         let v: Value = serde_json::from_str(r["out"].as_str().unwrap()).unwrap_or_else(|e| panic!("{e}: {r}"));
         assert!(v["os"].as_str().unwrap().contains("Windows") && !v["hostname"].as_str().unwrap().is_empty(), "{v}");
         assert!(v["uptime_s"].as_u64().unwrap() > 0 && v["mem_total_mb"].as_u64().unwrap() > 0 && v["ips"].is_array() && v["users"].is_array(), "{v}");

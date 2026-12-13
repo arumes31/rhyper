@@ -6,6 +6,7 @@ $data = Join-Path $env:ProgramData 'rhyper'
 New-Item -ItemType Directory -Force $bin, $data | Out-Null
 # whoever can replace agent.pub can run commands as SYSTEM: SYSTEM and Administrators only, owned by Administrators
 icacls $data /setowner '*S-1-5-32-544' /T /C | Out-Null
+icacls $data /reset /T /C | Out-Null  # drop explicit grants (e.g. Users: modify) before the allowlist below
 icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T /C | Out-Null
 $svc = Get-Service rhyper-agent -ErrorAction SilentlyContinue
 if ($svc) { Stop-Service rhyper-agent -Force }
