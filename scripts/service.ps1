@@ -21,6 +21,14 @@ New-Item -ItemType Directory -Force $rt | Out-Null
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 icacls $rt /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${user}:(OI)(CI)RX" | Out-Null
 if ($LASTEXITCODE) { throw "icacls $rt failed" }
+# the default store (no RHYPER_HOME): ProgramData inherits "Users: read/create" otherwise, which would let any
+# local user read VM disks and keys. SYSTEM and Administrators full, the installing user modify.
+if (-not [Environment]::GetEnvironmentVariable('RHYPER_HOME', 'User') -and -not [Environment]::GetEnvironmentVariable('RHYPER_HOME', 'Machine')) {
+  $vms = Join-Path $env:ProgramData 'rhyper\vms'
+  New-Item -ItemType Directory -Force $vms | Out-Null
+  icacls $vms /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${user}:(OI)(CI)M" | Out-Null
+  if ($LASTEXITCODE) { throw "icacls $vms failed" }
+}
 $old = Join-Path $env:LOCALAPPDATA 'rhyper'
 if (Test-Path $old) { & "$InstallDir\rhyperd.exe" migrate-runtime $old $rt; if ($LASTEXITCODE) { throw 'migrate-runtime failed' } }
 
