@@ -9,7 +9,7 @@ port; no SSH, no open management port). `vm_databases` lists every server it fou
 | PostgreSQL | PGDG repository (`apt.postgresql.org`); default: the newest major PGDG ships, `version` picks one | not managed | 5432 |
 | MariaDB | the distro's packages; `version` (e.g. `11.4`) uses MariaDB's repository (`mariadb_repo_setup`) | not managed | 3306 |
 | Redis | `packages.redis.io` (newest release only) | not managed | 6379 |
-| SQL Server | `packages.microsoft.com`: 2022 on Ubuntu 22.04, 2025 on Ubuntu 24.04 | SQL Server 2022 from Microsoft's bootstrapper | 1433 |
+| SQL Server | `packages.microsoft.com`: 2022 on Ubuntu 22.04, 2025 on Ubuntu 24.04 | SQL Server 2025 (Enterprise Developer or Express) from Microsoft's bootstrapper | 1433 |
 
 Fedora and Rocky guests are not supported yet; PostgreSQL, MariaDB and Redis on Windows are detected but not
 managed: run them in a Linux VM.

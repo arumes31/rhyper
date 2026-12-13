@@ -45,25 +45,30 @@ function Access {
 function Install {
   if ($svc) { "SQL Server already installed: $($svc.Name)"; return }
   if (-not $ACCEPT_EULA) { Die 'accept_eula is required' }
-  # official SQL Server 2022 bootstrappers: Developer from sql-server-downloads (fwlink 2215158 -> SQL2022-SSEI-Dev.exe),
-  # Express from download/details.aspx?id=108838 (fwlink 2216019 now serves 2025 Express); both must carry a Microsoft signature
-  $url = @{ Express = 'https://download.microsoft.com/download/29654887-7cde-4397-bba3-d7f087970845/SQL2022-SSEI-Expr.exe' }[$EDITION]
-  if (-not $url) { $url = 'https://go.microsoft.com/fwlink/p/?linkid=2215158' }
+  # Microsoft's current bootstrappers, as linked from microsoft.com/sql-server/sql-server-downloads: SQL Server 2025
+  # Enterprise Developer (fwlink 2344711 -> SQL2025-SSEI-EntDev.exe) and Express (fwlink 2216019 -> SQL2025-SSEI-Expr.exe).
+  # The 2022 Developer bootstrapper (fwlink 2215158) is retired: it reports "no longer supported" and waits on a dialog.
+  $url = @{ Express = 'https://go.microsoft.com/fwlink/p/?linkid=2216019' }[$EDITION]
+  if (-not $url) { $url = 'https://go.microsoft.com/fwlink/?linkid=2344711' }
   $d = 'C:\rhyper\sqlsetup'; New-Item -ItemType Directory -Force $d | Out-Null
   $boot = "$d\ssei.exe"; Invoke-WebRequest $url -OutFile $boot -UseBasicParsing
   function Signed($f) { $s = Get-AuthenticodeSignature $f; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { Remove-Item $f -Force; Die "$f is not signed by Microsoft ($($s.Status))" } }
   Signed $boot
   $media = if ($EDITION -eq 'Express') { 'Core' } else { 'CAB' }
-  & $boot /ACTION=Download /MEDIAPATH="$d\media" /MEDIATYPE=$media /QUIET | Out-Null
+  # the bootstrapper is a GUI app: an error shows a dialog nobody sees in the agent's session, so bound the wait
+  $p = Start-Process $boot -ArgumentList '/ACTION=Download', "/MEDIAPATH=$d\media", "/MEDIATYPE=$media", '/QUIET' -PassThru
+  if (-not $p.WaitForExit(3600000)) { $p.Kill(); Die 'the SQL Server bootstrapper did not finish its download within 60 minutes (see C:\Program Files\Microsoft SQL Server\*\SSEI\LogFiles)' }
+  if ($p.ExitCode -ne 0) { Die "the SQL Server bootstrapper exited $($p.ExitCode) (see C:\Program Files\Microsoft SQL Server\*\SSEI\LogFiles)" }
   $pkg = Get-ChildItem "$d\media\*.exe" | Select-Object -First 1
   if (-not $pkg) { Die 'the SQL Server bootstrapper downloaded no media' }
   Signed $pkg.FullName
   & $pkg.FullName /Q /X:"$d\x" | Out-Null
   $setup = "$d\x\setup.exe"; Signed $setup
   # Windows auth only at setup (no password on the setup command line); SYSTEM is the sysadmin rhyper uses
-  $a = @('/QS', '/ACTION=Install', '/FEATURES=SQLEngine', '/INSTANCENAME=MSSQLSERVER', '/SQLSYSADMINACCOUNTS=NT AUTHORITY\SYSTEM', '/TCPENABLED=1', '/IACCEPTSQLSERVERLICENSETERMS', '/UPDATEENABLED=0')
+  $a = @('/Q', '/ACTION=Install', '/FEATURES=SQLEngine', '/INSTANCENAME=MSSQLSERVER', '/SQLSYSADMINACCOUNTS="NT AUTHORITY\SYSTEM"', '/TCPENABLED=1', '/IACCEPTSQLSERVERLICENSETERMS', '/UPDATEENABLED=0')
   if ($PRODUCT_KEY) { $a += "/PID=$PRODUCT_KEY" }
-  $p = Start-Process $setup -ArgumentList $a -Wait -PassThru
+  $p = Start-Process $setup -ArgumentList $a -PassThru
+  if (-not $p.WaitForExit(5400000)) { $p.Kill(); Die 'SQL Server setup did not finish within 90 minutes; see C:\Program Files\Microsoft SQL Server\*\Setup Bootstrap\Log' }
   if ($p.ExitCode -notin 0, 3010) { Die "SQL Server setup exited $($p.ExitCode); see C:\Program Files\Microsoft SQL Server\*\Setup Bootstrap\Log" }
   Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType File -Force 'C:\rhyper\db-system-sysadmin' | Out-Null
@@ -109,7 +114,7 @@ function Detect {
     "$e|$v|$port|$st||$($_.Name)|"
   }
 }
-if ($ACTION -notin 'detect', 'install') { if (-not $svc) { Die 'SQL Server is not installed' }; if ($ACTION -ne 'access') { Access | Out-Null } }
+if ($ACTION -notin 'detect', 'install') { if (-not $svc) { Die 'SQL Server is not installed' }; if ($ACTION -ne 'access') { Access } }
 if ($ACTION -in 'backup', 'backups', 'import', 'restore') { New-Item -ItemType Directory -Force $BK | Out-Null }
 switch ($ACTION) {
   'detect' { Detect }
