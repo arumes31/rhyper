@@ -340,6 +340,10 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let ssh_key = s("ssh_key").map(str::to_string);
     if let Some(k) = &ssh_key { if k.contains(['\n', '\r', '\'']) || !k.starts_with("ssh-") && !k.starts_with("ecdsa-") { return Err("ssh_key: one OpenSSH public key line".into()); } }
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
+    // the installers partition every disk they see (kickstart clearpart --all, autoinstall, d-i): attach data disks after
+    if settings.drives.iter().any(|d| !d.dvd && !d.read_only) {
+        return Err("drives: attach writable disks after the install; the installer would erase them".into());
+    }
     if settings.firmware.is_empty() { settings.firmware = "uefi".into(); }
     if settings.firmware == "bios" && matches!(d, Distro::Debian | Distro::Kali) {
         return Err("Debian and Kali ISO installs need UEFI: their BIOS boot menu (isolinux) cannot load the preseed from the seed disc".into());
@@ -395,6 +399,21 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
 mod tests {
     use super::*;
     fn o() -> Opts { Opts { host: "deb".into(), user: "ann".into(), hash: "$6$salt$hash".into(), ssh_key: None, desktop: None } }
+
+    #[test]
+    fn iso_install_refuses_writable_data_disks() {
+        // the installers erase every disk they see: data disks are attached after the install
+        let root = std::env::temp_dir().join(format!("rhyper-isodrv-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let iso = root.join("Rocky-10.3-x86_64-dvd1.iso");
+        std::fs::write(&iso, b"x").unwrap();
+        let store = crate::vm::Store { root: root.join("vms"), openvmm: "openvmm.exe".into() };
+        let a = serde_json::json!({ "name": "rk", "iso": iso, "password": "pw", "drives": [{ "path": root.join("data.img") }] });
+        let e = install(&store, &a).unwrap_err();
+        assert!(e.contains("attach writable disks after the install"), "{e}");
+        assert!(!store.exists("rk"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn distro_from_name() {
