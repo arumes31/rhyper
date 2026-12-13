@@ -44,3 +44,20 @@ first user; Alpine: `wheel` with a sudoers drop-in; Fedora/Rocky: `wheel`); root
 - Disks: 20 GB, 40 GB for desktops and Kali (`disk_gb`).
 - No NVRAM is kept, so installs that boot from the disk rely on `\EFI\BOOT\BOOTX64.EFI` (Debian/Kali preseed sets
   `force-efi-extra-removable`).
+
+## Tested (2026-12-13, rhyper on OpenVMM/WHP, per-VM NAT)
+
+| Distro | ISO | Firmware | Result |
+|---|---|---|---|
+| Ubuntu Server 26.04.1 | ubuntu-26.04.1-live-server-amd64.iso | UEFI | installed, rebooted from disk, agent, curl |
+| Ubuntu Server 24.04.5 | ubuntu-24.04.5-live-server-amd64.iso | BIOS | installed, rebooted from disk, agent, curl |
+| Debian 13.8 | debian-13.8.0-amd64-netinst.iso | UEFI | installed, rebooted from disk, agent, curl |
+| Alpine 3.25 | alpine-virt-3.25.0-x86_64.iso | UEFI | installed, rebooted from disk, agent, curl (e2e test `linux_iso_install_alpine`) |
+| Fedora 45 Server | Fedora-Server-netinst-x86_64-45-1.4.iso | UEFI | installed, rebooted from disk, agent, curl |
+| Fedora 45 Workstation | same netinst, `desktop: true` | UEFI | as above, GDM and GNOME; the synthetic mouse works |
+| Rocky 10.3 | Rocky-10.3-x86_64-minimal.iso | UEFI | installed, rebooted from disk, agent, curl |
+
+Pitfalls found on the way: the Desktop installer's late-commands have no `curtin` (the agent goes in with
+chroot); BIOS GRUB drops keys typed 10 ms apart (keys are paced 60 ms); Alpine runs a getty on ttyS1, the
+agent's port (install.sh comments it out); the BIOS text console is not readable over VNC (installer logs
+can be sent to `/dev/ttyS0` and read with `vm_serial`).
