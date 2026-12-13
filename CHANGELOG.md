@@ -1,6 +1,19 @@
 # Changelog
 
-From `git log`; newest first. No releases are tagged yet.
+All notable changes to this project are documented in this file. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); no releases are tagged yet, so older entries are
+grouped by date from `git log`, newest first.
+
+## [Unreleased]
+
+### Added
+
+- rhyper 0.1.0 state: `rhyperd` Windows service with MCP tools, Tauri desktop app (Light Graphite theme),
+  Linux and Windows guest agents with signed exec, unattended Windows 11 / Server 2019/2022/2025 and Linux
+  (Ubuntu, Debian, Kali, Alpine, Fedora, Rocky) installs, virtual switches with DHCP, nodes over pinned TLS,
+  disks and checkpoints, `scripts/install.ps1` installer; WSL 2 and Docker Desktop keep working.
+- README landing page with animated light/dark visuals, issue and PR templates, Dependabot, Code of Conduct,
+  security policy, `.editorconfig`; the detailed feature list moved to `docs/FEATURES.md`.
 
 ## 2026-12-12
 
