@@ -606,16 +606,21 @@ fn ed25519(line: &str) -> Option<String> {
 
 /// PowerShell: `Lock $path $isDir` gives a protected DACL in one Set-Acl; reads the windows_user SID from `$u`.
 const LOCK: &str = r#"# OpenSSH refuses a private key others can read: SYSTEM, Administrators (SIDs: names are localized) and windows_user
-function Lock($p, $dir) {
+# Owner SYSTEM: a folder or file a standard user made beforehand (ProgramData lets users create folders) is not theirs
+# afterwards. $readers: SIDs with read access (default: windows_user).
+function Lock($p, $dir, $readers = @($u)) {
     $a = if ($dir) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
     $a.SetAccessRuleProtection($true, $false)
+    $a.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'))
     $inh = if ($dir) { 'ContainerInherit, ObjectInherit' } else { 'None' }
-    foreach ($s in @('S-1-5-18', 'S-1-5-32-544') + @($u | Where-Object { $_ })) {
-        $r = if ($s -eq $u) { 'Read' } else { 'FullControl' }
+    foreach ($s in @('S-1-5-18', 'S-1-5-32-544') + @($readers | Where-Object { $_ })) {
+        $r = if ($s -in 'S-1-5-18', 'S-1-5-32-544') { 'FullControl' } else { 'ReadAndExecute' }
         $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $s), $r, $inh, 'None', 'Allow')))
     }
     Set-Acl $p $a
 }
+# made by SYSTEM or an administrator, not by a user who could have kept a copy or changed it
+function Trusted($p) { (Get-Acl $p).GetOwner([Security.Principal.SecurityIdentifier]).Value -in 'S-1-5-18', 'S-1-5-32-544' }
 "#;
 
 fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
@@ -644,18 +649,24 @@ fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
 $u = {sid}
 {LOCK}
 # not under ProgramData\rhyper (administrators only): users must read known_hosts
-$d = "$env:ProgramData\rhyper-docker"; $kd = "$d\key"; New-Item -ItemType Directory -Force $kd | Out-Null
-$k = "$kd\id_ed25519"
+$d = "$env:ProgramData\rhyper-docker"; $kd = "$d\key"; $k = "$kd\id_ed25519"
+# anything not made by SYSTEM or an administrator: take it over and make a new key (its owner may hold a copy)
+$fresh = $false
+foreach ($p in $d, $kd, $k, "$k.pub") {{ if ((Test-Path $p) -and -not (Trusted $p)) {{ $fresh = $true }} }}
+# users read known_hosts and the public key, and may create nothing here; the key folder is for SYSTEM and administrators
+New-Item -ItemType Directory -Force $kd | Out-Null; Lock $d $true @('S-1-5-32-545'); Lock $kd $true @()
+if ($fresh) {{ Remove-Item -Force $k, "$k.pub" -ErrorAction SilentlyContinue }}
 # a new key is locked before it is written; an existing key keeps its ACL until the new link is checked (step 4)
-if (-not (Test-Path $k)) {{ Lock $kd $true; cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }}; Lock $k $false }}
+if (-not (Test-Path $k)) {{ cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }}; Lock $k $false; Lock "$k.pub" $false @('S-1-5-32-545') }}
 Get-Content "$k.pub""##), "", t)?;
     let pubkey = out.lines().find_map(ed25519).filter(|_| code == 0).ok_or_else(|| format!("{win}: {}{}", out.trim(), err.trim()))?;
     // 3. Linux: authorize the key; docker membership only now, undone below if a later step fails
-    let (code, _, err) = store.agent_call(lin, "exec", &format!(
+    let r = store.agent_call(lin, "exec", &format!(
         "h=$(getent passwd {user} | cut -d: -f6) && mkdir -p $h/.ssh && touch $h/.ssh/authorized_keys && \
          (grep -qxF '{pubkey}' $h/.ssh/authorized_keys || echo '{pubkey}' >> $h/.ssh/authorized_keys) && \
-         chown -R {user}: $h/.ssh && chmod 700 $h/.ssh && chmod 600 $h/.ssh/authorized_keys && usermod -aG docker {user}"), "", t)?;
+         chown -R {user}: $h/.ssh && chmod 700 $h/.ssh && chmod 600 $h/.ssh/authorized_keys && usermod -aG docker {user}"), "", t);
     let undo = || if !was_member { let _ = store.agent_call(lin, "exec", &format!("gpasswd -d {user} docker"), "", t); };
+    let (code, _, err) = r.inspect_err(|_| undo())?;
     if code != 0 { undo(); return Err(format!("{lin}: {}", err.trim())); }
     // 4. Windows: stage the config, check it with ssh -G (and a connection when SYSTEM may use the key), then
     // publish; a failure leaves the previous link as it was
@@ -670,16 +681,14 @@ Set-Content "$d\known_hosts.new" '{host} {hostkey}' -Encoding ascii
 $c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
 $rest = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
 # first in the file: OpenSSH takes the first value it finds, so a later 'Host *' cannot override these
-$block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n  BatchMode yes`r`n  ConnectTimeout 15`r`n# rhyper-docker end`r`n"
+# ends with 'Host *', so options the file had before the block apply to every host again, as they did
+$block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n  BatchMode yes`r`n  ConnectTimeout 15`r`nHost *`r`n# rhyper-docker end`r`n"
 $cn = "$d\ssh_config.new"
 Set-Content $cn (($block -replace [regex]::Escape("$d\known_hosts"), "$d\known_hosts.new") + $rest) -Encoding ascii
 Lock "$d\key" $true; Lock $k $false
 $g = & ssh -G -F $cn rhyper-docker; if ($LASTEXITCODE) {{ throw "ssh -G exited $LASTEXITCODE" }}
 foreach ($want in 'user {user}', 'hostname {host}', 'batchmode yes') {{ if ($g -notcontains $want) {{ throw "ssh -G rhyper-docker does not give '$want'" }} }}
 {test}
-}} catch {{ Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", "$d\ssh_config.new" -ErrorAction SilentlyContinue; throw }}
-Move-Item -Force "$d\known_hosts.new" "$d\known_hosts"
-Set-Content $c ($block + $rest) -Encoding ascii; Remove-Item $cn
 $exe = "$env:ProgramFiles\Docker\docker.exe"
 if (-not (Test-Path $exe)) {{
     $zip = "$env:TEMP\docker-{DOCKER_VERSION}.zip"
@@ -690,9 +699,28 @@ if (-not (Test-Path $exe)) {{
     try {{ [IO.Compression.ZipFileExtensions]::ExtractToFile(($z.Entries | Where-Object FullName -eq 'docker/docker.exe'), $exe, $true) }} finally {{ $z.Dispose() }}
     $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$(Split-Path $exe)*") {{ [Environment]::SetEnvironmentVariable('Path', "$mp;$(Split-Path $exe)", 'Machine') }}
 }}
-# a local Docker Engine (docker-ce) keeps the default endpoint: DOCKER_HOST would send its commands to Linux
-if (Get-Service docker -ErrorAction SilentlyContinue) {{ 'local-engine' }} else {{ [Environment]::SetEnvironmentVariable('DOCKER_HOST', 'ssh://rhyper-docker', 'Machine') }}
-'published'"##), "", std::time::Duration::from_secs(300))?;
+}} catch {{ Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", $cn -ErrorAction SilentlyContinue; throw }}
+# publish; if that fails partway, put the previous files, ACLs and DOCKER_HOST back
+$kh = "$d\known_hosts"; $hadkh = Test-Path $kh; $hadc = Test-Path $c
+if ($hadkh) {{ Copy-Item -Force $kh "$kh.bak" }}; if ($hadc) {{ Copy-Item -Force $c "$c.rhyper-bak" }}
+$oldhost = [Environment]::GetEnvironmentVariable('DOCKER_HOST', 'Machine')
+try {{
+    Move-Item -Force "$d\known_hosts.new" $kh
+    Set-Content $c ($block + $rest) -Encoding ascii; Remove-Item $cn
+    # a local Docker Engine (docker-ce) keeps the default endpoint: DOCKER_HOST would send its commands to Linux.
+    # Only a DOCKER_HOST this tool set is removed then; any other value is the user's.
+    if (Get-Service docker -ErrorAction SilentlyContinue) {{
+        if ($oldhost -eq 'ssh://rhyper-docker') {{ [Environment]::SetEnvironmentVariable('DOCKER_HOST', $null, 'Machine') }}
+        'local-engine'
+    }} else {{ [Environment]::SetEnvironmentVariable('DOCKER_HOST', 'ssh://rhyper-docker', 'Machine') }}
+}} catch {{
+    if ($hadkh) {{ Move-Item -Force "$kh.bak" $kh }} else {{ Remove-Item $kh -ErrorAction SilentlyContinue }}
+    if ($hadc) {{ Move-Item -Force "$c.rhyper-bak" $c }} else {{ Remove-Item $c -ErrorAction SilentlyContinue }}
+    [Environment]::SetEnvironmentVariable('DOCKER_HOST', $oldhost, 'Machine')
+    Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", $cn -ErrorAction SilentlyContinue; throw
+}}
+Remove-Item "$kh.bak", "$c.rhyper-bak" -ErrorAction SilentlyContinue
+'published'"##), "", std::time::Duration::from_secs(300)).inspect_err(|_| undo())?;
     if code != 0 || !out.contains("published") { undo(); return Err(format!("{win}: {}{}", out.trim(), err.trim())); }
     Ok(if out.contains("local-engine") {
         format!("{win}: ssh host rhyper-docker ({user}@{host}, host key pinned); its local Docker Engine stays the default, so use docker -H ssh://rhyper-docker for {lin}'s engine")

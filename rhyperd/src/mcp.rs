@@ -401,9 +401,10 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
 /// VM names a tool changes, sorted (locks are taken in this order): see vm::op_lock. vm_shutdown is left out,
 /// so vm_stop can always turn off a VM whose shutdown hangs; tools that only act inside the guest are left out too.
 fn vm_locks(tool: &str, a: &Value) -> Vec<String> {
-    const LOCKED: [&str; 12] = ["vm_create", "vm_start", "vm_stop", "vm_configure", "vm_checkpoint", "vm_delete", "vm_clone", "vm_pause", "vm_resume", "vm_agent_install", "vm_install_linux", "vm_install_windows"];
+    const LOCKED: [&str; 13] = ["vm_create", "vm_start", "vm_stop", "vm_configure", "vm_checkpoint", "vm_delete", "vm_clone", "vm_pause", "vm_resume", "vm_agent_install", "vm_install_linux", "vm_install_windows", "vm_docker_link"];
     if !LOCKED.contains(&tool) { return vec![]; }
-    let mut v: Vec<String> = ["name", "new_name", "template"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str)).filter(|n| crate::vm::valid_name(n).is_ok()).map(str::to_string).collect();
+    // sorted, so two calls on the same VMs lock them in one order
+    let mut v: Vec<String> = ["name", "new_name", "template", "windows", "linux"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str)).filter(|n| crate::vm::valid_name(n).is_ok()).map(str::to_string).collect();
     v.sort();
     v.dedup();
     v
@@ -520,6 +521,12 @@ pub fn relay() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_link_locks_both_vms_in_order() {
+        assert_eq!(vm_locks("vm_docker_link", &json!({ "windows": "win", "linux": "lin" })), ["lin", "win"]);
+        assert_eq!(vm_locks("vm_docker_link", &json!({ "linux": "lin", "windows": "win" })), ["lin", "win"]);
+    }
 
     /// Markdown reference of every MCP tool, as `docs/MCP.md` holds it.
     fn reference() -> String {

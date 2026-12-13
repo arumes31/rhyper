@@ -330,6 +330,9 @@ pub struct Drive {
 }
 
 impl Settings {
+    /// Whether the boot disk is mirrored on virtio-blk (`/dev/vda` in the guest): nested BIOS VMs with virtio_root.
+    pub fn virtio_root_disk(&self) -> bool { self.nested_virt && self.firmware == "bios" && self.virtio_root }
+
     pub fn validate(&self, linux: bool) -> Result<(), String> {
         let one_of = |v: &str, ok: &[&str], what: &str| if v.is_empty() || ok.contains(&v) { Ok(()) } else { Err(format!("{what} must be one of {}", ok.join(", "))) };
         one_of(&self.firmware, &["uefi", "bios"], "firmware")?;
@@ -339,6 +342,7 @@ impl Settings {
             if linux { return Err("nested_virt needs a disk-booted VM with firmware bios, not a direct kernel boot".into()); }
             if self.firmware != "bios" { return Err("nested_virt needs firmware bios: without VMBus only the BIOS chipset has a display (VGA) and IDE disks".into()); }
         }
+        if self.virtio_root && !self.virtio_root_disk() { return Err("virtio_root is for nested_virt VMs with firmware bios".into()); }
         one_of(&self.secure_boot_template, &["windows", "uefi-ca"], "secure_boot_template")?;
         one_of(&self.on_guest_reset, &["reset", "halt"], "on_guest_reset")?;
         one_of(&self.smt, &["auto", "force", "off"], "smt")?;
@@ -549,7 +553,7 @@ impl Store {
         let mut push = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
         // nested Linux mounts the boot disk over virtio-blk: IDE keeps it read-only for the BIOS and boot loader, so
         // the one file never has two writers
-        let mirrored = nested && bios && st.virtio_root;
+        let mirrored = st.virtio_root_disk();
         // every SCSI/IDE drive: (path, dvd, read_only); the boot disk first. NVMe drives go separately.
         let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, mirrored))
             .chain(st.drives.iter().filter(|d| d.bus != "nvme").map(|d| (d.path.clone(), d.dvd, d.read_only))).collect();
@@ -1167,6 +1171,9 @@ mod tests {
         let bios = Settings { firmware: "bios".into(), drives: vec![], ..vm.settings.clone() };
         assert_eq!(bios.validate(false), Ok(()));
         assert!(bios.validate(true).unwrap_err().contains("direct kernel"));
+        let plain = Settings { virtio_root: true, ..Default::default() };
+        assert!(plain.validate(false).unwrap_err().contains("virtio_root"), "virtio_root needs nested bios");
+        assert!(bios.virtio_root_disk() == bios.virtio_root && !plain.virtio_root_disk());
         let mut vm = vm;
         vm.settings.firmware = "bios".into();
         // the BIOS ROMs come from WinSxS: skip where Windows has none (CI images without Hyper-V files)

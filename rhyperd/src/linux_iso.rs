@@ -356,7 +356,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     if settings.vnc_port.is_none() { settings.vnc_port = Some(crate::agent::free_port()?); }
     let vnc = settings.vnc_port.unwrap();
     let hash = crate::linux::hash_password(password)?;
-    let o = Opts { host, user, hash, ssh_key, desktop: a.get("desktop").and_then(Value::as_bool), disk: if settings.virtio_root { "/dev/vda" } else { "/dev/sda" } };
+    let o = Opts { host, user, hash, ssh_key, desktop: a.get("desktop").and_then(Value::as_bool), disk: if settings.virtio_root_disk() { "/dev/vda" } else { "/dev/sda" } };
     let num = |k: &str, def: u64| a.get(k).and_then(Value::as_u64).unwrap_or(def);
     let gb = num("disk_gb", if d == Distro::Kali || o.desktop == Some(true) || iso.to_ascii_lowercase().contains("desktop") { 40 } else { 20 });
     let dir = store.vm_dir(&name);
