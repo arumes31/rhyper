@@ -45,7 +45,7 @@ pub fn identity() -> Result<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>, String), Stri
     if !cert_path.exists() || !key_path.exists() {
         let c = rcgen::generate_simple_self_signed(vec!["rhyper".to_string()]).map_err(|e| format!("generating the TLS certificate: {e}"))?;
         std::fs::create_dir_all(runtime_dir()).map_err(|e| e.to_string())?;
-        crate::secret::write(&key_path, &zeroize::Zeroizing::new(c.key_pair.serialize_der()))?;
+        crate::secret::write(&key_path, &zeroize::Zeroizing::new(c.signing_key.serialize_der()))?;
         std::fs::write(&cert_path, c.cert.der()).map_err(|e| format!("{}: {e}", cert_path.display()))?;
     }
     let token = read_or_create("remote_token", || {
