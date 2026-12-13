@@ -1,0 +1,43 @@
+name: Bug report
+description: Something in rhyper does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. Open the New VM wizard\n2. ..."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: rhyper version
+      description: Apps & features shows it as <version>-b<build time>.
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Component
+      options: [Desktop app, rhyperd / MCP, Guest agent (Linux), Guest agent (Windows), Installer, Other]
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows build
+      placeholder: Windows 11 Pro 10.0.26200
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from daemon.log or a host_diagnostics zip. Remove tokens and passwords.
+      render: text
