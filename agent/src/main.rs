@@ -31,6 +31,9 @@ struct Msg {
     shell: String,
     #[serde(default)]
     s: String,
+    /// seconds the host waits for the reply (0: no limit); the command is killed after that
+    #[serde(default)]
+    t: u64,
 }
 
 /// Longest request line: a command plus its signature.
@@ -88,11 +91,73 @@ fn command(msg: &Msg) -> std::process::Command {
 #[cfg(windows)]
 use windows::command;
 
-fn output(n: u64, c: std::io::Result<std::process::Output>) -> Value {
+/// Output kept per stream; the rest is read and dropped, so a chatty command cannot exhaust the guest's memory.
+const MAX_OUT: usize = 32 << 20;
+
+/// Output so far, whether some was cut, and whether the caller has stopped listening (then reads are dropped).
+type Buf = std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool, bool)>>;
+
+/// Reads a pipe to the end into `buf`, keeping the first MAX_OUT bytes (and noting a cut); the buffer is shared, so
+/// what arrived so far is kept even when a leftover child holds the pipe open.
+fn capped(mut r: impl std::io::Read, buf: Buf) {
+    let mut chunk = [0u8; 65536];
+    while let Ok(k) = r.read(&mut chunk) {
+        if k == 0 { break; }
+        let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+        if b.2 { continue; } // a leftover child still writes: keep draining, keep nothing
+        let room = MAX_OUT - b.0.len();
+        b.0.extend_from_slice(&chunk[..k.min(room)]);
+        b.1 |= k > room;
+    }
+}
+
+/// Kills the command and everything it started: its process group (Unix) or process tree (Windows).
+fn kill_tree(ch: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe { libc::kill(-(ch.id() as i32), libc::SIGKILL); } // SAFETY: plain syscall on the group spawn made
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new(r"C:\Windows\System32\taskkill.exe").args(["/T", "/F", "/PID", &ch.id().to_string()])
+            .creation_flags(0x0800_0000).output();
+    }
+    let _ = ch.kill();
+}
+
+/// Runs a command with capped output; after `t` seconds (0: never) it and its children are killed, so one hung
+/// command cannot stop the agent from serving the next request.
+fn run_capped(mut c: std::process::Command, t: u64) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let mut ch = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (out, err): (Buf, Buf) = Default::default();
+    let mut readers = Vec::new();
+    if let Some(p) = ch.stdout.take() { let b = out.clone(); readers.push(std::thread::spawn(move || capped(p, b))); }
+    if let Some(p) = ch.stderr.take() { let b = err.clone(); readers.push(std::thread::spawn(move || capped(p, b))); }
+    let end = (t > 0).then(|| Instant::now() + Duration::from_secs(t));
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(s) = ch.try_wait()? { break s; }
+        if end.is_some_and(|e| Instant::now() >= e) { kill_tree(&mut ch); timed_out = true; break ch.wait()?; }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // a child the command left running can hold the pipes open: wait for the readers only briefly, keep what came
+    let grace = Instant::now() + Duration::from_secs(2);
+    while readers.iter().any(|r| !r.is_finished()) && Instant::now() < grace { std::thread::sleep(Duration::from_millis(20)); }
+    let take = |b: &Buf| { let mut g = b.lock().unwrap_or_else(|e| e.into_inner()); g.2 = true; (std::mem::take(&mut g.0), g.1) };
+    let ((out, cut_o), (mut err, cut_e)) = (take(&out), take(&err));
+    if cut_o || cut_e { err.extend_from_slice(format!("\n[rhyper-agent: output cut at {} MiB per stream]", MAX_OUT >> 20).as_bytes()); }
+    if timed_out { err.extend_from_slice(format!("\n[rhyper-agent: killed after {t} s]").as_bytes()); }
+    Ok((if timed_out { -1 } else { status.code().unwrap_or(-1) }, out, err))
+}
+
+fn output(n: u64, c: std::io::Result<(i32, Vec<u8>, Vec<u8>)>) -> Value {
     match c {
-        Ok(o) => json!({
-            "n": n, "ok": true, "code": o.status.code().unwrap_or(-1),
-            "out": String::from_utf8_lossy(&o.stdout), "err": String::from_utf8_lossy(&o.stderr),
+        Ok((code, out, err)) => json!({
+            "n": n, "ok": true, "code": code,
+            "out": String::from_utf8_lossy(&out), "err": String::from_utf8_lossy(&err),
         }),
         Err(e) => json!({ "n": n, "ok": false, "code": -1, "out": "", "err": e.to_string() }),
     }
@@ -101,9 +166,9 @@ fn output(n: u64, c: std::io::Result<std::process::Output>) -> Value {
 fn run(msg: &Msg, session: &str) -> Value {
     match msg.op.as_str() {
         "ping" => json!({ "n": msg.n, "ok": true, "code": 0, "out": format!("rhyper-agent {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS), "err": "", "session": session }),
-        "exec" => output(msg.n, command(msg).output()),
+        "exec" => output(msg.n, run_capped(command(msg), msg.t)),
         #[cfg(windows)]
-        "info" => output(msg.n, windows::info().output()),
+        "info" => output(msg.n, run_capped(windows::info(), if msg.t > 0 { msg.t } else { 120 })),
         op => json!({ "n": msg.n, "ok": false, "code": -1, "out": "", "err": format!("unknown op {op}") }),
     }
 }
@@ -300,7 +365,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exec_reports_output_and_exit_code() {
-        let r = run(&Msg { n: 1, op: "exec".into(), sh: "echo out; echo err >&2; exit 3".into(), shell: String::new(), s: String::new() }, "S");
+        let r = run(&Msg { n: 1, op: "exec".into(), sh: "echo out; echo err >&2; exit 3".into(), shell: String::new(), s: String::new(), t: 0 }, "S");
         assert_eq!((r["out"].as_str(), r["err"].as_str(), r["code"].as_i64()), (Some("out\n"), Some("err\n"), Some(3)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_is_killed_after_its_deadline_and_output_is_capped() {
+        let t = std::time::Instant::now();
+        let r = run(&Msg { n: 1, op: "exec".into(), sh: "sleep 60".into(), shell: String::new(), s: String::new(), t: 1 }, "S");
+        assert!(t.elapsed().as_secs() < 10 && r["code"] == -1 && r["err"].as_str().unwrap().contains("killed after 1 s"), "{r}");
+        // the deadline covers what the command started, and output that came before it is kept
+        let f = std::env::temp_dir().join(format!("rhyper-bg-{}", std::process::id()));
+        let r = run(&Msg { n: 3, op: "exec".into(), sh: format!("echo before; (sleep 3; touch {}) & wait", f.display()), shell: String::new(), s: String::new(), t: 1 }, "S");
+        assert_eq!(r["out"].as_str(), Some("before\n"), "{r}");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!f.exists(), "the background child outlived the deadline");
+        let r = run(&Msg { n: 2, op: "exec".into(), sh: "head -c 40000000 /dev/zero".into(), shell: String::new(), s: String::new(), t: 0 }, "S");
+        assert!(r["out"].as_str().unwrap().len() == MAX_OUT && r["err"].as_str().unwrap().contains("output cut"), "{}", r["err"]);
     }
 }

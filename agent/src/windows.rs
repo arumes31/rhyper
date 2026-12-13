@@ -14,7 +14,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn command(msg: &super::Msg) -> std::process::Command {
     let mut c = if msg.shell == "cmd" {
         let mut c = std::process::Command::new("cmd.exe");
-        c.arg("/C").raw_arg(&msg.sh); // cmd parses its own command line; std's quoting would break it
+        // cmd parses its own command line (std's quoting would break it); /S with one outer pair keeps inner quotes
+        c.args(["/S", "/C"]).raw_arg(format!("\"{}\"", msg.sh));
         c
     } else {
         let mut c = std::process::Command::new("powershell.exe");
@@ -35,7 +36,7 @@ $ips = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne 
   mem_available_mb = [int]($os.FreePhysicalMemory / 1024); ips = $ips; users = $users } | ConvertTo-Json -Compress"#;
 
 pub fn info() -> std::process::Command {
-    command(&super::Msg { n: 0, op: "exec".into(), sh: INFO_PS.into(), shell: String::new(), s: String::new() })
+    command(&super::Msg { n: 0, op: "exec".into(), sh: INFO_PS.into(), shell: String::new(), s: String::new(), t: 0 })
 }
 
 /// 115200 8N1, and reads that return as soon as any byte arrives (or after 1 s with none, see `Waiting`).
@@ -129,7 +130,7 @@ mod tests {
     use super::super::*;
 
     fn msg(sh: &str, shell: &str) -> Msg {
-        Msg { n: 1, op: "exec".into(), sh: sh.into(), shell: shell.into(), s: String::new() }
+        Msg { n: 1, op: "exec".into(), sh: sh.into(), shell: shell.into(), s: String::new(), t: 0 }
     }
 
     #[test]
@@ -138,11 +139,29 @@ mod tests {
         assert_eq!((r["out"].as_str().map(str::trim), r["err"].as_str().map(str::trim), r["code"].as_i64()), (Some("out"), Some("err"), Some(3)), "{r}");
         let r = run(&msg(r#"echo "a b" & exit /b 4"#, "cmd"), "S");
         assert_eq!((r["out"].as_str().map(str::trim), r["code"].as_i64()), (Some("\"a b\""), Some(4)), "{r}");
+        // a quoted program path with spaces stays quoted (cmd /S /C): where.exe from such a folder finds cmd.exe
+        let d = std::env::temp_dir().join(format!("rhyper q {}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::copy(r"C:\Windows\System32\where.exe", d.join("where.exe")).unwrap();
+        let r = run(&msg(&format!(r#""{}" cmd.exe"#, d.join("where.exe").display()), "cmd"), "S");
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(r["code"].as_i64(), Some(0), "{r}");
+        assert!(r["out"].as_str().unwrap().to_ascii_lowercase().contains("cmd.exe"), "{r}");
+    }
+
+    #[test]
+    fn exec_is_killed_with_its_children_at_the_deadline() {
+        let t = std::time::Instant::now();
+        let mut m = msg("Write-Output before; Start-Process -NoNewWindow -Wait ping.exe '-n 60 127.0.0.1'", "");
+        m.t = 2;
+        let r = run(&m, "S");
+        assert!(t.elapsed().as_secs() < 15 && r["code"] == -1 && r["err"].as_str().unwrap().contains("killed after 2 s"), "{r}");
+        assert!(r["out"].as_str().unwrap().contains("before"), "{r}");
     }
 
     #[test]
     fn info_reports_host_details() {
-        let r = run(&Msg { n: 2, op: "info".into(), sh: String::new(), shell: String::new(), s: String::new() }, "S");
+        let r = run(&Msg { n: 2, op: "info".into(), sh: String::new(), shell: String::new(), s: String::new(), t: 0 }, "S");
         let v: Value = serde_json::from_str(r["out"].as_str().unwrap()).unwrap_or_else(|e| panic!("{e}: {r}"));
         assert!(v["os"].as_str().unwrap().contains("Windows") && !v["hostname"].as_str().unwrap().is_empty(), "{v}");
         assert!(v["uptime_s"].as_u64().unwrap() > 0 && v["mem_total_mb"].as_u64().unwrap() > 0 && v["ips"].is_array() && v["users"].is_array(), "{v}");
