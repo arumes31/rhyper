@@ -283,7 +283,20 @@ try {
     if ($Mode -eq 'setup' -and -not (Done-State 'ssh')) {
         Say 'phase=ssh'
         $c = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
-        if ($c.State -ne 'Installed') { Add-WindowsCapability -Online -Name $c.Name | Out-Null }
+        if ($c.State -ne 'Installed') {
+            # the capability comes from Windows Update and can hang for hours (seen on Windows 11 26H2): bounded, then Microsoft's Win32-OpenSSH MSI
+            $j = Start-Job { param($n) Add-WindowsCapability -Online -Name $n } -ArgumentList $c.Name
+            if (-not (Wait-Job $j -Timeout 900)) {
+                Stop-Job $j -ErrorAction SilentlyContinue
+                Say 'Add-WindowsCapability OpenSSH.Server timed out after 15 min; installing Win32-OpenSSH (github.com/PowerShell/Win32-OpenSSH)'
+                $rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'rhyper-setup' }
+                $u = ($rel.assets | Where-Object name -like 'OpenSSH-Win64-*.msi' | Select-Object -First 1).browser_download_url
+                $f = "$env:TEMP\OpenSSH-Win64.msi"; Invoke-WebRequest $u -OutFile $f -UseBasicParsing
+                if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Microsoft') { throw 'OpenSSH MSI is not signed by Microsoft' }
+                $p = Start-Process msiexec.exe "/i `"$f`" /qn /norestart" -Wait -PassThru
+                if ($p.ExitCode -notin 0, 3010) { throw "OpenSSH MSI exited $($p.ExitCode)" }
+            }
+        }
         Set-Service sshd -StartupType Automatic; Start-Service sshd
         Remove-NetFirewallRule -Name 'rhyper-ssh' -ErrorAction SilentlyContinue
         New-NetFirewallRule -Name 'rhyper-ssh' -DisplayName 'OpenSSH Server (rhyper)' -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow -Profile Any | Out-Null
@@ -332,12 +345,15 @@ try {
         }
         if (($Apps | Where-Object { $_ -notlike 'script:*' }) -and -not (& $wg)) {
             Say 'bootstrapping winget (Microsoft.WinGet.Client: App Installer, VCLibs, UI.Xaml)'
-            try {
+            # bounded: Repair-WinGetPackageManager was seen spinning for over an hour on Server 2022
+            $j = Start-Job {
                 Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
                 Set-PSRepository PSGallery -InstallationPolicy Trusted
                 Install-Module Microsoft.WinGet.Client -Force -Scope AllUsers
                 Repair-WinGetPackageManager -AllUsers -Latest -Force
-            } catch { Say "winget bootstrap failed: $($_.Exception.Message)" }
+            }
+            if (-not (Wait-Job $j -Timeout 600)) { Stop-Job $j -ErrorAction SilentlyContinue; Say 'winget bootstrap timed out after 10 min' }
+            else { try { Receive-Job $j -ErrorAction Stop | Out-Null } catch { Say "winget bootstrap failed: $($_.Exception.Message)" } }
             $env:Path += ";$env:LOCALAPPDATA\Microsoft\WindowsApps"
             # Server: App Installer may install without the alias; call it by path
             $p = Get-ChildItem "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1

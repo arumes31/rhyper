@@ -55,6 +55,25 @@ class Mcp:
         if r["exit_code"] != 0: raise RuntimeError(f"{vm}: exit {r['exit_code']}: {r['stderr'].strip()} {r['stdout'].strip()}")
         return r["stdout"].strip()
 
+    def admin(self, vm, script, timeout=1800):
+        """Run a script as LAB\\Administrator (a scheduled task with the password, so it has network credentials:
+        DFS and AD changes need a domain admin, which the agent's SYSTEM account is not). Task and files are removed after."""
+        import base64
+        body = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'\ntry {\n" + script + "\n} catch { 'TASK-FAILED: ' + $_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage }"
+        b = base64.b64encode(body.encode("utf-8")).decode()
+        pw = PW.replace("'", "''")
+        out = self.ps(vm, f"""$f = 'C:\\rhyper\\admin-task.ps1'; $o = "$f.out"; Remove-Item $o -ErrorAction SilentlyContinue
+[IO.File]::WriteAllText($f, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b}')))
+$a = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"& '$f' *> '$o'`""
+Register-ScheduledTask -TaskName rhyper-admin -Action $a -User '{ADMIN}' -Password '{pw}' -RunLevel Highest -Force | Out-Null
+Start-ScheduledTask rhyper-admin; Start-Sleep 3
+$end = (Get-Date).AddSeconds({timeout})
+while ((Get-ScheduledTask rhyper-admin).State -eq 'Running' -and (Get-Date) -lt $end) {{ Start-Sleep 3 }}
+Unregister-ScheduledTask rhyper-admin -Confirm:$false
+Get-Content $o -Raw -ErrorAction SilentlyContinue; Remove-Item $f, $o -ErrorAction SilentlyContinue""", timeout + 120)
+        if "TASK-FAILED" in out: raise RuntimeError(f"{vm} (as {ADMIN}): {out}")
+        return out
+
     def role(self, vm, role, **a):
         r = json.loads(self.tool("vm_windows_role", name=vm, role=role, **a))
         log(f"{vm} {role}: " + "; ".join(r["progress"][-4:]))
@@ -159,7 +178,7 @@ def dfs():
     parallel(["lab-fs1", "lab-fs2"], lambda m, n: (m.role(n, "features", names=feats), m.ps(n, DFS_SETUP)))
     m = Mcp()
     # domain namespace \\lab.rhyper.test\lab with a folder per share, targets on both file servers; DFS-R keeps them in sync
-    m.ps("lab-fs1", r"""
+    m.admin("lab-fs1", r"""
 New-Item -ItemType Directory -Force C:\DFSRoots\lab | Out-Null
 if (-not (Get-SmbShare lab -ErrorAction SilentlyContinue)) { New-SmbShare -Name lab -Path C:\DFSRoots\lab -ReadAccess Everyone | Out-Null }
 if (-not (Get-DfsnRoot -Path '\\lab.rhyper.test\lab' -ErrorAction SilentlyContinue)) { New-DfsnRoot -Path '\\lab.rhyper.test\lab' -TargetPath '\\LAB-FS1\lab' -Type DomainV2 | Out-Null }
