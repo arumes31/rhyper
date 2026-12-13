@@ -331,7 +331,9 @@ try {
             # links.fortinet.com/forticlient/win/vpnagent redirects here; Invoke-WebRequest fails on that redirect
             Invoke-WebRequest 'https://filestore.fortinet.com/forticlient/downloads/FortiClientVPNInstaller.exe' -OutFile $f -UseBasicParsing
             if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Fortinet') { throw 'installer is not signed by Fortinet' }
-            $p = Start-Process $f -ArgumentList '/quiet /norestart' -Wait -PassThru
+            # an online downloader: seen stalling for good mid-download on Windows 11, so bounded
+            $p = Start-Process $f -ArgumentList '/quiet /norestart' -PassThru
+            if (-not $p.WaitForExit(1800000)) { Stop-Process -Id $p.Id -Force; throw 'FortiClient VPN installer did not finish in 30 min (stalled download?)' }
             if ($p.ExitCode -notin 0, 3010) { throw "FortiClient VPN installer exited $($p.ExitCode)" }
         }
         'codex-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1'))) }
