@@ -308,3 +308,7 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 **Host settings**
 - [ ] Default VM/disk paths, NUMA spanning, live migration, storage migration,
       enhanced session policy, replication (Replica), keyboard / mouse release key
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE). Bundled noVNC (MPL-2.0, BSD) and xterm.js (MIT) keep their own licenses in `ui/src/vendor`.
