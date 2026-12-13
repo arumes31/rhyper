@@ -11,6 +11,7 @@ fn tools() -> Value {
     list.as_array_mut().unwrap().extend(crate::winrole::tools().as_array().unwrap().iter().cloned());
     list.as_array_mut().unwrap().extend(crate::screen::tools(&name).as_array().unwrap().iter().cloned());
     list.as_array_mut().unwrap().extend(crate::linux::tools(&name).as_array().unwrap().iter().cloned());
+    list.as_array_mut().unwrap().extend(crate::database::tools(&name).as_array().unwrap().iter().cloned());
     // vm_create takes every setting too
     let extra = settings_schema(&name);
     for t in list.as_array_mut().unwrap().iter_mut().filter(|t| t["name"] == "vm_create") {
@@ -310,6 +311,8 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         "vm_agent_install" => crate::agent_media::install(store, a),
         "vm_install_linux" => crate::linux::install(store, a),
         "vm_linux_apps" => crate::linux::apps(store, a),
+        "vm_database" => crate::database::call(store, a),
+        "vm_databases" => crate::database::list(store, a),
         "vm_guest_info" => {
             // Windows agents answer the info op with JSON; Linux agents refuse it, and get the shell script below
             match store.agent_call(&name()?, "info", "", "", std::time::Duration::from_secs(60)) {
@@ -427,7 +430,7 @@ fn check_keys(tool: &str, a: &Value) -> Result<(), String> {
 }
 
 /// Path arguments a remote client may give.
-const PATH_KEYS: [&str; 11] = ["disk", "kernel", "initrd", "iso", "image", "path", "source", "dest", "parent", "crash_dump_path", "ssh_key"];
+const PATH_KEYS: [&str; 12] = ["host_path", "disk", "kernel", "initrd", "iso", "image", "path", "source", "dest", "parent", "crash_dump_path", "ssh_key"];
 
 /// Folders a remote client's file paths must be in: the VM store, the vm_dir and disk_dir host settings and the
 /// remote_roots host setting, as canonical paths.

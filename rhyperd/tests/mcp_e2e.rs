@@ -87,7 +87,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "vm_windows_role", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_install_linux", "vm_linux_apps", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "windows_catalog", "vm_install_status", "vm_windows_role", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_install_linux", "vm_linux_apps", "vm_database", "vm_databases", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -293,6 +293,13 @@ fn manage_vms_on_another_node_over_tls() {
     let (t, err) = m.tool("vm_exec", n(json!({ "command": "echo from-node" })));
     assert!(!err && t.contains("from-node"), "{t}");
     assert!(m.tool("vm_serial", n(json!({ "lines": 400 }))).0.contains("Linux version"));
+    // database tools route to the node like other VM tools: detection runs in the node's VM (none there)
+    let (t, err) = m.tool("vm_databases", json!({ "node": "n1", "rescan": true }));
+    assert!(!err && serde_json::from_str::<Value>(&t).unwrap().as_array().is_some(), "{t}");
+    let (t, err) = m.tool("vm_database", n(json!({ "action": "detect" })));
+    assert!(!err && t.contains("\"databases\""), "{t}");
+    let (t, err) = m.tool("vm_database", n(json!({ "action": "download", "engine": "postgresql", "file": "x.dump", "host_path": r"C:\Windows\x.dump" })));
+    assert!(err && t.contains("outside the folders"), "host paths on a node follow its remote_roots: {t}");
     // screen tools forward too (a direct-boot VM has no display)
     assert!(m.tool("vm_screenshot", n(json!({}))).0.contains("no vnc_port"));
     let l: Value = serde_json::from_str(&m.tool("vm_list", json!({ "node": "n1" })).0).unwrap();
@@ -1446,4 +1453,170 @@ fn linux_iso_install_alpine() {
     let (t, err) = m.tool("vm_exec", json!({ "name": "alp", "command": "cat /etc/alpine-release; rc-service rhyper-agent status" }));
     assert!(!err && t.contains("started"), "{t}");
     assert!(!m.tool("vm_stop", json!({ "name": "alp" })).1);
+}
+
+/// A free TCP port on this host.
+fn free_port() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }
+
+/// One vm_database call; panics with the output unless it succeeds. Returns the result JSON.
+fn db(m: &mut Mcp, vm: &str, engine: &str, action: &str, extra: Value) -> Value {
+    let mut a = json!({ "name": vm, "engine": engine, "action": action });
+    a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let (t, err) = m.tool("vm_database", a);
+    assert!(!err, "{vm} {engine} {action}: {t}");
+    serde_json::from_str(&t).unwrap_or_else(|_| json!({ "output": t }))
+}
+
+/// An official client image on this host's Docker; returns its stdout.
+fn docker(args: &[&str]) -> String {
+    let o = Command::new("docker").args(["run", "--rm"]).args(args).output().expect("docker");
+    String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+}
+
+/// Databases in VMs, over MCP only, in a temp store: PostgreSQL, MariaDB, Redis and SQL Server Developer installed in
+/// one Ubuntu 24.04 VM and reached from this host through port forwards with Docker's official clients; management
+/// actions on PostgreSQL and SQL Server; imports (a PostgreSQL .sql into an existing server, a MariaDB .sql.gz, a SQL
+/// Server .bak into a new SQL Server in a second VM); and PostgreSQL and MariaDB installed by hand (apt, through
+/// vm_exec) detected and managed with no password. Long (about 30 minutes), needs Docker and the cloud image, so it runs
+/// only when asked: `cargo test --test mcp_e2e databases -- --ignored --nocapture`.
+/// RHYPER_LAB_IMAGE: the cloud image (default %TEMP%\rhyper-linux-guest\noble.img; skipped without it).
+#[test]
+#[ignore]
+fn databases() {
+    let img = std::env::var("RHYPER_LAB_IMAGE").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir().join(r"rhyper-linux-guest\noble.img"));
+    if !img.exists() { eprintln!("skipped: no cloud image at {}", img.display()); return; }
+    if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
+    if !Command::new("docker").arg("version").output().is_ok_and(|o| o.status.success()) { eprintln!("skipped: no Docker for the clients"); return; }
+    let tmp = std::env::temp_dir().join(format!("rhyperd-db-{}", std::process::id()));
+    let _guard = DaemonGuard(tmp.clone());
+    std::fs::create_dir_all(tmp.join("run")).unwrap();
+    std::fs::write(tmp.join("run").join("host_settings.json"), r#"{"reserve_mb":0}"#).unwrap();
+    let mut m = Mcp::start(&tmp);
+    let ports: Vec<(&str, u16, u16)> = [("postgresql", 5432), ("mariadb", 3306), ("redis", 6379), ("mssql", 1433)].into_iter().map(|(e, p)| (e, p, free_port())).collect();
+    let fw: Vec<String> = ports.iter().map(|(_, g, h)| format!("tcp::{h}-:{g}")).collect();
+    let mssql_port = free_port();
+    for (vm, fw) in [("db1", fw.clone()), ("db2", vec![format!("tcp::{mssql_port}-:1433")])] {
+        let (t, err) = m.tool("vm_install_linux", json!({ "name": vm, "image": img, "memory_mb": 4096, "cpus": 2, "disk_gb": 30, "password": "Vm-pass-1234", "network": true, "port_forwards": fw, "force": true }));
+        assert!(!err, "{t}");
+    }
+    for vm in ["db1", "db2"] {
+        until(&format!("{vm} ready"), 1200, || {
+            let s: Value = serde_json::from_str(&m.tool("vm_install_status", json!({ "name": vm })).0).unwrap();
+            assert!(s["phase"] != "failed" && s["phase"] != "stopped", "{s}");
+            s["phase"].as_str().unwrap().starts_with("ready").then_some(())
+        });
+    }
+
+    // refused before anything reaches the guest
+    let (t, err) = m.tool("vm_database", json!({ "name": "db1", "engine": "mssql", "action": "install", "password": "Ms-Pass-12345" }));
+    assert!(err && t.contains("accept_eula"), "{t}");
+    let (t, err) = m.tool("vm_database", json!({ "name": "db1", "engine": "postgresql", "action": "install", "password": "weak" }));
+    assert!(err && t.contains("8-128"), "{t}");
+
+    // install all four in db1; the password never comes back
+    let pw = "Db-Pass-12345";
+    for (engine, _, host) in &ports {
+        let mut a = json!({ "password": pw, "timeout_s": 3600 });
+        if *engine == "mssql" { a["accept_eula"] = json!(true); }
+        if *engine != "redis" { a["database"] = json!("appdb"); }
+        let r = db(&mut m, "db1", engine, "install", a);
+        println!("PROOF {engine} install: access {} | {}", r["access"], r["output"].as_str().unwrap_or("").lines().filter(|l| l.starts_with("health")).collect::<Vec<_>>().join(" "));
+        assert!(!r.to_string().contains(pw), "{engine}: the password is masked");
+        assert_eq!(r["host_forward"], format!("tcp::{host}-:{}", ports.iter().find(|p| p.0 == *engine).unwrap().1));
+    }
+    // idempotent: a second install finds it in place
+    assert!(db(&mut m, "db1", "postgresql", "install", json!({ "password": pw }))["output"].as_str().unwrap().contains("already installed"));
+
+    // from this host, through the port forwards, with the official clients
+    let hp = |e: &str| ports.iter().find(|p| p.0 == e).unwrap().2.to_string();
+    let pg = docker(&["-e", &format!("PGPASSWORD={pw}"), "postgres:17", "psql", "-h", "host.docker.internal", "-p", &hp("postgresql"), "-U", "rhyper_admin", "-d", "appdb", "-tAc", "SELECT 1"]);
+    let my = docker(&["-e", &format!("MYSQL_PWD={pw}"), "mariadb:11", "mariadb", "--skip-ssl", "-h", "host.docker.internal", "-P", &hp("mariadb"), "-u", "rhyper_admin", "-N", "-e", "SELECT 1"]);
+    let rd = docker(&["redis:8", "redis-cli", "-h", "host.docker.internal", "-p", &hp("redis"), "--user", "default", "-a", pw, "--no-auth-warning", "PING"]);
+    let ms = docker(&["mcr.microsoft.com/mssql-tools", "/opt/mssql-tools/bin/sqlcmd", "-S", &format!("host.docker.internal,{}", hp("mssql")), "-U", "sa", "-P", pw, "-h", "-1", "-Q", "SET NOCOUNT ON; SELECT 1"]);
+    println!("PROOF host clients: postgres {:?} mariadb {:?} redis {:?} sqlserver {:?}", pg.trim(), my.trim(), rd.trim(), ms.trim());
+    assert!(pg.trim().ends_with('1') && my.trim().ends_with('1') && rd.contains("PONG") && ms.trim().ends_with('1'), "host connectivity");
+    let noauth = docker(&["redis:8", "redis-cli", "-h", "host.docker.internal", "-p", &hp("redis"), "GET", "x"]);
+    assert!(noauth.contains("NOAUTH"), "Redis refuses anonymous clients: {noauth}");
+
+    // the list sees all four
+    let l: Value = serde_json::from_str(&m.tool("vm_databases", json!({ "name": "db1", "rescan": true })).0).unwrap();
+    println!("PROOF vm_databases db1: {l}");
+    for e in ["postgresql", "mariadb", "redis", "mssql"] { assert!(l.as_array().unwrap().iter().any(|d| d["engine"] == e && d["healthy"] == true), "{e} listed"); }
+
+    // management: PostgreSQL and SQL Server
+    for (engine, user, upw) in [("postgresql", "clerk", "Shop-pw-1234"), ("mssql", "clerk", "Shop-Pw-98765")] {
+        db(&mut m, "db1", engine, "create_user", json!({ "user": user, "password": upw }));
+        db(&mut m, "db1", engine, "create_database", json!({ "database": "shop" }));
+        db(&mut m, "db1", engine, "query", json!({ "database": "shop", "write": true, "sql": "CREATE TABLE items (id int, name varchar(20)); INSERT INTO items VALUES (1, 'a'), (2, 'b');" }));
+        let (t, err) = m.tool("vm_database", json!({ "name": "db1", "engine": engine, "action": "query", "database": "shop", "sql": "INSERT INTO items VALUES (3, 'c')" }));
+        let n = db(&mut m, "db1", engine, "query", json!({ "database": "shop", "sql": "SELECT COUNT(*) FROM items" }));
+        assert!(n["output"].as_str().unwrap().lines().any(|l| l.trim() == "2"), "read-only query refused the insert ({err}: {t}): {n}");
+        db(&mut m, "db1", engine, "grant", json!({ "database": "shop", "user": user, "privileges": "read" }));
+        let us = db(&mut m, "db1", engine, "users", json!({}));
+        assert!(us["users"].as_array().unwrap().iter().any(|u| u["name"] == user), "{us}");
+        let ds = db(&mut m, "db1", engine, "databases", json!({}));
+        assert!(ds["databases"].as_array().unwrap().iter().any(|d| d["name"] == "shop"), "{ds}");
+        db(&mut m, "db1", engine, "set_password", json!({ "user": user, "password": format!("{upw}x") }));
+        db(&mut m, "db1", engine, "revoke", json!({ "database": "shop", "user": user }));
+        assert!(db(&mut m, "db1", engine, "service", json!({ "op": "restart" }))["output"].as_str().unwrap().contains("active"));
+        until(&format!("{engine} back"), 120, || (!m.tool("vm_database", json!({ "name": "db1", "engine": engine, "action": "health" })).1).then_some(()));
+        assert!(!db(&mut m, "db1", engine, "logs", json!({ "lines": 5 }))["output"].as_str().unwrap().is_empty());
+        let f = if engine == "mssql" { "shop.bak" } else { "shop.dump" };
+        db(&mut m, "db1", engine, "backup", json!({ "database": "shop", "file": f }));
+        let bs = db(&mut m, "db1", engine, "backups", json!({}));
+        assert!(bs["backups"].as_array().unwrap().iter().any(|b| b["file"] == f), "{bs}");
+        let (t, err) = m.tool("vm_database", json!({ "name": "db1", "engine": engine, "action": "drop_database", "database": "shop" }));
+        assert!(err && t.contains("confirm"), "{t}");
+        db(&mut m, "db1", engine, "drop_user", json!({ "user": user, "confirm": true }));
+        println!("PROOF {engine} management: users, databases, read-only query, grant/revoke, backup {f}, restart, logs");
+    }
+
+    // imports. PostgreSQL: a plain .sql made here, from the host, into the existing server
+    let dir = tmp.join("files");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sql = dir.join("crm.sql");
+    std::fs::write(&sql, "CREATE TABLE customers (id int PRIMARY KEY, name text);\nINSERT INTO customers VALUES (1, 'Ada'), (2, 'Linus'), (3, 'Grace');\n").unwrap();
+    let r = db(&mut m, "db1", "postgresql", "import", json!({ "database": "crm", "host_path": sql, "wait": true }));
+    println!("PROOF postgresql .sql import: {} {}", r["format"], r["verify"]);
+    assert_eq!(r["verify"][0], "1 tables, 3 rows");
+    let (t, err) = m.tool("vm_database", json!({ "name": "db1", "engine": "postgresql", "action": "import", "database": "crm", "file": "crm.sql", "wait": true }));
+    assert!(err && t.contains("replace"), "an existing database is not overwritten: {t}");
+    db(&mut m, "db1", "postgresql", "import", json!({ "database": "crm", "file": "crm.sql", "replace": true, "confirm": true, "wait": true }));
+    // MariaDB: the same rows as .sql.gz (gzipped here with .NET)
+    let gz = dir.join("crm.sql.gz");
+    std::fs::write(dir.join("my.sql"), "CREATE TABLE customers (id int PRIMARY KEY, name varchar(20));\nINSERT INTO customers VALUES (1, 'Ada'), (2, 'Linus'), (3, 'Grace'), (4, 'Ken');\n").unwrap();
+    let ps = format!("$i = [IO.File]::OpenRead('{}'); $o = [IO.File]::Create('{}'); $z = New-Object IO.Compression.GZipStream($o, [IO.Compression.CompressionMode]::Compress); $i.CopyTo($z); $z.Close(); $i.Close()", dir.join("my.sql").display(), gz.display());
+    assert!(Command::new("powershell").args(["-NoProfile", "-Command", &ps]).status().unwrap().success());
+    let r = db(&mut m, "db1", "mariadb", "import", json!({ "database": "crm", "host_path": gz, "wait": true }));
+    println!("PROOF mariadb .sql.gz import: {} {}", r["format"], r["verify"]);
+    assert_eq!((r["format"].as_str(), r["verify"][0].as_str()), (Some("sql.gz"), Some("1 tables, 4 rows")));
+    // SQL Server: a .bak of a database here, into a new SQL Server in db2 (installed first), with MOVE
+    db(&mut m, "db1", "mssql", "create_database", json!({ "database": "parts" }));
+    db(&mut m, "db1", "mssql", "query", json!({ "database": "parts", "write": true, "sql": "CREATE TABLE parts (id int, name nvarchar(20)); INSERT INTO parts VALUES (1, N'bolt'), (2, N'nut'), (3, N'gear'), (4, N'cog'), (5, N'pin');" }));
+    db(&mut m, "db1", "mssql", "backup", json!({ "database": "parts", "file": "parts.bak" }));
+    let bak = dir.join("parts.bak");
+    db(&mut m, "db1", "mssql", "download", json!({ "file": "parts.bak", "host_path": bak }));
+    db(&mut m, "db2", "mssql", "install", json!({ "password": pw, "accept_eula": true }));
+    let r = db(&mut m, "db2", "mssql", "import", json!({ "database": "parts_copy", "host_path": bak, "wait": true }));
+    println!("PROOF mssql .bak import into a new server: {} {}", r["format"], r["verify"]);
+    assert_eq!((r["format"].as_str(), r["verify"][0].as_str()), (Some("bak"), Some("1 tables, 5 rows")));
+    let ms2 = docker(&["mcr.microsoft.com/mssql-tools", "/opt/mssql-tools/bin/sqlcmd", "-S", &format!("host.docker.internal,{mssql_port}"), "-U", "sa", "-P", pw, "-h", "-1", "-d", "parts_copy", "-Q", "SET NOCOUNT ON; SELECT COUNT(*) FROM parts"]);
+    assert_eq!(ms2.trim(), "5", "the import from the host: {ms2}");
+
+    // installed by hand, not by rhyper: detected and managed with no password
+    exec(&mut m, "db2", "export DEBIAN_FRONTEND=noninteractive; apt-get -q -o DPkg::Lock::Timeout=600 install -y postgresql mariadb-server >/dev/null && echo ok");
+    let l: Value = serde_json::from_str(&m.tool("vm_databases", json!({ "name": "db2", "rescan": true })).0).unwrap();
+    println!("PROOF vm_databases db2 (manual installs): {l}");
+    for e in ["postgresql", "mariadb", "mssql"] { assert!(l.as_array().unwrap().iter().any(|d| d["engine"] == e), "{e} detected"); }
+    for e in ["postgresql", "mariadb"] {
+        let r = db(&mut m, "db2", e, "create_database", json!({ "database": "found" }));
+        println!("PROOF {e} by hand: {}", r["access"]);
+        assert!(r["access"][0].as_str().unwrap().starts_with("rhyper admin access:"));
+        let ds = db(&mut m, "db2", e, "databases", json!({}));
+        assert!(ds["databases"].as_array().unwrap().iter().any(|d| d["name"] == "found"), "{ds}");
+    }
+    // a server-to-server copy between the VMs on this host
+    let r = db(&mut m, "db1", "mssql", "copy", json!({ "database": "parts", "target_vm": "db2", "target_database": "parts2", "wait": true }));
+    println!("PROOF mssql copy db1 -> db2: {}", r["verify"]);
+    assert_eq!(r["verify"][0], "1 tables, 5 rows");
 }
