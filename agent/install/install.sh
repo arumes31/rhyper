@@ -31,6 +31,8 @@ elif command -v rc-update >/dev/null; then
   chmod 0755 /usr/local/bin/rhyper-agent
   cp "$d/rhyper-agent.openrc" /etc/init.d/rhyper-agent
   chmod 0755 /etc/init.d/rhyper-agent
+  # the agent owns COM2: Alpine's inittab runs a getty on ttyS1 that would steal it
+  [ -f /etc/inittab ] && sed -i '/^ttyS1::/s/^/#/' /etc/inittab
   rc-update add rhyper-agent default
   # started only on a booted system, not from an installer's chroot
   [ -f /run/openrc/softlevel ] && rc-service rhyper-agent start || true

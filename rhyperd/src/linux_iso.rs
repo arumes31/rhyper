@@ -232,7 +232,8 @@ fn drive_grub(port: u16, lines: &[&str], deadline: Instant) -> Result<(), String
     c.tap('c' as u32)?;
     std::thread::sleep(Duration::from_secs(1));
     for l in lines {
-        for ch in l.chars() { c.tap(ch as u32)?; }
+        // BIOS GRUB reads a PS/2 keyboard that drops keys sent 10 ms apart: pace them
+        for ch in l.chars() { c.tap(ch as u32)?; std::thread::sleep(Duration::from_millis(60)); }
         c.tap(0xff0d)?;
         std::thread::sleep(Duration::from_millis(700));
     }
@@ -256,7 +257,7 @@ fn drive_alpine(port: u16, deadline: Instant) -> Result<(), String> {
         if start.elapsed() > Duration::from_secs(20) && since.elapsed() > Duration::from_secs(8) && last.iter().any(|&p| p != 0) { break; }
     }
     for t in [ALPINE_LOGIN, ALPINE_RUN] {
-        for ch in t.chars() { c.tap(if ch == '\n' { 0xff0d } else { ch as u32 })?; }
+        for ch in t.chars() { c.tap(if ch == '\n' { 0xff0d } else { ch as u32 })?; std::thread::sleep(Duration::from_millis(60)); }
         std::thread::sleep(Duration::from_secs(3));
     }
     Ok(())
