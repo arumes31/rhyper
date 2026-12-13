@@ -456,18 +456,21 @@ fn copy_db(store: &Store, vm: &str, a: &Value) -> Result<Value, String> {
     r.map(|mut v| { v["source"] = json!(format!("{vm}/{}", a.get("database").and_then(Value::as_str).unwrap_or(""))); v })
 }
 
-/// download and upload never touch the VM store (vm.json, agent and database keys): a host_path there is refused,
+/// download and upload never touch the VM store or vm_dir (vm.json, agent and database keys): a host_path there is refused,
 /// with links resolved, for every client.
-fn outside_store(store: &Store, host: &str) -> Result<(), String> {
+fn outside_store(store: &Store, host: &str) -> Result<(), String> { outside_roots(host, &store.roots()) }
+
+fn outside_roots(host: &str, roots: &[std::path::PathBuf]) -> Result<(), String> {
     let p = std::path::Path::new(host);
     let canon = std::fs::canonicalize(p).or_else(|_| p.parent().filter(|d| !d.as_os_str().is_empty()).map(std::fs::canonicalize)
         .unwrap_or_else(|| std::env::current_dir()).map(|d| d.join(p.file_name().unwrap_or_default())));
-    let root = std::fs::canonicalize(&store.root).unwrap_or_else(|_| store.root.clone());
-    match canon {
-        Ok(c) if !c.starts_with(&root) => Ok(()),
-        Ok(_) => Err(format!("{host}: download and upload do not use the VM store ({}); pick another folder", store.root.display())),
-        Err(e) => Err(format!("{host}: {e}")),
+    let c = canon.map_err(|e| format!("{host}: {e}"))?;
+    // every folder VMs live in: the store and the vm_dir host setting
+    for r in roots {
+        let r = std::fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+        if c.starts_with(&r) { return Err(format!("{host}: download and upload do not use the VM store or vm_dir ({}); pick another folder", r.display())); }
     }
+    Ok(())
 }
 
 /// Max bytes download and upload move (base64 through the agent).
@@ -656,6 +659,15 @@ mod tests {
         std::fs::create_dir_all(base.join("out")).unwrap();
         assert!(outside_store(&store, &sneaky.display().to_string()).is_err());
         assert!(outside_store(&store, &base.join("out").join("db.bak").display().to_string()).is_ok());
+        // VMs in the vm_dir host setting (Store::roots) are refused too
+        let vmdir = base.join("vmdir");
+        std::fs::create_dir_all(vmdir.join("vm2")).unwrap();
+        std::fs::write(vmdir.join("vm2").join("vm.json"), "{}").unwrap();
+        let roots = [root.clone(), vmdir.clone()];
+        for p in [vmdir.join("vm2").join("vm.json"), vmdir.join("vm2").join("agent.key"), root.join("v1").join("vm.json")] {
+            assert!(outside_roots(&p.display().to_string(), &roots).unwrap_err().contains("vm_dir"), "{}", p.display());
+        }
+        assert!(outside_roots(&base.join("out").join("db.bak").display().to_string(), &roots).is_ok());
         // download refuses before it talks to any guest
         let e = copy(&store, "v1", &json!({ "action": "download", "engine": "postgresql", "file": "x.dump", "host_path": root.join("v1").join("vm.json").display().to_string() }));
         assert!(e.is_err());

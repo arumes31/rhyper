@@ -94,7 +94,16 @@ e_grant() {
 }
 e_revoke() { my_ -e "REVOKE ALL PRIVILEGES ON $Q$DB$Q.* FROM '$U'@'%'" && echo "revoked $U on $DB"; }
 e_backup() { f=$(backup_path .sql); d=$(command -v mariadb-dump || command -v mysqldump); $d --protocol=socket -uroot --single-transaction --routines "$DB" > "$f" && echo "$f"; }
-e_restore() { my_ -e "CREATE DATABASE IF NOT EXISTS $Q$DB$Q" && my_ "$DB" < "$BK/$FILE" && echo "restored $FILE into $DB"; }
+# SQL from a file (restore, import) runs as root: refuse client commands that run a shell or write files, and turn
+# off system where the client can
+my_file() {
+  t=$(mktemp); cat > "$t"
+  # \! and \T case-sensitive (dumps hold \t escapes; a dumped backslash is \\)
+  if grep -Eq '(^|[^\\])\\[!T]' "$t" || grep -Eiq '^[[:space:]]*(system|tee|pager|edit)([[:space:]]|$)' "$t"; then rm -f "$t"; die "the file holds mysql client commands (system, \\!, tee, \\T) that run programs or write files in the guest"; fi
+  sc=; $(cli) --help 2>/dev/null | grep -q -- '--system-command' && sc=--skip-system-command
+  my_ $sc "$@" < "$t"; rc=$?; rm -f "$t"; return $rc
+}
+e_restore() { my_ -e "CREATE DATABASE IF NOT EXISTS $Q$DB$Q" && my_file "$DB" < "$BK/$FILE" && echo "restored $FILE into $DB"; }
 e_query() {
   o=$(mktemp); ro="SET SESSION TRANSACTION READ ONLY;"; [ "$WRITE" = 1 ] && ro=
   # system / \! run a shell, tee / \T write files, source / \. read them, pager / edit run programs
@@ -110,7 +119,7 @@ e_db_exists() { [ -n "$(my_ -N -e "SHOW DATABASES LIKE '$DB'")" ]; }
 e_import() {
   [ "$REPLACE" = 1 ] && my_ -e "DROP DATABASE IF EXISTS $Q$DB$Q"
   my_ -e "CREATE DATABASE $Q$DB$Q" || return 1
-  case "$FMT" in sql|sql.gz|sql.zip) cat_src | my_ "$DB" || return 1 ;; *) die "MariaDB imports .sql, .sql.gz or .zip, not $FMT" ;; esac
+  case "$FMT" in sql|sql.gz|sql.zip) cat_src | my_file "$DB" || return 1 ;; *) die "MariaDB imports .sql, .sql.gz or .zip, not $FMT" ;; esac
   [ -z "$U" ] || my_ -e "GRANT ALL PRIVILEGES ON $Q$DB$Q.* TO '$U'@'%'"
   echo "imported $FILE ($FMT) into $DB"
 }

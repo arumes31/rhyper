@@ -102,6 +102,8 @@ e_query() {
   o=$(mktemp); ro="-c default_transaction_read_only=on"; [ "$WRITE" = 1 ] && ro=
   # -c sends the text to the server as is: psql meta-commands (\! runs a shell) are not interpreted
   no_client_cmds '^[[:space:]]*\\' 'psql backslash'
+  # COPY ... TO/FROM PROGRAM runs a shell as postgres: only with write
+  [ "$WRITE" = 1 ] || ! query_text | grep -Eiq '(^|[^[:alnum:]_])program([^[:alnum:]_]|$)' || die "query: COPY ... PROGRAM runs a program in the guest: give write: true"
   runuser -u postgres -- env PGOPTIONS="$ro" psql -X -v ON_ERROR_STOP=1 -p "$CP" -d "${DB:-postgres}" -A -F'	' --pset footer=off -c "$(query_text)" > "$o" 2>&1; rc=$?
   cap "$o"; rm -f "$o"; return $rc
 }
@@ -114,7 +116,12 @@ e_import() {
   psql_ -c "CREATE DATABASE \"$DB\"${U:+ OWNER \"$U\"}" || return 1
   case "$FMT" in
     custom|tar) runuser -u postgres -- pg_restore -p "$CP" --no-owner ${U:+--role="$U"} -d "$DB" < "$BK/$FILE" || return 1 ;;
-    sql|sql.gz|sql.zip) cat_src | runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -p "$CP" -d "$DB" >/dev/null || return 1 ;;
+    sql|sql.gz|sql.zip)
+      # psql meta-commands that run programs or touch files (\! \o \w \copy \i ...) are refused; pg_dump's own
+      # (\connect, \restrict, \. after COPY data) pass. COPY data escapes a backslash as \\, so it does not match.
+      t=$(mktemp); chmod 644 "$t"; cat_src > "$t"
+      if grep -Eq '(^|[^\\])\\(!|o|out|w|write|g|gx|copy|i|ir|include|include_relative|setenv|e|edit|ef|ev|lo_export|lo_import)([[:space:]]|$)' "$t"; then rm -f "$t"; die "the file holds psql meta-commands (\\!, \\o, \\copy, \\i ...) that run programs or touch files in the guest"; fi
+      runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -p "$CP" -d "$DB" < "$t" >/dev/null; rc=$?; rm -f "$t"; [ $rc -eq 0 ] || return 1 ;;
     *) die "PostgreSQL imports .sql (also .gz/.zip) and pg_dump custom or tar archives, not $FMT" ;;
   esac
   [ -z "$U" ] || psql_ -d "$DB" -c "GRANT ALL ON SCHEMA public TO \"$U\"; GRANT ALL ON ALL TABLES IN SCHEMA public TO \"$U\"; GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO \"$U\""

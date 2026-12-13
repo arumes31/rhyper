@@ -72,10 +72,10 @@ login, SYSTEM's sysadmin membership) and deletes the sealed secret.
 | `databases`, `create_database`, `drop_database` | Redis: the numbered databases (`db0`...), drop flushes one. Drop needs `confirm: true` |
 | `users`, `create_user`, `set_password`, `drop_user`, `grant`, `revoke` | `privileges`: read, write or all on `database` |
 | `backup`, `backups`, `restore` | files in the guest: `/var/backups/rhyper/<engine>`, `/var/opt/mssql/backup`, `C:\rhyper\db-backups`. Restore needs `confirm: true` |
-| `download`, `upload` | a backup file to or from the host (`host_path`, up to 24 MB through the agent). Never a path in the VM store; download only creates a new file |
+| `download`, `upload` | a backup file to or from the host (`host_path`, up to 24 MB through the agent). Never a path in the VM store or the `vm_dir` host setting; download only creates a new file |
 | `import` | from a guest file, a host file (`host_path`) or a URL; see below. Background job: `import_status` |
 | `copy` | backup here, import into `target_vm` (same host) as `target_database` |
-| `query` | `sql` (Redis: commands one per line), `max_rows`; read-only unless `write: true` (a read-only transaction or a rolled-back one: a guard against mistakes, not a security boundary). SQL only: client commands that run programs or touch files are refused (psql `\` meta-commands, mysql `system`/`\!`/`tee`/`source`/`pager`, sqlcmd `!!` and `:` commands) |
+| `query` | `sql` (Redis: commands one per line), `max_rows`; read-only unless `write: true` (a read-only transaction or a rolled-back one: a guard against mistakes, not a security boundary). SQL only: client commands that run programs or touch files are refused (psql `\` meta-commands, mysql `system`/`\!`/`tee`/`source`/`pager`, sqlcmd `!!` and `:` commands; sqlcmd runs with `-X -x`, so `$(...)` variables are not substituted). PostgreSQL `COPY ... PROGRAM` runs a program and needs `write: true` |
 | `config` | `port`, `listen`, `memory_mb`; `forward: add/remove` with `host_port` changes the VM's port forward (VM stopped) |
 | `logs` | the engine log's tail (`lines`) |
 | `upgrade` | the newest packages of the installed major version (Linux) |
@@ -92,7 +92,7 @@ login, SYSTEM's sysadmin membership) and deletes the sealed secret.
 
 `.gz` and `.zip` are unpacked. The format comes from the file name and its first bytes. The target database is
 created; an existing one is refused unless `replace: true` and `confirm: true`. `user` becomes its owner or gets
-full rights. Afterwards rhyper verifies: tables and rows (PostgreSQL, MariaDB, SQL Server) or `DBSIZE` (Redis).
+full rights. A `.sql` file runs SQL only: client commands that run programs or write files (psql `\!`, `\o`, `\copy`, `\i`; mysql `system`, `\!`, `tee`; sqlcmd `!!`, `:r`, `:out`) are refused, MariaDB runs it with `--skip-system-command` where the client has it and sqlcmd with `-X -x`. Afterwards rhyper verifies: tables and rows (PostgreSQL, MariaDB, SQL Server) or `DBSIZE` (Redis).
 pg_dump archives restore into the same or a newer PostgreSQL major only.
 
 ## Port forwards

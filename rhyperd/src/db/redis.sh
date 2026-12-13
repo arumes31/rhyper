@@ -60,12 +60,13 @@ e_configure() {
 e_user_set() {
   [ -n "$U" ] && [ -n "$P" ] || die "user and password are needed"
   login || return 1
-  if [ "$U" = default ]; then Rin "ACL SETUSER default on resetpass >$P ~* &* +@all" >/dev/null
+  e="ACL SETUSER for $U failed"
+  if [ "$U" = default ]; then Rin "ACL SETUSER default on resetpass >$P ~* &* +@all" | grep -qx OK || die "$e"
   elif [ "$1" = admin ]; then
-    Rin "ACL SETUSER $U on resetpass >$P ~* &* +@all" >/dev/null
+    Rin "ACL SETUSER $U on resetpass >$P ~* &* +@all" | grep -qx OK || die "$e"
     # no anonymous logins: the default user gets the same password (requirepass)
-    Rin "ACL SETUSER default on resetpass >$P" >/dev/null
-  else Rin "ACL SETUSER $U on resetpass >$P" >/dev/null; fi
+    Rin "ACL SETUSER default on resetpass >$P" | grep -qx OK || die "ACL SETUSER for default failed"
+  else Rin "ACL SETUSER $U on resetpass >$P" | grep -qx OK || die "$e"; fi
   save; echo "user $U set"
 }
 e_health() {
@@ -116,7 +117,8 @@ e_uninstall() { need_apt; systemctl stop "$UNIT"; apt_get remove -y redis redis-
 e_db_exists() { [ "$(R -n "$(n=${DB#db}; echo ${n:-0})" DBSIZE)" -gt 0 ] 2>/dev/null; }
 e_import() {
   case "$FMT" in
-    rdb) # a snapshot replaces every numbered database, not only the target
+    rdb) # a snapshot replaces every numbered database, not only the target; no answer must not pass as "empty"
+      R INFO keyspace | grep -q '^# Keyspace' || die "cannot read Redis's keyspace (INFO keyspace failed)"
       [ "$REPLACE" = 1 ] || ! R INFO keyspace | grep -q '^db' || die "an RDB snapshot replaces every Redis database and some hold keys: give replace: true and confirm: true"
       e_restore || return 1; sleep 1 ;;
     aof|aof.gz) [ "$REPLACE" = 1 ] && R -n "$(n=${DB#db}; echo ${n:-0})" FLUSHDB >/dev/null

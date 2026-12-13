@@ -105,7 +105,7 @@ e_query() {
   o=$(mktemp); q=$(mktemp)
   # read-only: run it in a transaction that is rolled back
   { [ "$WRITE" = 1 ] || echo "SET XACT_ABORT ON; BEGIN TRANSACTION;"; query_text; echo; [ "$WRITE" = 1 ] || echo "IF @@TRANCOUNT > 0 ROLLBACK;"; } > "$q"
-  sq -X -d "${DB:-master}" -W -s '	' -i "$q" > "$o" 2>&1; rc=$?
+  sq -X -x -d "${DB:-master}" -W -s '	' -i "$q" > "$o" 2>&1; rc=$?
   cap "$o"; rm -f "$o" "$q"; return $rc
 }
 e_logs() {
@@ -130,7 +130,10 @@ e_import() {
     sql|sql.gz|sql.zip)
       [ "$REPLACE" = 1 ] && e_db_drop >/dev/null
       sqt "CREATE DATABASE [$DB]" >/dev/null || return 1
-      t=$(mktemp); cat_src > "$t"; sq -d "$DB" -i "$t" >/dev/null; rc=$?; rm -f "$t"; [ $rc -eq 0 ] || return 1 ;;
+      # -X: no !! (shell) or :ED; -x: no $(var) substitution (it would reach SQLCMDPASSWORD); : commands refused
+      t=$(mktemp); cat_src > "$t"
+      if grep -Eq '^[[:space:]]*(!!|:)' "$t"; then rm -f "$t"; die "the file holds sqlcmd commands (!!, :r, :out ...) that run programs or touch files in the guest"; fi
+      sq -X -x -d "$DB" -i "$t" >/dev/null; rc=$?; rm -f "$t"; [ $rc -eq 0 ] || return 1 ;;
     *) die "SQL Server imports a .bak or a .sql script, not $FMT (.bacpac needs sqlpackage)" ;;
   esac
   [ -z "$U" ] || [ "$U" = sa ] || sqt "USE [$DB]; IF USER_ID('$U') IS NULL CREATE USER [$U] FOR LOGIN [$U]; ALTER ROLE db_owner ADD MEMBER [$U];" >/dev/null
