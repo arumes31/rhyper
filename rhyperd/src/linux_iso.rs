@@ -362,7 +362,9 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         // a placeholder until the VM exists: create checks drive paths, and the seed needs the key create makes
         std::fs::write(&seed, b"").map_err(|e| e.to_string())?;
         settings.drives.push(Drive { path: iso.clone(), dvd: true, read_only: true, ..Default::default() });
-        settings.drives.push(Drive { path: seed.display().to_string(), dvd: true, read_only: true, ..Default::default() });
+        // d-i's apt-cdrom scans every CD drive and waits for "the next disc" when the seed has no packages; a disk it skips
+        let seed_dvd = !matches!(d, Distro::Debian | Distro::Kali);
+        settings.drives.push(Drive { path: seed.display().to_string(), dvd: seed_dvd, read_only: true, ..Default::default() });
         settings.notes = format!("unattended {d:?} install from {iso} (vm_install_linux)");
         let vm = VmConfig { name: name.clone(), cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 4096) as u32, disk: Some(disk), agent: true, settings, ..Default::default() };
         vm.settings.validate(false)?;
