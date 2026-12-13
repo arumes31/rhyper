@@ -26,11 +26,17 @@ function Invoke-Step([string]$what, [scriptblock]$cmd) { Write-Host "== $what"; 
 
 # 0. the patched openvmm tree: a worktree of -OpenVmm with the nested patch, never -OpenVmm itself
 $patch = Join-Path $repo 'scripts\openvmm-nested.patch'
+# absolute: git -C resolves a relative path from -OpenVmm, not from here
+$NestedOpenVmm = [IO.Path]::GetFullPath($NestedOpenVmm)
 if (-not (Test-Path $NestedOpenVmm)) {
   Invoke-Step 'openvmm-nested worktree' { git -C $OpenVmm worktree add --detach $NestedOpenVmm HEAD }
 }
+# an expected failure (patch not applied yet): Windows PowerShell 5.1 would stop on its stderr under 'Stop'
+$ErrorActionPreference = 'Continue'
 git -C $NestedOpenVmm apply --reverse --check $patch 2>$null
-if ($LASTEXITCODE) {   # not applied yet
+$notApplied = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($notApplied) {
   Invoke-Step 'apply openvmm-nested.patch' { git -C $NestedOpenVmm apply $patch }
 }
 # .packages (protoc, firmware) is not in git: share -OpenVmm's
@@ -48,9 +54,9 @@ if (-not $DebugOpenVmm) {
   # from the OpenVMM tree: its .cargo\config.toml and toolchain apply by working directory
   Push-Location $NestedOpenVmm
   # OpenVMM has no rust-toolchain.toml: without this, rustup's global default (possibly windows-gnu) builds it, and
-  # OpenSSL then fails to configure for mingw64. Per process only; the global default is left alone
-  $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
-  try { Invoke-Step 'openvmm, nested patch (release)' { cargo build --release -p openvmm --features tpm } } finally { Pop-Location; Remove-Item Env:RUSTUP_TOOLCHAIN }
+  # OpenSSL then fails to configure for mingw64. The global rustup default is left alone
+  # a +toolchain argument: the environment (and any RUSTUP_TOOLCHAIN the caller set) stays as it is
+  try { Invoke-Step 'openvmm, nested patch (release)' { cargo +stable-x86_64-pc-windows-msvc build --release -p openvmm --features tpm } } finally { Pop-Location }
   $env:CARGO_TARGET_DIR = $target
 }
 $agent = Join-Path $repo 'agent\target\release\rhyper-agent'   # built in Docker (CONTRIBUTING.md)
