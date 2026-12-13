@@ -440,7 +440,8 @@ def check():
 
 # RDS farm (opt-in stage "rds"): broker + RD Web + licensing, gateway, two session hosts
 RDS = {"rds-cb": (112, ISO, 5981), "rds-gw": (113, ISO, 5982), "rds-sh1": (114, ISO, 5983), "rds-sh2": (115, ISO, 5984)}
-RDS_DEPLOY = r"""Import-Module RemoteDesktop
+RDS_DEPLOY = r"""if (-not (Get-Module -ListAvailable RemoteDesktop)) { Install-WindowsFeature RSAT-RDS-Tools | Out-Null }
+Import-Module RemoteDesktop
 $cb = 'rds-cb.__D__'; $sh = 'rds-sh1.__D__', 'rds-sh2.__D__'
 if (-not (Get-RDServer -ConnectionBroker $cb -ErrorAction SilentlyContinue)) { New-RDSessionDeployment -ConnectionBroker $cb -WebAccessServer $cb -SessionHost $sh }
 $s = Get-RDServer -ConnectionBroker $cb

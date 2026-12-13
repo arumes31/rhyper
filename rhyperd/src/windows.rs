@@ -557,7 +557,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     o.edition = pick_edition(&names, &o.edition)?;
     let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
     // a free port by default (as vm_install_linux): a fixed default made a second install at the same time fail
-    let vnc = match a.get("vnc_port").and_then(Value::as_u64) { Some(p) => u16::try_from(p).map_err(|_| "vnc_port must be 1024-65535")?, None => crate::agent::free_port()? };
+    let mut vnc = match a.get("vnc_port").and_then(Value::as_u64) { Some(p) => u16::try_from(p).map_err(|_| "vnc_port must be 1024-65535")?, None => crate::agent::free_port()? };
     let dir = store.vm_dir(&name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = (|| {
@@ -585,7 +585,17 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
     if a.get("start").and_then(Value::as_bool).unwrap_or(true) {
-        let pid = store.start(&name, a.get("force").and_then(Value::as_bool).unwrap_or(false)).inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
+        let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let mut started = store.start(&name, force);
+        // a picked port can be taken between free_port and start (another install): pick again once
+        if a.get("vnc_port").is_none() && started.as_ref().is_err_and(|e| e.contains("vnc_port")) {
+            let mut vm = store.load(&name)?;
+            vnc = crate::agent::free_port()?;
+            vm.settings.vnc_port = Some(vnc);
+            store.save(&vm)?;
+            started = store.start(&name, force);
+        }
+        let pid = started.inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
         tap_keys(vnc);
         msg += &format!("; started (openvmm pid {pid}), VNC on 127.0.0.1:{vnc}; follow it with vm_install_status");
     }
