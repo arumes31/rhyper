@@ -24,6 +24,11 @@ fn main() {
             if dirs.is_empty() { eprintln!("usage: rhyperd migrate-store DIR..."); std::process::exit(2) }
             for d in dirs {
                 match rhyperd::secret::reseal_store(d.as_ref()) { Ok(n) => println!("{d}: {n} agent key(s) sealed for the service"), Err(e) => { eprintln!("{e}"); std::process::exit(1) } }
+                // install media made private by a user-mode daemon (seeds, answer ISOs): the service must read it too
+                // /C goes on past files we may not change (e.g. owned by the service, which can read them anyway)
+                let ok = std::process::Command::new(rhyperd::system32("icacls.exe")).args([d.as_str(), "/grant", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C", "/Q"])
+                    .status().is_ok_and(|s| s.success());
+                if !ok { eprintln!("{d}: SYSTEM and Administrators could not be granted access to some files (run elevated to cover all)"); }
             }
         }
         // ssh runs rhyperd as SSH_ASKPASS (its argument is the prompt): print the password it was given. Only

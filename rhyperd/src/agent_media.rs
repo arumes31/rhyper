@@ -40,13 +40,15 @@ fn ps(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// Gives a file or folder an ACL for the current user (the daemon's) only: nothing inherited, owner this user.
-/// For install media that holds password hashes, keys or passwords.
+/// Gives a file or folder an ACL for the daemon's user, SYSTEM (the service) and Administrators only: nothing
+/// inherited, owner this user. For install media that holds password hashes, keys or passwords.
 pub fn private(path: &Path) -> Result<(), String> {
     ps("$u = [Security.Principal.WindowsIdentity]::GetCurrent().User; $p = $env:RHYPER_PRIVATE; $dir = (Get-Item -LiteralPath $p).PSIsContainer; \
         $a = if ($dir) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }; $a.SetAccessRuleProtection($true, $false); \
         $r = if ($dir) { New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow') } else { New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'Allow') }; \
-        $a.AddAccessRule($r); $a.SetOwner($u); Set-Acl -LiteralPath $p -AclObject $a", &[("RHYPER_PRIVATE", path)]).map(|_| ())
+        $a.AddAccessRule($r); \
+        foreach ($s in 'S-1-5-18', 'S-1-5-32-544') { $id = New-Object Security.Principal.SecurityIdentifier $s; $a.AddAccessRule($(if ($dir) { New-Object Security.AccessControl.FileSystemAccessRule($id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow') } else { New-Object Security.AccessControl.FileSystemAccessRule($id, 'FullControl', 'Allow') })) }; \
+        $a.SetOwner($u); Set-Acl -LiteralPath $p -AclObject $a", &[("RHYPER_PRIVATE", path)]).map(|_| ())
 }
 
 /// An ISO 9660 + Joliet image of the files with volume name `label`, built with Windows' IMAPI2FS.
