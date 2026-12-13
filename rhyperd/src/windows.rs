@@ -31,7 +31,7 @@ pub fn tools() -> Value {
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
             "tpm": { "type": "boolean", "default": true, "description": "virtual TPM (Windows 11 needs it; Server 2019 does not)" },
-            "vnc_port": { "type": "integer", "default": 5950 },
+            "vnc_port": { "type": "integer", "description": "Default: a free port" },
             "ssh_port_forward": { "type": "integer", "description": "host port forwarded to the guest's SSH port 22 (tcp::<port>-:22)" },
             "start": { "type": "boolean", "default": true, "description": "false: create only" },
             "force": { "type": "boolean", "default": false, "description": "start despite the host memory check (see vm_start)" } } } },
@@ -554,7 +554,8 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     let names = editions(&iso)?;
     o.edition = pick_edition(&names, &o.edition)?;
     let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
-    let vnc = num("vnc_port", 5950) as u16;
+    // a free port by default (as vm_install_linux): a fixed default made a second install at the same time fail
+    let vnc = match a.get("vnc_port").and_then(Value::as_u64) { Some(p) => u16::try_from(p).map_err(|_| "vnc_port must be 1024-65535")?, None => crate::agent::free_port()? };
     let dir = store.vm_dir(&name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = (|| {

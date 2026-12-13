@@ -46,7 +46,8 @@ pub fn vm_key(vm_dir: &Path, create: bool) -> Result<SigningKey, String> {
 
 /// The Windows guest agent (built with `--target x86_64-pc-windows-msvc`).
 pub fn agent_binary_windows() -> PathBuf {
-    std::env::var_os("RHYPER_AGENT_WINDOWS").map(Into::into).unwrap_or_else(|| {
+    // installed: beside rhyperd.exe (scripts/install.ps1); otherwise the dev build in this source tree
+    std::env::var_os("RHYPER_AGENT_WINDOWS").map(Into::into).or_else(|| crate::beside_exe("rhyper-agent.exe")).unwrap_or_else(|| {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../agent/target/x86_64-pc-windows-msvc/release/rhyper-agent.exe")
     })
 }
