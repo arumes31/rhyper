@@ -1072,7 +1072,7 @@ fn screenshot(m: &mut Mcp, vm: &str, save: &str) -> (u32, u32, Vec<u8>) {
     let png = base64::engine::general_purpose::STANDARD.decode(c[1]["data"].as_str().unwrap()).unwrap();
     if let Some(d) = std::env::var_os("RHYPER_SHOTS") { std::fs::write(Path::new(&d).join(format!("{save}.png")), &png).unwrap(); }
     let mut rd = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
-    let mut buf = vec![0; rd.output_buffer_size()];
+    let mut buf = vec![0; rd.output_buffer_size().ok_or("png size").unwrap()];
     let info = rd.next_frame(&mut buf).unwrap();
     buf.truncate(info.buffer_size());
     (info.width, info.height, buf)
