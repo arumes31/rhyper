@@ -1,6 +1,8 @@
 //! rhyperd: manages OpenVMM VMs. One daemon (`rhyperd serve`) owns every VM;
 //! `rhyperd mcp` and the desktop app talk to it.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod agent;
 pub mod agent_media;
 pub mod daemon;
