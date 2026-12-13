@@ -123,6 +123,43 @@ Checks: the manifest fallback verifies the download's SHA-256 against `Installer
 runs; success is not logged). Authenticode is checked only for the Win32-OpenSSH MSI and FortiClient, not for
 winget/manifest apps; winget checks its own hash.
 
+### Apps over SSH (`vm_install_apps` path), `rds-sh1` (Server 2022), 2026-12-13
+
+`vm_install_apps` copies setup.ps1 (`apps` mode) to the guest and runs it over SSH as the local admin. Over SSH the
+winget bootstrap cannot work: App Installer's MSIX deployment fails with `0x80073D19` ("a user was logged off"),
+because an SSH logon has no interactive profile session. So on Server every app takes the winget-pkgs manifest path.
+The earlier winget codes decode as: Chrome `0x8A150011` installer hash mismatch, WinSCP `0x8A15010C` install
+cancelled, Python `0x8A150006` installer failed.
+
+Root causes in the manifest path, and the fixes:
+
+- **Chrome**: the manifest URL is Google's unversioned enterprise MSI (served 159.0.8154.59 while the manifest
+  said 157.0.8103.79), so its SHA-256 is stale. Now a hash mismatch is accepted only for ids in `$Signers`
+  (`Google.Chrome` = `Google LLC`), when the file has a valid Authenticode signature with that subject CN. Every
+  other id still requires the manifest hash.
+- **WinSCP**: SourceForge's `/download` URL returns an HTML page to a browser user agent and a redirect to the
+  file to other clients. Downloads now use the `rhyper-setup` user agent, and the manifest SHA-256 matches.
+- **Python**: burn exit 3 is `0x80070003` (path not found) from the per-user (`JustForMe`) MSI packages when
+  run as SYSTEM, reproduced with `/log`. The block's `InstallerSwitches: Custom` was never passed. Setup now picks
+  the machine-scope block and passes its switches (`InstallAllUsers=1 PrependPath=1`, WinSCP `/ALLUSERS`).
+
+Verified in a fresh SSH session as `rhadmin` with the machine `PATH`:
+
+| App | Result | Path | Evidence |
+|---|---|---|---|
+| chrome | installed | manifest, Authenticode `CN=Google LLC` | `chrome.exe` 159.0.8154.59 |
+| winscp | installed | manifest, SHA-256 | `C:\Program Files (x86)\WinSCP\WinSCP.exe` 6.7.2.0 |
+| python | installed (all users) | manifest, SHA-256 | `C:\Program Files\Python313\python.exe`, `python --version` 3.13.17 |
+| firefox | installed | manifest | `firefox.exe` 162.0 |
+| git | installed | manifest | `git --version` 2.56.1.windows.2 |
+| nodejs | installed | manifest | `node --version` v26.15.0, `npm` 11.21.3 |
+| putty | installed | manifest | `plink -V` Release 0.85 |
+| vlc | installed | manifest | `vlc.exe` 3.0.24.0 |
+| powershell7 | provisioned | manifest (`.msixbundle`) | `Microsoft.PowerShell` provisioned package; `pwsh` is registered per user at the next interactive logon, so it was not run over SSH |
+
+Not proven against the installed service: the service runs the released build, so the fixed setup.ps1 was copied
+and run with the same SSH steps `vm_install_apps` uses.
+
 | Feature | Windows 11 | Server 2022 (`rds-gw`, via `vm_windows_role features`) |
 |---|---|---|
 | `containers` | `Containers` Enabled after a reboot (dism) | `Containers` Installed after a reboot; `vmcompute` (Manual) starts |
