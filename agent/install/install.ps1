@@ -5,9 +5,15 @@ $bin = Join-Path $env:ProgramFiles 'rhyper'
 $data = Join-Path $env:ProgramData 'rhyper'
 New-Item -ItemType Directory -Force $bin, $data | Out-Null
 # whoever can replace agent.pub can run commands as SYSTEM: SYSTEM and Administrators only, owned by Administrators
-icacls $data /setowner '*S-1-5-32-544' /T /C | Out-Null
-icacls $data /reset /T /C | Out-Null  # drop explicit grants (e.g. Users: modify) before the allowlist below
-icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T /C | Out-Null
+# the folder's DACL is replaced in one step (no other grant survives), then its contents inherit from it
+$acl = New-Object System.Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+}
+$acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+Set-Acl $data $acl
+Get-ChildItem $data -Force | ForEach-Object { icacls $_.FullName /setowner '*S-1-5-32-544' /T /C | Out-Null; icacls $_.FullName /reset /T /C | Out-Null }
 $svc = Get-Service rhyper-agent -ErrorAction SilentlyContinue
 if ($svc) { Stop-Service rhyper-agent -Force }
 Copy-Item (Join-Path $PSScriptRoot 'rhyper-agent.exe') $bin -Force

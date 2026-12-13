@@ -94,7 +94,8 @@ use windows::command;
 /// Output kept per stream; the rest is read and dropped, so a chatty command cannot exhaust the guest's memory.
 const MAX_OUT: usize = 32 << 20;
 
-type Buf = std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>;
+/// Output so far, whether some was cut, and whether the caller has stopped listening (then reads are dropped).
+type Buf = std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool, bool)>>;
 
 /// Reads a pipe to the end into `buf`, keeping the first MAX_OUT bytes (and noting a cut); the buffer is shared, so
 /// what arrived so far is kept even when a leftover child holds the pipe open.
@@ -103,6 +104,7 @@ fn capped(mut r: impl std::io::Read, buf: Buf) {
     while let Ok(k) = r.read(&mut chunk) {
         if k == 0 { break; }
         let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+        if b.2 { continue; } // a leftover child still writes: keep draining, keep nothing
         let room = MAX_OUT - b.0.len();
         b.0.extend_from_slice(&chunk[..k.min(room)]);
         b.1 |= k > room;
@@ -144,7 +146,7 @@ fn run_capped(mut c: std::process::Command, t: u64) -> std::io::Result<(i32, Vec
     // a child the command left running can hold the pipes open: wait for the readers only briefly, keep what came
     let grace = Instant::now() + Duration::from_secs(2);
     while readers.iter().any(|r| !r.is_finished()) && Instant::now() < grace { std::thread::sleep(Duration::from_millis(20)); }
-    let take = |b: &Buf| std::mem::take(&mut *b.lock().unwrap_or_else(|e| e.into_inner()));
+    let take = |b: &Buf| { let mut g = b.lock().unwrap_or_else(|e| e.into_inner()); g.2 = true; (std::mem::take(&mut g.0), g.1) };
     let ((out, cut_o), (mut err, cut_e)) = (take(&out), take(&err));
     if cut_o || cut_e { err.extend_from_slice(format!("\n[rhyper-agent: output cut at {} MiB per stream]", MAX_OUT >> 20).as_bytes()); }
     if timed_out { err.extend_from_slice(format!("\n[rhyper-agent: killed after {t} s]").as_bytes()); }
