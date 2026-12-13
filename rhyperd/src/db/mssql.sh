@@ -7,11 +7,19 @@ mport() { p=$(sed -n 's/^tcpport *= *//p' /var/opt/mssql/mssql.conf 2>/dev/null 
 # sq: sqlcmd as the login in SU/SP (the password goes in the environment, not the command line)
 sq() { SQLCMDPASSWORD="$SP" "$SQLCMD" -S "127.0.0.1,$(mport)" -U "$SU" -C -b -l 15 "$@"; }
 sqt() { sq -h -1 -W -s '|' -Q "SET NOCOUNT ON; $1"; }
-can() { SU=$1 SP=$2; [ -n "$SP" ] && sq -Q 'SELECT 1' >/dev/null 2>&1; }
+can() { SU=$1 SP=$2; [ -n "$SP" ] && LASTERR=$(sq -Q 'SELECT 1' 2>&1); }
+# Right after a (re)start SQL Server first refuses connections, then fails database access with
+# Msg 904 "cannot be autostarted during server shutdown or startup" until startup recovery is done: wait for both.
 login() {
-  can rhyper "$RHP" && return 0
-  can "${AU:-sa}" "$AP" && return 0
-  die "cannot log in to SQL Server: give admin_user and admin_password once, or reset_sa: true (rhyper then adds its own login)"
+  i=0; while :; do
+    can rhyper "$RHP" && break; can "${AU:-sa}" "$AP" && break
+    i=$((i+1)); case "$LASTERR" in *"Login failed"*) i=30 ;; esac  # the server answers: wrong credentials, no point waiting
+    [ $i -lt 30 ] && systemctl is-active -q mssql-server || die "cannot log in to SQL Server: give admin_user and admin_password once, or reset_sa: true (rhyper then adds its own login)"
+    sleep 3
+  done
+  i=0; until sq -Q "IF DB_ID(N'${DB:-master}') IS NOT NULL EXEC('SELECT TOP 0 1 FROM [${DB:-master}].sys.objects')" >/dev/null 2>&1; do
+    i=$((i+1)); [ $i -lt 40 ] || return 0; sleep 3
+  done
 }
 e_access() {
   if [ "$OP" = revoke ]; then can "${AU:-sa}" "$AP" || die "give admin_user and admin_password to remove the rhyper login"

@@ -27,8 +27,11 @@ e_access() {
   mysqld_safe --skip-grant-tables --skip-networking >/dev/null 2>&1 &
   i=0; until $(cli) --protocol=socket -uroot -e 'SELECT 1' >/dev/null 2>&1 || [ $i -ge 30 ]; do sleep 1; i=$((i + 1)); done
   $(cli) --protocol=socket -uroot -e "FLUSH PRIVILEGES; $sql"; rc=$?
-  $(cli)-admin --protocol=socket -uroot shutdown 2>/dev/null || mysqladmin --protocol=socket -uroot shutdown; sleep 2
-  systemctl start "$UNIT"
+  # FLUSH PRIVILEGES turned the grant tables back on: shut down as the new account, else stop the processes
+  adm=$(command -v mariadb-admin || echo mysqladmin)
+  { [ $rc -eq 0 ] && runuser -u rhyper -- "$adm" --protocol=socket -urhyper shutdown 2>/dev/null; } || { pkill -x mysqld_safe; pkill -x mariadbd || pkill -x mysqld; }
+  i=0; while pgrep -x mariadbd >/dev/null || pgrep -x mysqld >/dev/null; do [ $i -ge 30 ] && break; sleep 1; i=$((i + 1)); done
+  systemctl start "$UNIT" || return 1
   [ $rc -eq 0 ] && my_ -e 'SELECT 1' >/dev/null 2>&1 || die "could not add rhyper@localhost"
   echo "rhyper admin access: granted via the skip-grant-tables recovery (local socket only, then restarted normally): rhyper@localhost via unix_socket"
 }

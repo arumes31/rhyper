@@ -45,8 +45,9 @@ function Access {
 function Install {
   if ($svc) { "SQL Server already installed: $($svc.Name)"; return }
   if (-not $ACCEPT_EULA) { Die 'accept_eula is required' }
-  # official SQL Server 2022 bootstrappers (Microsoft download links); the downloads must carry a valid Microsoft signature
-  $url = @{ Developer = 'https://go.microsoft.com/fwlink/p/?linkid=2215158'; Express = 'https://go.microsoft.com/fwlink/p/?linkid=2216019' }[$EDITION]
+  # official SQL Server 2022 bootstrappers: Developer from sql-server-downloads (fwlink 2215158 -> SQL2022-SSEI-Dev.exe),
+  # Express from download/details.aspx?id=108838 (fwlink 2216019 now serves 2025 Express); both must carry a Microsoft signature
+  $url = @{ Express = 'https://download.microsoft.com/download/29654887-7cde-4397-bba3-d7f087970845/SQL2022-SSEI-Expr.exe' }[$EDITION]
   if (-not $url) { $url = 'https://go.microsoft.com/fwlink/p/?linkid=2215158' }
   $d = 'C:\rhyper\sqlsetup'; New-Item -ItemType Directory -Force $d | Out-Null
   $boot = "$d\ssei.exe"; Invoke-WebRequest $url -OutFile $boot -UseBasicParsing
