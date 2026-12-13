@@ -626,16 +626,25 @@ fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = store.vm_dir(name).join("install-apps.log");
     let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
-    let mut child = std::process::Command::new("ssh")
-        .args(["-p", &port.to_string(), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ConnectTimeout=15",
-            &format!("{user}@127.0.0.1"), // -Command - runs stdin line by line, which breaks multi-line try/catch: read it whole, then run it
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"iex ([Console]::In.ReadToEnd())\""])
+    // a script on ssh's stdin stalls past a few KB on Server 2022's inbox OpenSSH: copy it over with scp, then run the file
+    let local = store.vm_dir(name).join("install-apps.ps1");
+    std::fs::write(&local, &script).map_err(|e| e.to_string())?;
+    let common = |c: &mut std::process::Command| { c.args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ConnectTimeout=15"])
         // ssh asks rhyperd itself for the password (see main): it is only in this child's environment
-        .env("SSH_ASKPASS", &exe).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", &pw)
-        .stdin(std::process::Stdio::piped()).stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out)
-        .creation_flags(0x0800_0000).spawn().map_err(|e| format!("ssh: {e}"))?;
-    let mut stdin = child.stdin.take().unwrap();
-    std::thread::spawn(move || { let _ = stdin.write_all(script.as_bytes()); drop(stdin); let _ = child.wait(); });
+        .env("SSH_ASKPASS", &exe).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", &pw).stdin(std::process::Stdio::null()).creation_flags(0x0800_0000); };
+    let mut scp = std::process::Command::new("scp");
+    common(&mut scp);
+    scp.args(["-P", &port.to_string()]).arg(&local).arg(format!("{user}@127.0.0.1:C:/rhyper/install-apps.ps1"))
+        .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out.try_clone().map_err(|e| e.to_string())?);
+    let mut ssh = std::process::Command::new("ssh");
+    common(&mut ssh);
+    ssh.args(["-p", &port.to_string(), &format!("{user}@127.0.0.1"),
+        "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\rhyper\\install-apps.ps1"])
+        .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
+    std::thread::spawn(move || {
+        if scp.status().map(|s| s.success()).unwrap_or(false) { let _ = ssh.status(); }
+        let _ = std::fs::remove_file(local);
+    });
     Ok(format!("installing on {name} over SSH (port {port}); progress in vm_install_status and {}", log.display()))
 }
 
