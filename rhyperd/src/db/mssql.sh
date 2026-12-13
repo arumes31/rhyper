@@ -88,7 +88,7 @@ e_grant() {
   sqt "USE [$DB]; IF USER_ID('$U') IS NULL CREATE USER [$U] FOR LOGIN [$U]; $r" && echo "granted $PRIV on $DB to $U"
 }
 e_revoke() { sqt "USE [$DB]; DROP USER IF EXISTS [$U];" && echo "revoked $U on $DB"; }
-e_backup() { f=$(backup_path .bak); chown mssql:mssql "$BK"; sqt "BACKUP DATABASE [$DB] TO DISK = N'$f' WITH INIT" >/dev/null && echo "$f"; }
+e_backup() { f=$(backup_path .bak); chown mssql:mssql "$BK"; sqt "BACKUP DATABASE [$DB] TO DISK = N'$f' WITH INIT" && echo "$f"; }
 e_restore() { chown mssql "$BK/$FILE"; sqt "RESTORE DATABASE [$DB] FROM DISK = N'$BK/$FILE' WITH REPLACE" >/dev/null && echo "restored $FILE into $DB"; }
 e_query() {
   o=$(mktemp); q=$(mktemp)
