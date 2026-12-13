@@ -61,6 +61,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
+| `virtio_root` | boolean |  | nested_virt Linux: the boot disk also on virtio-blk (IDE then read-only), since Linux ignores IDE disks under Hyper-V's BIOS. vm_install_linux sets it; set it when making a Linux VM nested by hand. Not for Windows (no inbox virtio-blk driver) |
 | `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
 | `vps_per_socket` | [integer,null] |  | Virtual processors per socket (sockets = cpus / this); null = one socket |
 
@@ -257,6 +258,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `tpm` | boolean |  |  |
 | `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
 | `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
+| `virtio_root` | boolean |  | nested_virt Linux: the boot disk also on virtio-blk (IDE then read-only), since Linux ignores IDE disks under Hyper-V's BIOS. vm_install_linux sets it; set it when making a Linux VM nested by hand. Not for Windows (no inbox virtio-blk driver) |
 | `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
 | `vps_per_socket` | [integer,null] |  | Virtual processors per socket (sockets = cpus / this); null = one socket |
 
@@ -404,11 +406,11 @@ Install catalog apps and Windows features on a running Windows VM over SSH (Open
 
 ## `vm_docker_link`
 
-Give a Windows VM a docker CLI that uses a Linux VM's Docker Engine over SSH: makes a key in the Windows guest, authorizes it for linux_user on the Linux VM, pins the Linux VM's SSH host key, writes a machine-wide ssh_config host 'rhyper-docker', and sets DOCKER_HOST=ssh://rhyper-docker machine-wide. Installs the pinned docker CLI if missing. Both VMs must run with the guest agent and share a rhyper switch (or give host); the Linux VM needs Docker (vm_linux_apps docker).
+Give a Windows VM a docker CLI that uses a Linux VM's Docker Engine over SSH: makes a key in the Windows guest, authorizes it for linux_user on the Linux VM, pins the Linux VM's SSH host key, writes a machine-wide ssh_config host 'rhyper-docker', and sets DOCKER_HOST=ssh://rhyper-docker machine-wide (not when the Windows VM runs its own Docker Engine: then use docker -H ssh://rhyper-docker). Checks the link before it replaces a previous one; host: the Linux VM's address, default its address on the rhyper switch both VMs are on (needs a static mac on the Linux VM, which vm_install_linux sets). Installs the pinned docker CLI if missing. Both VMs must run with the guest agent and share a rhyper switch (or give host); the Linux VM needs Docker (vm_linux_apps docker).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `host` | string |  | address of the Linux VM as the Windows VM reaches it; default: its address on a switch both VMs share |
+| `host` | string |  | address of the Linux VM as the Windows VM reaches it; default: its address on the rhyper switch both VMs are on |
 | `linux` | string | yes | VM name: letters, digits, '-' or '_' |
 | `linux_user` | string |  | account on the Linux VM; it joins the docker group |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |

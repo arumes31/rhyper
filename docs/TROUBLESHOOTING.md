@@ -24,8 +24,8 @@ Without that, WHP is not available in the host. To run a hypervisor inside a rhy
 WHP rejects the hypercall exit OpenVMM needs for VMBus messages on a nested partition, so a `nested_virt` VM
 runs without VMBus: Generation 1 (`firmware: bios`, which the Linux installers pick for it), IDE disks and DVDs,
 VGA on VNC with a virtio keyboard and tablet, virtio-net NICs, and for Linux the boot disk also on virtio-blk
-(Linux's `ata_piix` ignores IDE disks under Hyper-V's BIOS). Only `vm_install_linux` sets that up: a Linux VM switched to
-`nested_virt` later stops in its initramfs, and extra data disks of a nested Linux VM are not visible to it. Linux guests get `/dev/kvm` (Docker, KVM). Windows
+(Linux's `ata_piix` ignores IDE disks under Hyper-V's BIOS). `vm_install_linux` sets that up (setting `virtio_root`); set `virtio_root` too when switching a Linux VM to
+`nested_virt` by hand, or it stops in its initramfs. Extra data disks of a nested Linux VM are not visible to it. Linux guests get `/dev/kvm` (Docker, KVM). Windows
 Server 2022 Setup did not get past its boot logo without VMBus (debug build, up to 10 minutes per configuration;
 Linux's log shows the PCAT firmware still advertises VMBus, `hv_vmbus: hv_post_msg() failed`), so
 `vm_install_windows` refuses `nested_virt`.

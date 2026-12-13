@@ -333,6 +333,12 @@ impl Settings {
     pub fn validate(&self, linux: bool) -> Result<(), String> {
         let one_of = |v: &str, ok: &[&str], what: &str| if v.is_empty() || ok.contains(&v) { Ok(()) } else { Err(format!("{what} must be one of {}", ok.join(", "))) };
         one_of(&self.firmware, &["uefi", "bios"], "firmware")?;
+        if self.nested_virt {
+            // OpenVMM on WHP has no VMBus with nested virtualization; only the BIOS chipset has a display (VGA) and
+            // disks (IDE) without it
+            if linux { return Err("nested_virt needs a disk-booted VM with firmware bios, not a direct kernel boot".into()); }
+            if self.firmware != "bios" { return Err("nested_virt needs firmware bios: without VMBus only the BIOS chipset has a display (VGA) and IDE disks".into()); }
+        }
         one_of(&self.secure_boot_template, &["windows", "uefi-ca"], "secure_boot_template")?;
         one_of(&self.on_guest_reset, &["reset", "halt"], "on_guest_reset")?;
         one_of(&self.smt, &["auto", "force", "off"], "smt")?;
@@ -541,8 +547,11 @@ impl Store {
         if nested && !bios { return Err("nested_virt needs firmware bios: without VMBus only the BIOS chipset has a display (VGA) and IDE disks".into()); }
         let mut a: Vec<String> = Vec::new();
         let mut push = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
+        // nested Linux mounts the boot disk over virtio-blk: IDE keeps it read-only for the BIOS and boot loader, so
+        // the one file never has two writers
+        let mirrored = nested && bios && st.virtio_root;
         // every SCSI/IDE drive: (path, dvd, read_only); the boot disk first. NVMe drives go separately.
-        let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, false))
+        let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, mirrored))
             .chain(st.drives.iter().filter(|d| d.bus != "nvme").map(|d| (d.path.clone(), d.dvd, d.read_only))).collect();
         let nvme: Vec<String> = st.drives.iter().filter(|d| d.bus == "nvme").map(|d| format!("file:{}{}", d.path, if d.read_only { ",ro" } else { "" })).collect();
         let flags = |dvd: bool, ro: bool| format!("{}{}", if dvd { ",dvd" } else { "" }, if ro && !dvd { ",ro" } else { "" });
@@ -553,7 +562,7 @@ impl Store {
             push(&["--pcat", "--pcat-firmware", &bios, "--vga-firmware", &vga]);
             if nested {
                 push(&["--no-vmbus"]);
-                if st.virtio_root { if let Some(d) = &vm.disk { push(&["--virtio-blk", &format!("file:{d}")]); } }
+                if mirrored { if let Some(d) = &vm.disk { push(&["--virtio-blk", &format!("file:{d}")]); } }
             }
             if !st.boot_order.is_empty() { push(&["--pcat-boot-order", &st.boot_order.join(",")]); }
             if drives.len() > 4 { return Err("BIOS VMs have 2 IDE channels: at most 4 drives".into()); }
@@ -1154,13 +1163,17 @@ mod tests {
         let vm = VmConfig { name: "n".into(), cpus: 1, memory_mb: 512, kernel: None, initrd: None, cmdline: String::new(),
             disk: Some("disk.img".into()), pid: None, run: None, agent: true, settings: st };
         assert!(store.settings_args(&vm).unwrap_err().contains("bios"), "UEFI is refused");
+        assert!(vm.settings.validate(false).unwrap_err().contains("bios"), "refused when saved too");
+        let bios = Settings { firmware: "bios".into(), drives: vec![], ..vm.settings.clone() };
+        assert_eq!(bios.validate(false), Ok(()));
+        assert!(bios.validate(true).unwrap_err().contains("direct kernel"));
         let mut vm = vm;
         vm.settings.firmware = "bios".into();
         // the BIOS ROMs come from WinSxS: skip where Windows has none (CI images without Hyper-V files)
         let Ok(a) = store.settings_args(&vm) else { return };
         let a = a.join(" ");
         assert!(a.contains("--pcat ") && a.contains("--no-vmbus") && !a.contains("vmbus-scsi"), "{a}");
-        assert!(a.contains("--ide file:disk.img,p,0") && a.contains("--ide file:seed.iso,dvd,p,1") && a.contains("--virtio-blk file:disk.img"), "{a}");
+        assert!(a.contains("--ide file:disk.img,ro,p,0") && a.contains("--ide file:seed.iso,dvd,p,1") && a.contains("--virtio-blk file:disk.img"), "{a}");
         assert!(a.contains("--virtio-net consomme") && !a.contains("--net "), "{a}");
         assert!(a.contains("--vnc --vnc-port 5999 --virtio-input") && !a.contains("--gfx"), "{a}");
     }

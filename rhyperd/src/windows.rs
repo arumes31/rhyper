@@ -39,11 +39,11 @@ pub fn tools() -> Value {
             "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget ids" }, "features": { "type": "array", "items": s },
             "user": { "type": "string", "description": "a local administrator" }, "password": s,
             "ssh_port": { "type": "integer", "description": "host port forwarded to the guest's 22; default: from the VM's port_forwards" } } } },
-        { "name": "vm_docker_link", "description": "Give a Windows VM a docker CLI that uses a Linux VM's Docker Engine over SSH: makes a key in the Windows guest, authorizes it for linux_user on the Linux VM, pins the Linux VM's SSH host key, writes a machine-wide ssh_config host 'rhyper-docker', and sets DOCKER_HOST=ssh://rhyper-docker machine-wide. Installs the pinned docker CLI if missing. Both VMs must run with the guest agent and share a rhyper switch (or give host); the Linux VM needs Docker (vm_linux_apps docker).",
+        { "name": "vm_docker_link", "description": "Give a Windows VM a docker CLI that uses a Linux VM's Docker Engine over SSH: makes a key in the Windows guest, authorizes it for linux_user on the Linux VM, pins the Linux VM's SSH host key, writes a machine-wide ssh_config host 'rhyper-docker', and sets DOCKER_HOST=ssh://rhyper-docker machine-wide (not when the Windows VM runs its own Docker Engine: then use docker -H ssh://rhyper-docker). Checks the link before it replaces a previous one; host: the Linux VM's address, default its address on the rhyper switch both VMs are on (needs a static mac on the Linux VM, which vm_install_linux sets). Installs the pinned docker CLI if missing. Both VMs must run with the guest agent and share a rhyper switch (or give host); the Linux VM needs Docker (vm_linux_apps docker).",
           "inputSchema": { "type": "object", "required": ["windows", "linux"], "properties": { "windows": name, "linux": name,
             "linux_user": { "type": "string", "default": "rhyper", "description": "account on the Linux VM; it joins the docker group" },
             "windows_user": { "type": "string", "description": "the Windows account that runs docker: the key is readable by it (and SYSTEM and Administrators), and OpenSSH then refuses it to everyone else, SYSTEM included. Without it only SYSTEM and elevated administrator sessions can use it" },
-            "host": { "type": "string", "description": "address of the Linux VM as the Windows VM reaches it; default: its address on a switch both VMs share" } } } },
+            "host": { "type": "string", "description": "address of the Linux VM as the Windows VM reaches it; default: its address on the rhyper switch both VMs are on" } } } },
         { "name": "windows_catalog", "description": "App names and Windows feature names that vm_install_windows and vm_install_apps accept, with the winget ids or feature names they map to.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_install_status", "description": "Progress of vm_install_windows or vm_install_linux. Windows: phase, progress lines, done or failed from the VM's serial log; once done and the VM is off, deletes the answer media. Linux: phase installing (copy, resize, seed, start), failed, stopped, booting (agent not answering yet), cloud-init (first boot running), ready or ready_with_errors, with hostname and IPs once the agent answers.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name, "lines": { "type": "integer", "default": 20 } } } }
@@ -379,7 +379,9 @@ try {
         # Docker Engine (Moby static build from download.docker.com) for Windows containers in process isolation: no
         # Hyper-V, so it runs without nested virtualization. Needs the containers feature (listed before it in features).
         'docker-ce' = {
-            if (Get-Service docker -ErrorAction SilentlyContinue) { Start-Service docker; & "$env:ProgramFiles\Docker\docker.exe" version; return }
+            # ready within 2 minutes, or the install fails
+            function Wait-Docker { Start-Service docker; foreach ($i in 1..24) { & "$env:ProgramFiles\Docker\docker.exe" version 2>$null | Out-Null; if (-not $LASTEXITCODE) { return }; Start-Sleep 5 }; throw 'docker version still fails 2 minutes after starting the docker service' }
+            if (Get-Service docker -ErrorAction SilentlyContinue) { Wait-Docker; return }
             $zip = "docker-$DockerVersion.zip"; $f = "$env:TEMP\$zip"
             Invoke-WebRequest "https://download.docker.com/win/static/stable/x86_64/$zip" -OutFile $f -UseBasicParsing
             # the static binaries are not Authenticode-signed and Docker publishes no checksum: the hash is pinned in rhyperd
@@ -387,8 +389,11 @@ try {
             if ($h -ne $DockerSha256) { Remove-Item $f; throw "$zip SHA-256 $h does not match the pinned $DockerSha256" }
             Expand-Archive $f -DestinationPath $env:ProgramFiles -Force
             $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$env:ProgramFiles\Docker*") { [Environment]::SetEnvironmentVariable('Path', "$mp;$env:ProgramFiles\Docker", 'Machine') }
+            # process isolation by default: Hyper-V isolation needs nested virtualization, which these VMs lack
+            $cfg = "$env:ProgramData\docker\config"; New-Item -ItemType Directory -Force $cfg | Out-Null
+            if (-not (Test-Path "$cfg\daemon.json")) { Set-Content "$cfg\daemon.json" '{ "exec-opts": ["isolation=process"] }' -Encoding ascii }
             & "$env:ProgramFiles\Docker\dockerd.exe" --register-service; if ($LASTEXITCODE) { throw "dockerd --register-service exited $LASTEXITCODE" }
-            Start-Service docker; & "$env:ProgramFiles\Docker\docker.exe" version
+            Wait-Docker
         }
         # the installer asks y/N questions on a console (seen hanging the first-boot setup) unless CODEX_NON_INTERACTIVE is set
         'codex-cli' = { $env:CODEX_NON_INTERACTIVE = '1'; & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1')))
@@ -574,17 +579,28 @@ fn tap_keys(port: u16) {
     });
 }
 
-/// Guest IPv4 addresses through the agent, without loopback and OpenVMM's per-VM NAT (10.0.0.0/24, isolated per VM).
-fn shared_ips(store: &Store, name: &str, windows: bool) -> Result<Vec<String>, String> {
-    let cmd = if windows { "(Get-NetIPAddress -AddressFamily IPv4).IPAddress" } else { "hostname -I" };
-    let (_, out, _) = store.agent_call(name, "exec", cmd, "", std::time::Duration::from_secs(30))?;
-    Ok(out.split_whitespace().filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok() && !ip.starts_with("127.") && !ip.starts_with("10.0.0.")).map(str::to_string).collect())
+/// The Linux VM's address on the rhyper switch both VMs are attached to: the guest interface whose MAC is the
+/// switch adapter's (configured) MAC. None when they share no switch or the MAC is dynamic.
+fn switch_host(store: &Store, win: &str, lin: &str) -> Result<Option<String>, String> {
+    let (w, l) = (store.load(win)?, store.load(lin)?);
+    if l.settings.switch.is_empty() || l.settings.switch != w.settings.switch || l.settings.mac.is_empty() { return Ok(None); }
+    let mac = l.settings.mac.replace('-', ":").to_ascii_lowercase();
+    let (_, out, _) = store.agent_call(lin, "exec", &format!(
+        "for i in /sys/class/net/*; do [ \"$(cat $i/address)\" = '{mac}' ] && ip -o -4 addr show dev ${{i##*/}}; done"), "", std::time::Duration::from_secs(30))?;
+    Ok(first_ipv4(&out))
 }
 
-/// The Linux address in a /24 the Windows VM also has.
-fn pick_host(win: &[String], lin: &[String]) -> Option<String> {
-    let net = |ip: &str| ip.rsplit_once('.').map(|(n, _)| n.to_string());
-    lin.iter().find(|l| win.iter().any(|w| net(w) == net(l))).cloned()
+/// The first IPv4 address in `ip -o -4 addr` output (`... inet 10.98.98.11/24 ...`).
+fn first_ipv4(out: &str) -> Option<String> {
+    out.split_whitespace().skip_while(|w| *w != "inet").nth(1).and_then(|a| a.split('/').next())
+        .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()).map(str::to_string)
+}
+
+/// An OpenSSH ed25519 key line, reduced to type and base64 (it goes into scripts that run as SYSTEM or root).
+fn ed25519(line: &str) -> Option<String> {
+    let mut w = line.split_whitespace();
+    let (t, b) = (w.next()?, w.next()?);
+    (t == "ssh-ed25519" && b.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))).then(|| format!("{t} {b}"))
 }
 
 fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
@@ -597,32 +613,63 @@ fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
     let host = match s("host") {
         Some(h) if h.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) => h.to_string(),
         Some(_) => return Err("invalid host".into()),
-        None => pick_host(&shared_ips(store, win, true)?, &shared_ips(store, lin, false)?)
-            .ok_or("the VMs share no network: put both on one rhyper switch (vm_configure switch, with an address on each), or give host")?,
+        None => switch_host(store, win, lin)?.ok_or("give host: the VMs are not on one rhyper switch with a static MAC on the Linux VM, or its adapter there has no IPv4 address")?,
     };
     let t = std::time::Duration::from_secs(120);
-    let (code, hostkey, err) = store.agent_call(lin, "exec", &format!(
+    // 1. Linux, read-only: docker, the account, the host key, and whether the account is in docker already
+    let (code, out, err) = store.agent_call(lin, "exec", &format!(
         "command -v docker >/dev/null || {{ echo 'no docker on this VM: vm_linux_apps docker' >&2; exit 3; }}; id {user} >/dev/null || exit 4; \
-         usermod -aG docker {user} && cat /etc/ssh/ssh_host_ed25519_key.pub"), "", t)?;
+         cat /etc/ssh/ssh_host_ed25519_key.pub || exit 5; id -nG {user} | tr ' ' '\\n' | grep -qx docker && echo in-docker || true"), "", t)?;
     if code != 0 { return Err(format!("{lin}: {}", err.trim())); }
-    let hostkey = hostkey.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    // it lands in a script that runs as SYSTEM in the Windows guest: base64 only
-    let b64 = |k: &str| k.strip_prefix("ssh-ed25519 ").is_some_and(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)));
-    if !b64(&hostkey) { return Err(format!("{lin}: no ed25519 SSH host key")); }
-    let grant = wuser.map(|u| format!(" /grant '{u}:R'")).unwrap_or_default();
-    let ps = format!(r##"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+    let hostkey = out.lines().find_map(ed25519).ok_or(format!("{lin}: no ed25519 SSH host key"))?;
+    let was_member = out.lines().any(|l| l.trim() == "in-docker");
+    // 2. Windows: the key, in a folder whose DACL is set in one step (never readable by other users)
+    let sid = wuser.map(|u| format!("(New-Object Security.Principal.NTAccount '{u}').Translate([Security.Principal.SecurityIdentifier]).Value")).unwrap_or("$null".into());
+    let (code, out, err) = store.agent_call(win, "exec", &format!(r##"$ErrorActionPreference = 'Stop'
+$u = {sid}
+# OpenSSH refuses a private key others can read: SYSTEM, Administrators (SIDs: names are localized) and windows_user
+function Lock($p, $dir) {{
+    $a = if ($dir) {{ New-Object Security.AccessControl.DirectorySecurity }} else {{ New-Object Security.AccessControl.FileSecurity }}
+    $a.SetAccessRuleProtection($true, $false)
+    $inh = if ($dir) {{ 'ContainerInherit, ObjectInherit' }} else {{ 'None' }}
+    foreach ($s in @('S-1-5-18', 'S-1-5-32-544') + @($u | Where-Object {{ $_ }})) {{
+        $r = if ($s -eq $u) {{ 'Read' }} else {{ 'FullControl' }}
+        $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $s), $r, $inh, 'None', 'Allow')))
+    }}
+    Set-Acl $p $a
+}}
 # not under ProgramData\rhyper (administrators only): users must read known_hosts
-$d = "$env:ProgramData\rhyper-docker"; New-Item -ItemType Directory -Force $d | Out-Null
-$k = "$d\id_ed25519"
+$d = "$env:ProgramData\rhyper-docker"; $kd = "$d\key"; New-Item -ItemType Directory -Force $kd | Out-Null
+Lock $kd $true
+$k = "$kd\id_ed25519"
 if (-not (Test-Path $k)) {{ cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }} }}
-# OpenSSH refuses a private key others can read: SYSTEM, Administrators (SIDs: names are localized) and the given user
-icacls $k /reset | Out-Null  # drop a previous windows_user's grant
-icacls $k /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F'{grant} | Out-Null; if ($LASTEXITCODE) {{ throw "icacls exited $LASTEXITCODE (unknown windows_user?)" }}
-Set-Content "$d\known_hosts" '{host} {hostkey}' -Encoding ascii
+Lock $k $false
+Get-Content "$k.pub""##), "", t)?;
+    let pubkey = out.lines().find_map(ed25519).filter(|_| code == 0).ok_or_else(|| format!("{win}: {}{}", out.trim(), err.trim()))?;
+    // 3. Linux: authorize the key; docker membership only now, undone below if a later step fails
+    let (code, _, err) = store.agent_call(lin, "exec", &format!(
+        "h=$(getent passwd {user} | cut -d: -f6) && mkdir -p $h/.ssh && touch $h/.ssh/authorized_keys && \
+         (grep -qxF '{pubkey}' $h/.ssh/authorized_keys || echo '{pubkey}' >> $h/.ssh/authorized_keys) && \
+         chown -R {user}: $h/.ssh && chmod 700 $h/.ssh && chmod 600 $h/.ssh/authorized_keys && usermod -aG docker {user}"), "", t)?;
+    let undo = || if !was_member { let _ = store.agent_call(lin, "exec", &format!("gpasswd -d {user} docker"), "", t); };
+    if code != 0 { undo(); return Err(format!("{lin}: {}", err.trim())); }
+    // 4. Windows: stage the config, check it with ssh -G (and a connection when SYSTEM may use the key), then
+    // publish; a failure leaves the previous link as it was
+    let test = if wuser.is_none() { "& ssh -F $cn rhyper-docker docker version --format '{{{{.Server.Os}}}}'; if ($LASTEXITCODE) { throw \"ssh to the Linux VM failed ($LASTEXITCODE)\" }" } else { "" };
+    let (code, out, err) = store.agent_call(win, "exec", &format!(r##"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+$d = "$env:ProgramData\rhyper-docker"; $k = "$d\key\id_ed25519"
+Set-Content "$d\known_hosts.new" '{host} {hostkey}' -Encoding ascii
 $c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
-$old = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
-Set-Content $c ($old + "# rhyper-docker begin`nHost rhyper-docker`n  HostName {host}`n  User {user}`n  IdentityFile $k`n  UserKnownHostsFile $d\known_hosts`n  StrictHostKeyChecking yes`n  HostKeyAlgorithms ssh-ed25519`n# rhyper-docker end`n") -Encoding ascii
-[Environment]::SetEnvironmentVariable('DOCKER_HOST', 'ssh://rhyper-docker', 'Machine')
+$rest = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
+# first in the file: OpenSSH takes the first value it finds, so a later 'Host *' cannot override these
+$block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n# rhyper-docker end`r`n"
+$cn = "$d\ssh_config.new"
+Set-Content $cn (($block -replace [regex]::Escape("$d\known_hosts"), "$d\known_hosts.new") + $rest) -Encoding ascii
+$g = & ssh -G -F $cn rhyper-docker; if ($LASTEXITCODE) {{ throw "ssh -G exited $LASTEXITCODE" }}
+foreach ($want in 'user {user}', 'hostname {host}') {{ if ($g -notcontains $want) {{ throw "ssh -G rhyper-docker does not give '$want'" }} }}
+{test}
+Move-Item -Force "$d\known_hosts.new" "$d\known_hosts"
+Set-Content $c ($block + $rest) -Encoding ascii; Remove-Item $cn
 $exe = "$env:ProgramFiles\Docker\docker.exe"
 if (-not (Test-Path $exe)) {{
     $zip = "$env:TEMP\docker-{DOCKER_VERSION}.zip"
@@ -633,18 +680,15 @@ if (-not (Test-Path $exe)) {{
     try {{ [IO.Compression.ZipFileExtensions]::ExtractToFile(($z.Entries | Where-Object FullName -eq 'docker/docker.exe'), $exe, $true) }} finally {{ $z.Dispose() }}
     $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$(Split-Path $exe)*") {{ [Environment]::SetEnvironmentVariable('Path', "$mp;$(Split-Path $exe)", 'Machine') }}
 }}
-Get-Content "$k.pub""##);
-    let (code, out, err) = store.agent_call(win, "exec", &ps, "", std::time::Duration::from_secs(300))?;
-    let pubkey = out.lines().map(str::trim).find(|l| l.starts_with("ssh-ed25519 ")).map(str::to_string);
-    let Some(pubkey) = pubkey.filter(|_| code == 0) else { return Err(format!("{win}: {}{}", out.trim(), err.trim())) };
-    let pubkey = pubkey.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    if !b64(&pubkey) { return Err("unexpected public key".into()); }
-    let (code, _, err) = store.agent_call(lin, "exec", &format!(
-        "h=$(getent passwd {user} | cut -d: -f6) && mkdir -p $h/.ssh && touch $h/.ssh/authorized_keys && \
-         (grep -qxF '{pubkey}' $h/.ssh/authorized_keys || echo '{pubkey}' >> $h/.ssh/authorized_keys) && \
-         chown -R {user}: $h/.ssh && chmod 700 $h/.ssh && chmod 600 $h/.ssh/authorized_keys"), "", t)?;
-    if code != 0 { return Err(format!("{lin}: {}", err.trim())); }
-    Ok(format!("{win}: DOCKER_HOST=ssh://rhyper-docker ({user}@{host}, host key pinned) for new sessions; docker uses {lin}'s engine"))
+# a local Docker Engine (docker-ce) keeps the default endpoint: DOCKER_HOST would send its commands to Linux
+if (Get-Service docker -ErrorAction SilentlyContinue) {{ 'local-engine' }} else {{ [Environment]::SetEnvironmentVariable('DOCKER_HOST', 'ssh://rhyper-docker', 'Machine') }}
+'published'"##), "", std::time::Duration::from_secs(300))?;
+    if code != 0 || !out.contains("published") { undo(); return Err(format!("{win}: {}{}", out.trim(), err.trim())); }
+    Ok(if out.contains("local-engine") {
+        format!("{win}: ssh host rhyper-docker ({user}@{host}, host key pinned); its local Docker Engine stays the default, so use docker -H ssh://rhyper-docker for {lin}'s engine")
+    } else {
+        format!("{win}: DOCKER_HOST=ssh://rhyper-docker ({user}@{host}, host key pinned) for new sessions; docker uses {lin}'s engine")
+    })
 }
 
 fn media_dir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("install") }
@@ -831,10 +875,12 @@ mod tests {
         assert!(s.contains(&format!("$DockerSha256 = '{DOCKER_SHA256}'")) && s.contains("does not match the pinned"));
     }
     #[test]
-    fn docker_host_on_a_shared_subnet() {
-        let w = vec!["192.168.123.20".to_string()];
-        assert_eq!(pick_host(&w, &["172.17.0.1".into(), "192.168.123.11".into()]).as_deref(), Some("192.168.123.11"));
-        assert_eq!(pick_host(&w, &["172.17.0.1".into()]), None);
+    fn docker_link_parses_guest_output() {
+        assert_eq!(first_ipv4("3: enp0s10    inet 10.0.0.7/24 brd 10.0.0.255 scope global enp0s10").as_deref(), Some("10.0.0.7"));
+        assert_eq!(first_ipv4(""), None);
+        assert_eq!(ed25519("ssh-ed25519 AAAAC3Nza+/= root@x").as_deref(), Some("ssh-ed25519 AAAAC3Nza+/="));
+        assert_eq!(ed25519("ssh-ed25519 AAA';rm -rf /"), None);
+        assert_eq!(ed25519("ssh-rsa AAAA"), None);
     }
     #[test]
     fn every_script_app_has_a_script() {

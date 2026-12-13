@@ -274,10 +274,10 @@ index 0000000..0ded063
 +workspace = true
 diff --git a/vm/devices/virtio/virtio_input/src/lib.rs b/vm/devices/virtio/virtio_input/src/lib.rs
 new file mode 100644
-index 0000000..e443c47
+index 0000000..338b65a
 --- /dev/null
 +++ b/vm/devices/virtio/virtio_input/src/lib.rs
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,505 @@
 +// Copyright (c) Microsoft Corporation.
 +// Licensed under the MIT License.
 +
@@ -410,10 +410,7 @@ index 0000000..e443c47
 +            subsel: 0,
 +            revision: 0,
 +            pending_queues: [None, None],
-+            worker: TaskControl::new(InputWorker {
-+                source,
-+                active: false,
-+            }),
++            worker: TaskControl::new(InputWorker { source, active: false, seen: Seen::default() }),
 +        }
 +    }
 +
@@ -551,6 +548,22 @@ index 0000000..e443c47
 +    }
 +
 +    async fn reset(&mut self) {
++        if self.worker.is_running() {
++            self.worker.stop().await;
++        }
++        if self.worker.has_state() {
++            self.worker.remove();
++        }
++        self.pending_queues = [None, None];
++        // an inactive source hands VNC input back to PS/2 for the firmware after a guest reboot
++        let w = self.worker.task_mut();
++        if w.active {
++            match &mut w.source {
++                InputSourceKind::Keyboard(s) => s.set_active(false).await,
++                InputSourceKind::Tablet(s) => s.set_active(false).await,
++            }
++            w.active = false;
++        }
 +        self.select = 0;
 +        self.subsel = 0;
 +        self.revision += 1;
@@ -563,6 +576,45 @@ index 0000000..e443c47
 +    #[inspect(skip)]
 +    source: InputSourceKind,
 +    active: bool,
++    /// What the guest should see: the last tablet position and buttons, and every key's last state. After a
++    /// queue overflow drops events, this is sent again so no button or key stays stuck.
++    #[inspect(skip)]
++    seen: Seen,
++}
++
++#[derive(Default)]
++struct Seen {
++    buttons: u8,
++    xy: (u16, u16),
++    keys: std::collections::BTreeMap<u16, bool>,
++}
++
++impl Seen {
++    /// The events that restore this state in the guest.
++    fn resync(&self, out: &mut VecDeque<[u8; 8]>) {
++        for (&code, &down) in &self.keys {
++            out.push_back(event(EV_KEY, code, u32::from(down)));
++        }
++        if self.keys.is_empty() {
++            out.push_back(event(EV_ABS, ABS_X, u32::from(self.xy.0).min(ABS_MAX)));
++            out.push_back(event(EV_ABS, ABS_Y, u32::from(self.xy.1).min(ABS_MAX)));
++            for (bit, btn) in [(1u8, BTN_LEFT), (2, BTN_MIDDLE), (4, BTN_RIGHT)] {
++                out.push_back(event(EV_KEY, btn, u32::from(self.buttons & bit != 0)));
++            }
++        }
++        out.push_back(event(EV_SYN, SYN_REPORT, 0));
++    }
++}
++
++/// Keeps the queue bounded: past `MAX_PENDING`, drops everything and resends the current state (virtio 1.2
++/// advises against dropping parts of an update). Returns whether it dropped.
++fn bound(pending: &mut VecDeque<[u8; 8]>, seen: &Seen) -> bool {
++    if pending.len() <= MAX_PENDING {
++        return false;
++    }
++    pending.clear();
++    seen.resync(pending);
++    true
 +}
 +
 +#[derive(InspectMut)]
@@ -624,8 +676,8 @@ index 0000000..e443c47
 +            }
 +            self.active = true;
 +        }
-+        let mut buttons = 0u8;
 +        let source = &mut self.source;
++        let seen = &mut self.seen;
 +        stop.until_stopped(poll_fn(|cx| {
 +            let before = state.pending.len();
 +            loop {
@@ -634,6 +686,7 @@ index 0000000..e443c47
 +                        Poll::Ready(Some(k)) => {
 +                            if let Some(code) = linux_key(k.code) {
 +                                state.pending.push_back(event(EV_KEY, code, u32::from(k.make)));
++                                seen.keys.insert(code, k.make);
 +                                state.pending.push_back(event(EV_SYN, SYN_REPORT, 0));
 +                            }
 +                            true
@@ -642,7 +695,8 @@ index 0000000..e443c47
 +                    },
 +                    InputSourceKind::Tablet(s) => match Pin::new(&mut **s).poll_next(cx) {
 +                        Poll::Ready(Some(m)) => {
-+                            mouse_events(&mut buttons, m, &mut state.pending);
++                            seen.xy = (m.x, m.y);
++                            mouse_events(&mut seen.buttons, m, &mut state.pending);
 +                            true
 +                        }
 +                        _ => false,
@@ -652,12 +706,8 @@ index 0000000..e443c47
 +                    break;
 +                }
 +            }
-+            if state.pending.len() > MAX_PENDING {
-+                let drop = state.pending.len() - MAX_PENDING;
-+                state.pending.drain(..drop);
-+                if before == 0 {
-+                    tracelimit::warn_ratelimited!("virtio-input: guest posts no buffers, dropping events");
-+                }
++            if bound(&mut state.pending, seen) && before == 0 {
++                tracelimit::warn_ratelimited!("virtio-input: guest posts no buffers, dropping events");
 +            }
 +            while !state.pending.is_empty() {
 +                match Pin::new(&mut state.eventq).poll_next(cx) {
@@ -714,6 +764,23 @@ index 0000000..e443c47
 +        out.clear();
 +        mouse_events(&mut last, MouseData { button_mask: 1, x: 11, y: 20 }, &mut out);
 +        assert_eq!(out.len(), 3, "no button edge");
++    }
++
++    #[test]
++    fn overflow_resends_state_instead_of_losing_a_release() {
++        let seen = Seen { buttons: 0, xy: (5, 6), keys: Default::default() };
++        let mut q: VecDeque<_> = (0..=MAX_PENDING).map(|_| event(EV_KEY, BTN_LEFT, 1)).collect();
++        assert!(bound(&mut q, &seen));
++        let v: Vec<_> = q.iter().map(|e| (u16::from_le_bytes([e[2], e[3]]), e[4])).collect();
++        assert!(v.contains(&(BTN_LEFT, 0)), "left released: {v:?}");
++        let mut kb = Seen::default();
++        kb.keys.insert(30, false);
++        let mut q: VecDeque<_> = (0..=MAX_PENDING).map(|_| event(EV_KEY, 30, 1)).collect();
++        assert!(bound(&mut q, &kb));
++        assert_eq!(q.len(), 2);
++        assert_eq!(q[0], event(EV_KEY, 30, 0));
++        let mut small = VecDeque::from([event(EV_SYN, SYN_REPORT, 0)]);
++        assert!(!bound(&mut small, &kb));
 +    }
 +}
 diff --git a/vm/devices/virtio/virtio_input/src/resolver.rs b/vm/devices/virtio/virtio_input/src/resolver.rs
