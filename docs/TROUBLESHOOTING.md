@@ -30,10 +30,11 @@ Server 2022 Setup did not get past its boot logo without VMBus (debug build, up 
 Linux's log shows the PCAT firmware still advertises VMBus, `hv_vmbus: hv_post_msg() failed`), so
 `vm_install_windows` refuses `nested_virt`.
 
-Stock OpenVMM refuses `--pcat` with `--no-vmbus` and has no `--virtio-input`. Apply
-`scripts/openvmm-nested.patch` to the OpenVMM checkout (it is against microsoft/openvmm 3410437) and build it,
-e.g. `git -C D:\BUILD\openvmm apply <rhyper>\scripts\openvmm-nested.patch`, then `scripts/install.ps1` (or
-`-OpenVmm` with a separate checkout). The patch: PCAT without VMBus (no IDE accelerator, high MMIO range kept),
+Stock OpenVMM refuses `--pcat` with `--no-vmbus` and has no `--virtio-input`. `scripts/install.ps1` therefore
+ships a patched OpenVMM: it makes `D:\BUILD\openvmm-nested` (`-NestedOpenVmm`) as a git worktree of the
+`-OpenVmm` checkout when missing, applies `scripts/openvmm-nested.patch` (against microsoft/openvmm 3410437) once,
+and builds there; the `-OpenVmm` checkout itself is not changed. If the patch no longer applies after updating
+OpenVMM, the install stops with the `git apply` error. The patch: PCAT without VMBus (no IDE accelerator, high MMIO range kept),
 virtio on plain PCI without VMBus (32-bit BAR on the PCAT bus, one chipset name per slot), virtio-blk on PCI, and a
 new `virtio_input` device.
 
