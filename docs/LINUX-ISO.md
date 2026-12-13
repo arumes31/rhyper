@@ -58,6 +58,7 @@ first user; Alpine: `wheel` with a sudoers drop-in; Fedora/Rocky: `wheel`); root
 | Rocky 10.3 | Rocky-10.3-x86_64-minimal.iso | UEFI | installed, rebooted from disk, agent, curl |
 | Ubuntu Desktop 24.04.5 | ubuntu-24.04.5.1-desktop-amd64.iso | UEFI | installed, rebooted from disk, agent, curl (not preinstalled; apt), GDM; the synthetic mouse works |
 | Ubuntu Desktop 26.04.1 | ubuntu-26.04.1-desktop-amd64.iso | UEFI | as Ubuntu Desktop 24.04 |
+| Kali 2026.3 | kali-linux-2026.3-installer-amd64.iso | UEFI | installed with no input (about 37 min), rebooted from disk, agent, curl; kernel 7.1.5+kali |
 
 Pitfalls found on the way: the Desktop installer's late-commands have no `curtin` (the agent goes in with
 chroot); BIOS GRUB drops keys typed 10 ms apart (keys are paced 60 ms); Alpine runs a getty on ttyS1, the

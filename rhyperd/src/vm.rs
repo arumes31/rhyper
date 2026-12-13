@@ -21,9 +21,6 @@ pub fn op_lock(name: &str) -> Arc<Mutex<()>> {
     lock(&OPS).get_or_insert_with(HashMap::new).entry(name.to_string()).or_default().clone()
 }
 
-/// Per-VM agent channel lock: OpenVMM's COM2 listener takes one connection, so concurrent agent calls
-/// (vm_exec, the guest IP refresh) take turns instead of opening competing connections.
-static AGENT_OPS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
 
 /// Every running VM's OpenVMM process, by name: started by this daemon or adopted from an earlier one.
 static VMS: Mutex<Option<HashMap<String, Proc>>> = Mutex::new(None);
@@ -113,6 +110,7 @@ fn winsxs_scan(prefix: &str, file: &str) -> Option<String> {
 /// VMs paused through OpenVMM's console (its REPL).
 /// name -> (last refresh, IPs, refresh running)
 static IPS: Mutex<Option<HashMap<String, (Option<std::time::Instant>, Vec<String>, bool)>>> = Mutex::new(None);
+static AGENT_CALLS: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
 static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn paused(name: &str) -> bool { lock(&PAUSED).iter().any(|n| n == name) }
@@ -627,7 +625,7 @@ impl Store {
         let mut g = lock(&IPS);
         let map = g.get_or_insert_with(HashMap::new);
         let e = map.entry(vm.name.clone()).or_insert((None, Vec::new(), false));
-        if !e.2 && e.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
+        if !e.2 && !paused(&vm.name) && e.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
             e.2 = true;
             let (store, vm) = (Store { root: self.root.clone(), openvmm: self.openvmm.clone() }, vm.clone());
             std::thread::spawn(move || {
@@ -1047,7 +1045,7 @@ impl Store {
         lock(&IPS).get_or_insert_with(HashMap::new).remove(name);
         lock(&CPU).get_or_insert_with(HashMap::new).remove(name);
         lock(&PAUSED).retain(|n| n != name);
-        lock(&AGENT_OPS).get_or_insert_with(HashMap::new).remove(name);
+        lock(&AGENT_CALLS).remove(name);
         crate::linux::forget_job(name);
         Ok(())
     }
@@ -1062,8 +1060,9 @@ impl Store {
         let vm = self.load(name)?;
         if !vm.agent { return Err(format!("{name} has no guest agent (create it with agent: true)")); }
         if !running(name) { return Err(format!("{name} is not running")); }
-        let ch = lock(&AGENT_OPS).get_or_insert_with(HashMap::new).entry(name.to_string()).or_default().clone();
-        let _turn = lock(&ch);
+        // one call per VM at a time: OpenVMM's COM2 listener takes a single connection
+        let turn = lock(&AGENT_CALLS).entry(name.to_string()).or_default().clone();
+        let _one = lock(&turn);
         // take the connection out so a long command does not block other VMs' calls
         let (port, conn) = {
             let mut g = lock(&AGENTS);
