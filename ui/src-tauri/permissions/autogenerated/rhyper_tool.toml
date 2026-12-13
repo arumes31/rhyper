@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rhyper-tool"
+description = "Enables the rhyper_tool command without any pre-configured scope."
+commands.allow = ["rhyper_tool"]
+
+[[permission]]
+identifier = "deny-rhyper-tool"
+description = "Denies the rhyper_tool command without any pre-configured scope."
+commands.deny = ["rhyper_tool"]
