@@ -100,7 +100,9 @@ e_restore() {
 }
 e_query() {
   o=$(mktemp); ro="-c default_transaction_read_only=on"; [ "$WRITE" = 1 ] && ro=
-  query_text | runuser -u postgres -- env PGOPTIONS="$ro" psql -X -v ON_ERROR_STOP=1 -p "$CP" -d "${DB:-postgres}" -A -F'	' --pset footer=off > "$o" 2>&1; rc=$?
+  # -c sends the text to the server as is: psql meta-commands (\! runs a shell) are not interpreted
+  no_client_cmds '^[[:space:]]*\\' 'psql backslash'
+  runuser -u postgres -- env PGOPTIONS="$ro" psql -X -v ON_ERROR_STOP=1 -p "$CP" -d "${DB:-postgres}" -A -F'	' --pset footer=off -c "$(query_text)" > "$o" 2>&1; rc=$?
   cap "$o"; rm -f "$o"; return $rc
 }
 e_logs() { tail -n "$LINES" "/var/log/postgresql/postgresql-$CV-$CN.log" 2>/dev/null || journalctl -u "$UNIT" -n "$LINES" --no-pager; }

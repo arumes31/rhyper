@@ -6,7 +6,8 @@ SQLCMD=/opt/mssql-tools18/bin/sqlcmd
 mport() { p=$(sed -n 's/^tcpport *= *//p' /var/opt/mssql/mssql.conf 2>/dev/null | head -1); echo "${p:-1433}"; }
 # sq: sqlcmd as the login in SU/SP (the password goes in the environment, not the command line)
 sq() { SQLCMDPASSWORD="$SP" "$SQLCMD" -S "127.0.0.1,$(mport)" -U "$SU" -C -b -l 15 "$@"; }
-sqt() { sq -h -1 -W -s '|' -Q "SET NOCOUNT ON; $1"; }
+# the batch goes on stdin: it can hold passwords (CREATE LOGIN), and argv shows in the process list
+sqt() { printf '%s\nGO\n' "SET NOCOUNT ON; $1" | sq -h -1 -W -s '|' -i /dev/stdin; }
 can() { SU=$1 SP=$2; [ -n "$SP" ] && LASTERR=$(sq -Q 'SELECT 1' 2>&1); }
 # Right after a (re)start SQL Server first refuses connections, then fails database access with
 # Msg 904 "cannot be autostarted during server shutdown or startup" until startup recovery is done: wait for both.
@@ -99,10 +100,12 @@ e_revoke() { sqt "USE [$DB]; DROP USER IF EXISTS [$U];" && echo "revoked $U on $
 e_backup() { f=$(backup_path .bak); chown mssql:mssql "$BK"; sqt "BACKUP DATABASE [$DB] TO DISK = N'$f' WITH INIT" && echo "$f"; }
 e_restore() { chown mssql "$BK/$FILE"; sqt "RESTORE DATABASE [$DB] FROM DISK = N'$BK/$FILE' WITH REPLACE" >/dev/null && echo "restored $FILE into $DB"; }
 e_query() {
+  # !! runs a shell; :r, :out, :error and :perftrace read or write files; -X disables !! and :ED as well
+  no_client_cmds '^[[:space:]]*(!!|:)' 'sqlcmd'
   o=$(mktemp); q=$(mktemp)
   # read-only: run it in a transaction that is rolled back
   { [ "$WRITE" = 1 ] || echo "SET XACT_ABORT ON; BEGIN TRANSACTION;"; query_text; echo; [ "$WRITE" = 1 ] || echo "IF @@TRANCOUNT > 0 ROLLBACK;"; } > "$q"
-  sq -d "${DB:-master}" -W -s '	' -i "$q" > "$o" 2>&1; rc=$?
+  sq -X -d "${DB:-master}" -W -s '	' -i "$q" > "$o" 2>&1; rc=$?
   cap "$o"; rm -f "$o" "$q"; return $rc
 }
 e_logs() {
@@ -119,7 +122,9 @@ e_import() {
       chown mssql "$BK/$FILE"
       dd=$(sqt "SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(400))"); ld=$(sqt "SELECT CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(400))")
       # each logical file moves to the instance's data or log folder, named after the target database
-      mv=$(sqt "RESTORE FILELISTONLY FROM DISK = N'$BK/$FILE'" | awk -F'|' -v db="$DB" -v dd="$dd" -v ld="$ld" '$1 != "" { i++; d = ($3 == "L") ? ld : dd; x = ($3 == "L") ? ".ldf" : ".mdf"; if ($3 == "D" && i > 1) x = "_" i ".ndf"; printf ", MOVE N%c%s%c TO N%c%s%s%s%c", 39, $1, 39, 39, d, db, x, 39 }')
+      # logical names come from the file: split on the unit separator (not |, which a name may hold) and double their '
+      us=$(printf '\037')
+      mv=$(printf '%s\nGO\n' "SET NOCOUNT ON; RESTORE FILELISTONLY FROM DISK = N'$BK/$FILE'" | sq -h -1 -W -s "$us" -i /dev/stdin | awk -F"$us" -v db="$DB" -v dd="$dd" -v ld="$ld" '$1 != "" { i++; n = $1; gsub(/\047/, "\047\047", n); d = ($3 == "L") ? ld : dd; x = ($3 == "L") ? ".ldf" : ".mdf"; if ($3 == "D" && i > 1) x = "_" i ".ndf"; printf ", MOVE N%c%s%c TO N%c%s%s%s%c", 39, n, 39, 39, d, db, x, 39 }')
       r=; [ "$REPLACE" = 1 ] && r=", REPLACE"
       sqt "RESTORE DATABASE [$DB] FROM DISK = N'$BK/$FILE' WITH RECOVERY$r$mv" >/dev/null || return 1 ;;
     sql|sql.gz|sql.zip)

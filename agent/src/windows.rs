@@ -26,6 +26,16 @@ pub fn command(msg: &super::Msg) -> std::process::Command {
     c
 }
 
+/// PowerShell reading its whole script from stdin (exec_stdin): `-Command -` would run it line by line and break
+/// multi-line statements, so read it all and dot-source it as one script block (dot-sourced, `$script:` names the
+/// same scope as the script's own top level, as with -Command). The command line holds only this text.
+pub fn stdin_command() -> std::process::Command {
+    let mut c = std::process::Command::new("powershell.exe");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", "$s = [Console]::In.ReadToEnd(); . ([scriptblock]::Create($s))"]);
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
 /// Guest details as one JSON object: os, kernel, hostname, uptime_s, memory, ips and logged-on users.
 pub const INFO_PS: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
 $os = Get-CimInstance Win32_OperatingSystem
@@ -150,6 +160,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(r["code"].as_i64(), Some(0), "{r}");
         assert!(r["out"].as_str().unwrap().to_ascii_lowercase().contains("cmd.exe"), "{r}");
+    }
+
+    #[test]
+    fn exec_stdin_keeps_the_script_off_the_command_line() {
+        let sh = "$Secret = 'Pw-not-in-argv'\n$v = $null\nfunction S { $script:v = 'set' }\nfunction F($a) {\n  \"got $a $v\"\n}\nS\nF multi\n(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").CommandLine\nexit 4";
+        let mut m = msg(sh, "");
+        m.op = "exec_stdin".into();
+        let r = run(&m, "S");
+        let out = r["out"].as_str().unwrap();
+        assert!(r["code"] == 4 && out.starts_with("got multi set"), "{r}");
+        assert!(!out.contains("Pw-not-in-argv") && out.contains("ReadToEnd"), "the command line holds only the fixed reader: {out}");
     }
 
     #[test]

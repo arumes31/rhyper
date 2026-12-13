@@ -6,7 +6,9 @@ UNIT=redis-server; systemctl cat redis-server >/dev/null 2>&1 || UNIT=redis
 rport() { p=$(ss -Hltnp 2>/dev/null | grep '"redis-server"' | awk '{print $4}' | sed 's/.*://' | head -1); [ -n "$p" ] || p=$(sed -n 's/^port  *//p' "$CONF" 2>/dev/null | tail -1); echo "${p:-6379}"; }
 setconf() { sed -i "/^$1 /d" "$CONF"; echo "$1 $2" >> "$CONF"; }
 # R runs redis-cli as rhyper; RU/RA pick a login that works (rhyper, the caller's, requirepass, or none)
-R() { REDISCLI_AUTH="$RA" redis-cli --no-auth-warning -p "$(rport)" ${RU:+--user "$RU"} "$@"; }
+R() { if [ -n "$RA" ]; then REDISCLI_AUTH="$RA" redis-cli --no-auth-warning -p "$(rport)" ${RU:+--user "$RU"} "$@"; else redis-cli -p "$(rport)" "$@"; fi; }
+# Rin: one command on redis-cli's stdin, for those holding a password (argv shows in the process list)
+Rin() { printf '%s\n' "$1" | R; }
 # redis-cli goes on as the default user when AUTH fails: check who we are
 ok() { [ "$(R ACL WHOAMI 2>/dev/null)" = "${RU:-default}" ]; }
 login() {
@@ -20,7 +22,7 @@ e_access() {
   if [ "$OP" = revoke ]; then login; R ACL DELUSER rhyper >/dev/null; save; echo "rhyper admin access: removed (ACL user rhyper deleted)"; return 0; fi
   RU=rhyper RA=$RHP; ok && { echo "rhyper admin access: ACL user rhyper"; return 0; }
   login || return 1
-  R ACL SETUSER rhyper on ">$RHP" '~*' '&*' +@all >/dev/null || die "cannot add the ACL user rhyper"
+  Rin "ACL SETUSER rhyper on >$RHP ~* &* +@all" | grep -qx OK || die "cannot add the ACL user rhyper"
   save; echo "rhyper admin access: granted (added ACL user rhyper)"
 }
 # persist ACL changes in an ACL file (redis.conf is not writable by the redis user); the first time, the current users
@@ -58,12 +60,12 @@ e_configure() {
 e_user_set() {
   [ -n "$U" ] && [ -n "$P" ] || die "user and password are needed"
   login || return 1
-  if [ "$U" = default ]; then R ACL SETUSER default on resetpass ">$P" '~*' '&*' +@all >/dev/null
+  if [ "$U" = default ]; then Rin "ACL SETUSER default on resetpass >$P ~* &* +@all" >/dev/null
   elif [ "$1" = admin ]; then
-    R ACL SETUSER "$U" on resetpass ">$P" '~*' '&*' +@all >/dev/null
+    Rin "ACL SETUSER $U on resetpass >$P ~* &* +@all" >/dev/null
     # no anonymous logins: the default user gets the same password (requirepass)
-    R ACL SETUSER default on resetpass ">$P" >/dev/null
-  else R ACL SETUSER "$U" on resetpass ">$P" >/dev/null; fi
+    Rin "ACL SETUSER default on resetpass >$P" >/dev/null
+  else Rin "ACL SETUSER $U on resetpass >$P" >/dev/null; fi
   save; echo "user $U set"
 }
 e_health() {
@@ -114,7 +116,9 @@ e_uninstall() { need_apt; systemctl stop "$UNIT"; apt_get remove -y redis redis-
 e_db_exists() { [ "$(R -n "$(n=${DB#db}; echo ${n:-0})" DBSIZE)" -gt 0 ] 2>/dev/null; }
 e_import() {
   case "$FMT" in
-    rdb) e_restore || return 1; sleep 1 ;;
+    rdb) # a snapshot replaces every numbered database, not only the target
+      [ "$REPLACE" = 1 ] || ! R INFO keyspace | grep -q '^db' || die "an RDB snapshot replaces every Redis database and some hold keys: give replace: true and confirm: true"
+      e_restore || return 1; sleep 1 ;;
     aof|aof.gz) [ "$REPLACE" = 1 ] && R -n "$(n=${DB#db}; echo ${n:-0})" FLUSHDB >/dev/null
       # an AOF is Redis commands in RESP: replay it
       cat_src | R --pipe || return 1 ;;

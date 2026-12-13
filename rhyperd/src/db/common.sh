@@ -13,6 +13,8 @@ fw_open() {
 }
 # SQL text from the request (base64, so it needs no quoting)
 query_text() { printf %s "$Q64" | base64 -d; }
+# query runs SQL only: client commands that run programs or touch files (as root in the guest) are refused
+no_client_cmds() { if query_text | grep -Eiq -- "$1"; then die "query: $2 client commands are not allowed (they run programs or touch files in the guest); send SQL only"; fi; }
 # name|size|mtime of the backup files
 list_backups() { mkdir -p "$BK"; find "$BK" -maxdepth 1 -type f -printf '%f|%s|%Ts\n' | sort; }
 backup_path() { mkdir -p "$BK"; chmod 700 "$BK"; [ -n "$FILE" ] || FILE="${DB:-all}-$(date +%Y%m%d-%H%M%S)$1"; echo "$BK/$FILE"; }

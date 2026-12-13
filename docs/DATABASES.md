@@ -28,10 +28,13 @@ managed: run them in a Linux VM.
 ## Security defaults
 
 - **Passwords** go only into the signed agent request. They are never written to `vm.json`, logs or the host's
-  disk, and are masked (`********`) in what the tool returns. Inside the guest a script briefly sees them in its own
-  command line (`/bin/sh -c`, readable by root); tools get them through the environment (`PGPASSWORD`, `MYSQL_PWD`,
-  `REDISCLI_AUTH`, `SQLCMDPASSWORD`), never as arguments. Passwords rhyper puts into SQL are 8-128 printable ASCII
-  characters without spaces, quotes, `\`, `` ` `` or `$`. SQL Server also applies its password policy (three of
+  disk, and are masked (`********`) in what the tool returns. The agent hands the script to the guest's shell on
+  stdin (op `exec_stdin`), so passwords never show in the guest's process list; agents older than this refuse the
+  op and rhyper asks you to update them with `vm_agent_install`. Inside the script, tools get passwords through the
+  environment (`PGPASSWORD`, `MYSQL_PWD`, `REDISCLI_AUTH`, `SQLCMDPASSWORD`) or stdin (SQL with `PASSWORD`, Redis
+  `ACL SETUSER`), never as arguments. Every password (`password`, `admin_password`) is 8-128 printable ASCII
+  characters without spaces, quotes, `\`, `` ` `` or `$`: PowerShell also ends a quoted string at the typographic
+  quotes U+2018-U+201B, so nothing outside ASCII is accepted. SQL Server also applies its password policy (three of
   upper, lower, digit, symbol; not containing the login name).
 - **Authentication is always on**: PostgreSQL adds `scram-sha-256` lines for network logins (local socket logins
   stay `peer`), MariaDB users need a password over TCP, Redis gets a default-user password (requirepass) and ACL
@@ -69,10 +72,10 @@ login, SYSTEM's sysadmin membership) and deletes the sealed secret.
 | `databases`, `create_database`, `drop_database` | Redis: the numbered databases (`db0`...), drop flushes one. Drop needs `confirm: true` |
 | `users`, `create_user`, `set_password`, `drop_user`, `grant`, `revoke` | `privileges`: read, write or all on `database` |
 | `backup`, `backups`, `restore` | files in the guest: `/var/backups/rhyper/<engine>`, `/var/opt/mssql/backup`, `C:\rhyper\db-backups`. Restore needs `confirm: true` |
-| `download`, `upload` | a backup file to or from the host (`host_path`, up to 24 MB through the agent) |
+| `download`, `upload` | a backup file to or from the host (`host_path`, up to 24 MB through the agent). Never a path in the VM store; download only creates a new file |
 | `import` | from a guest file, a host file (`host_path`) or a URL; see below. Background job: `import_status` |
 | `copy` | backup here, import into `target_vm` (same host) as `target_database` |
-| `query` | `sql` (Redis: commands one per line), `max_rows`; read-only unless `write: true` (a read-only transaction or a rolled-back one: a guard against mistakes, not a security boundary) |
+| `query` | `sql` (Redis: commands one per line), `max_rows`; read-only unless `write: true` (a read-only transaction or a rolled-back one: a guard against mistakes, not a security boundary). SQL only: client commands that run programs or touch files are refused (psql `\` meta-commands, mysql `system`/`\!`/`tee`/`source`/`pager`, sqlcmd `!!` and `:` commands) |
 | `config` | `port`, `listen`, `memory_mb`; `forward: add/remove` with `host_port` changes the VM's port forward (VM stopped) |
 | `logs` | the engine log's tail (`lines`) |
 | `upgrade` | the newest packages of the installed major version (Linux) |
@@ -84,7 +87,7 @@ login, SYSTEM's sysadmin membership) and deletes the sealed secret.
 |---|---|
 | PostgreSQL | plain `.sql` (psql), `pg_dump` custom or tar (`pg_restore --no-owner`) |
 | MariaDB/MySQL | `.sql` |
-| Redis | RDB (service stopped, `dump.rdb` replaced, started) or AOF (replayed with `redis-cli --pipe`) |
+| Redis | RDB (service stopped, `dump.rdb` replaced, started; it replaces every numbered database, so it needs `replace` and `confirm` when any holds keys) or AOF (replayed with `redis-cli --pipe`) |
 | SQL Server | `.bak` (`RESTORE FILELISTONLY`, then `RESTORE ... WITH MOVE` to the instance's data and log folders) or a `.sql` script; `.bacpac` needs sqlpackage and is refused |
 
 `.gz` and `.zip` are unpacked. The format comes from the file name and its first bytes. The target database is

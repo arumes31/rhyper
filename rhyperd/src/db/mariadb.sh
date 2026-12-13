@@ -97,7 +97,10 @@ e_backup() { f=$(backup_path .sql); d=$(command -v mariadb-dump || command -v my
 e_restore() { my_ -e "CREATE DATABASE IF NOT EXISTS $Q$DB$Q" && my_ "$DB" < "$BK/$FILE" && echo "restored $FILE into $DB"; }
 e_query() {
   o=$(mktemp); ro="SET SESSION TRANSACTION READ ONLY;"; [ "$WRITE" = 1 ] && ro=
-  { echo "$ro"; query_text; } | my_ -B ${DB:+-D "$DB"} > "$o" 2>&1; rc=$?
+  # system / \! run a shell, tee / \T write files, source / \. read them, pager / edit run programs
+  no_client_cmds '\\[!T.Pe]|^[[:space:]]*(system|tee|source|pager|edit)([[:space:]]|$)' 'mysql'
+  sc=; $(cli) --help 2>/dev/null | grep -q -- '--system-command' && sc=--skip-system-command
+  { echo "$ro"; query_text; } | my_ -B $sc ${DB:+-D "$DB"} > "$o" 2>&1; rc=$?
   cap "$o"; rm -f "$o"; return $rc
 }
 e_logs() { journalctl -u "$UNIT" -n "$LINES" --no-pager; }

@@ -131,7 +131,7 @@ pub(crate) fn vars(a: &Value, windows: bool) -> Result<Vec<(&'static str, String
         None => {}
     }
     if let Some(p) = s("admin_password") {
-        if p.contains('\'') || p.chars().any(char::is_control) { return Err("admin_password: no single quotes or control characters".into()); }
+        password("admin_password", &p)?;
         v.push(("AP", p));
     }
     if let Some(d) = s("database") { ident("database", &d)?; v.push(("DB", d)); }
@@ -192,7 +192,18 @@ pub(crate) fn vars(a: &Value, windows: bool) -> Result<Vec<(&'static str, String
         if !["custom", "tar", "rdb", "aof", "aof.gz", "bak", "sql", "sql.gz", "sql.zip"].contains(&f.as_str()) { return Err(format!("unknown import format {f}")); }
         v.push(("FMT", f));
     }
+    // every value goes into a quoted script string ('...' in sh and PowerShell): PowerShell also ends such a string
+    // at the typographic quotes U+2018-U+201B, so only ASCII without ' passes, whatever check made the value
+    if let Some((k, _)) = v.iter().find(|(_, x)| !x.is_ascii() || x.contains('\'') || x.chars().any(|c| c.is_ascii_control())) { return Err(format!("{k}: printable ASCII only, without '")); }
     Ok(v)
+}
+
+/// Runs a script in the guest with the script on the shell's stdin (agent op exec_stdin), so the passwords in its
+/// prelude never show in the guest's process list.
+fn exec_in(store: &Store, vm: &str, sh: &str, t: Duration) -> Result<(i64, String, String), String> {
+    store.agent_call(vm, "exec_stdin", sh, "", t).map_err(|e| if e.contains("unknown op") {
+        format!("{vm}: its guest agent is too old to take scripts on stdin (rhyper does not put passwords on a command line); update it with vm_agent_install")
+    } else { e })
 }
 
 /// The whole script: prelude, shared library, engine library, main (Linux); or the PowerShell library (Windows).
@@ -272,7 +283,7 @@ fn run(store: &Store, vm: &str, a: &Value, windows: bool) -> Result<(i64, String
     }
     let t = Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(3600).clamp(10, 7200));
     let sh = script(&v, engine, windows);
-    let (code, so, se) = if windows { store.agent_call(vm, "exec", &sh, "", t)? } else { store.exec(vm, &sh, t)? };
+    let (code, so, se) = exec_in(store, vm, &sh, t)?;
     let secrets: Vec<&str> = v.iter().filter(|(k, _)| ["P", "AP", "RHP"].contains(k)).map(|(_, x)| x.as_str()).collect();
     let out = mask(format!("{so}{se}"), &secrets);
     drop(sealed);
@@ -366,7 +377,7 @@ fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 
 /// A guest command's stdout, or the error.
 fn guest(store: &Store, vm: &str, windows: bool, sh: &str, t: Duration) -> Result<String, String> {
-    let (code, so, se) = if windows { store.agent_call(vm, "exec", sh, "", t)? } else { store.exec(vm, sh, t)? };
+    let (code, so, se) = exec_in(store, vm, sh, t)?;
     if code != 0 { return Err(format!("{vm}: {se}{so}")); }
     Ok(so)
 }
@@ -430,6 +441,7 @@ fn copy_db(store: &Store, vm: &str, a: &Value) -> Result<Value, String> {
     if code != 0 { return Err(format!("backup on {vm}: {out}")); }
     let tmp = std::env::temp_dir().join(format!("rhyper-dbcopy-{}-{file}", std::process::id()));
     let host = tmp.display().to_string();
+    let _ = std::fs::remove_file(&tmp); // download creates a new file only
     let r = (|| {
         copy(store, vm, &json!({ "action": "download", "engine": engine, "file": file, "host_path": host }))?;
         let mut i = a.clone();
@@ -444,39 +456,57 @@ fn copy_db(store: &Store, vm: &str, a: &Value) -> Result<Value, String> {
     r.map(|mut v| { v["source"] = json!(format!("{vm}/{}", a.get("database").and_then(Value::as_str).unwrap_or(""))); v })
 }
 
+/// download and upload never touch the VM store (vm.json, agent and database keys): a host_path there is refused,
+/// with links resolved, for every client.
+fn outside_store(store: &Store, host: &str) -> Result<(), String> {
+    let p = std::path::Path::new(host);
+    let canon = std::fs::canonicalize(p).or_else(|_| p.parent().filter(|d| !d.as_os_str().is_empty()).map(std::fs::canonicalize)
+        .unwrap_or_else(|| std::env::current_dir()).map(|d| d.join(p.file_name().unwrap_or_default())));
+    let root = std::fs::canonicalize(&store.root).unwrap_or_else(|_| store.root.clone());
+    match canon {
+        Ok(c) if !c.starts_with(&root) => Ok(()),
+        Ok(_) => Err(format!("{host}: download and upload do not use the VM store ({}); pick another folder", store.root.display())),
+        Err(e) => Err(format!("{host}: {e}")),
+    }
+}
+
 /// Max bytes download and upload move (base64 through the agent).
 const COPY_MAX: u64 = 24 << 20;
 
 /// download: a backup file from the guest to host_path; upload: host_path into the guest's backup folder.
 fn copy(store: &Store, vm: &str, a: &Value) -> Result<String, String> {
+    let host = a.get("host_path").and_then(Value::as_str).filter(|p| !p.is_empty()).ok_or("missing argument: host_path")?;
+    outside_store(store, host)?;
     let windows = is_windows(store, vm)?;
     let v = vars(a, windows)?;
     let file = v.iter().find(|(k, _)| *k == "FILE").map(|x| x.1.clone()).ok_or("missing argument: file")?;
-    let host = a.get("host_path").and_then(Value::as_str).filter(|p| !p.is_empty()).ok_or("missing argument: host_path")?;
     let engine = a["engine"].as_str().unwrap_or("");
     let dir = backup_dir(engine, windows);
     let t = Duration::from_secs(600);
     let ex = |sh: &str| -> Result<String, String> {
-        let (code, so, se) = if windows { store.agent_call(vm, "exec", sh, "", t)? } else { store.exec(vm, sh, t)? };
+        let (code, so, se) = exec_in(store, vm, sh, t)?;
         if code != 0 { return Err(format!("guest: {se}{so}")); }
         Ok(so)
     };
     let b64 = base64::engine::general_purpose::STANDARD;
     if a["action"] == "download" {
+        if std::path::Path::new(host).exists() { return Err(format!("{host} exists: download only creates a new file")); }
         let size = if windows { ex(&format!("(Get-Item '{dir}\\{file}').Length"))? } else { ex(&format!("stat -c %s '{dir}/{file}'"))? };
         let size: u64 = size.trim().parse().map_err(|_| format!("no backup {file} in {dir}"))?;
         if size > COPY_MAX { return Err(format!("{file} is {size} bytes; download copies up to {COPY_MAX}")); }
         let data = if windows { ex(&format!("[Convert]::ToBase64String([IO.File]::ReadAllBytes('{dir}\\{file}'))"))? } else { ex(&format!("base64 -w0 '{dir}/{file}'"))? };
         let bytes = b64.decode(data.trim()).map_err(|e| e.to_string())?;
-        std::fs::write(host, &bytes).map_err(|e| format!("{host}: {e}"))?;
+        // a new file only: download never overwrites what is there
+        std::fs::OpenOptions::new().write(true).create_new(true).open(host).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes)).map_err(|e| format!("{host}: {e}"))?;
         return Ok(format!("copied {dir}/{file} ({} bytes) to {host}", bytes.len()));
     }
+    let len = std::fs::metadata(host).map_err(|e| format!("{host}: {e}"))?.len();
+    if len > COPY_MAX { return Err(format!("{host} is {len} bytes; upload copies up to {COPY_MAX}")); }
     let bytes = std::fs::read(host).map_err(|e| format!("{host}: {e}"))?;
-    if bytes.len() as u64 > COPY_MAX { return Err(format!("{host} is {} bytes; upload copies up to {COPY_MAX}", bytes.len())); }
     let part = if windows { format!("{dir}\\{file}.part") } else { format!("{dir}/{file}.part") };
     ex(&if windows { format!("New-Item -ItemType Directory -Force '{dir}' | Out-Null; Set-Content -LiteralPath '{part}' -Value $null") } else { format!("mkdir -p '{dir}' && : > '{part}'") })?;
-    // chunks stay under the guest's command-line limits (Linux 128 KiB per argument, Windows 32 Ki characters)
-    for c in bytes.chunks(if windows { 18_000 } else { 64_000 }) {
+    // scripts go on stdin (no command-line limit); a chunk's base64 stays under the agent's 1 MiB request line
+    for c in bytes.chunks(512_000) {
         let e = b64.encode(c);
         ex(&if windows { format!("$f = [IO.File]::Open('{part}', 'Append'); $b = [Convert]::FromBase64String('{e}'); $f.Write($b, 0, $b.Length); $f.Close()") } else { format!("printf %s '{e}' | base64 -d >> '{part}'") })?;
     }
@@ -574,19 +604,63 @@ mod tests {
                 assert!(s.contains(if windows { "$P = 'Secret-pw-123'" } else { "P='Secret-pw-123'" }));
                 assert!(!s.contains('\r'));
                 assert!(!s.contains("set -x") && !s.contains("Set-PSDebug"));
-                assert!(s.len() < 30_000, "agent command line limit");
             }
         }
+        // the script goes to the guest on stdin (agent op exec_stdin): the shell's real command line is the agent's
+        // fixed reader (agent/src tests check /proc/<pid>/cmdline and Win32_Process.CommandLine), and inside the
+        // script a password reaches a program only through stdin (heredoc, Rin, sqt) or its environment
+        let src = include_str!("database.rs");
+        assert!(src.matches("\"exec_stdin\"").count() == 1 && !src.contains(&["agent_call(vm, \"ex", "ec\""].concat()) && !src.contains(&["store", ".exec("].concat()));
+        let secret = |l: &str| ["$P", "$AP", "$RHP", "$SP"].iter().any(|v| l.match_indices(v).any(|(i, _)| !l[i + v.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')));
         // libraries never echo the password variables or pass them as arguments
         for lib in [COMMON, engine_lib("postgresql"), engine_lib("mariadb"), engine_lib("redis"), engine_lib("mssql")] {
+            let mut heredoc = false;
             for l in lib.lines() {
+                if heredoc { heredoc = l != "SQL"; continue; }
+                if l.contains("<<SQL") { heredoc = true; }
+                if secret(l) && !l.contains("<<SQL") {
+                    // where a password may stand: an env assignment, a validity check, a sealed-login check, or stdin
+                    let safe = ["PASSWORD=\"$", "PWD=\"$", "AUTH=\"$", "RA=$", "SP=$", "AP=$P", "[ -n \"$P\" ]", "[ -n \"$AP\" ]", "can ", "Rin \"", "sqt \""];
+                    assert!(safe.iter().any(|x| l.contains(x)), "a password may reach a command line: {l}");
+                    assert!(!l.contains("R ACL") && !l.contains("-Q \""), "{l}");
+                }
                 assert!(!l.contains("echo \"$P") && !l.contains("echo \"$AP") && !l.contains("echo \"$RHP"), "{l}");
                 assert!(!l.contains("-p\"$P") && !l.contains("-a \"$") && !l.contains("-P \"$P"), "{l}");
             }
         }
         assert_eq!(mask("pw Secret-pw-123 x".into(), &["Secret-pw-123"]), "pw ******** x");
+        // PowerShell ends a '...' string at U+2018-U+201B too: every secret is ASCII without quotes
+        for p in ["x\u{2019}; Start-Process calc; #", "x\u{2018}y-long-pw", "x\u{201A}y-long-pw", "x\u{201B}y-long-pw", "pässwort-123", "a'b-long-pw"] {
+            for k in ["password", "admin_password"] {
+                let mut a = json!({ "action": "create_user", "engine": "mssql", "user": "u", "password": "Fine-pw-123" });
+                a[k] = json!(p);
+                assert!(vars(&a, true).is_err(), "{k}={p}");
+            }
+        }
         let q = vars(&json!({ "action": "query", "engine": "postgresql", "sql": "SELECT 'it''s'; DROP" }), false).unwrap();
         assert!(q.iter().all(|(_, v)| !v.contains('\'')), "sql goes base64");
+    }
+
+    #[test]
+    fn copy_stays_out_of_the_store_and_never_overwrites() {
+        let base = std::env::temp_dir().join(format!("rhyper-dbcopy-test-{}", std::process::id()));
+        let root = base.join("vms");
+        std::fs::create_dir_all(root.join("v1")).unwrap();
+        std::fs::write(root.join("v1").join("vm.json"), "{}").unwrap();
+        let store = Store { root: root.clone(), openvmm: "openvmm.exe".into() };
+        for p in [root.join("v1").join("vm.json"), root.join("v1").join("agent.key"), root.join("v1").join("db-redis.key"), root.join("x.bak")] {
+            assert!(outside_store(&store, &p.display().to_string()).unwrap_err().contains("VM store"), "{}", p.display());
+        }
+        // a path that walks back in with .. resolves into the store too
+        let sneaky = base.join("out").join("..").join("vms").join("v1").join("vm.json");
+        std::fs::create_dir_all(base.join("out")).unwrap();
+        assert!(outside_store(&store, &sneaky.display().to_string()).is_err());
+        assert!(outside_store(&store, &base.join("out").join("db.bak").display().to_string()).is_ok());
+        // download refuses before it talks to any guest
+        let e = copy(&store, "v1", &json!({ "action": "download", "engine": "postgresql", "file": "x.dump", "host_path": root.join("v1").join("vm.json").display().to_string() }));
+        assert!(e.is_err());
+        assert_eq!(std::fs::read_to_string(root.join("v1").join("vm.json")).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

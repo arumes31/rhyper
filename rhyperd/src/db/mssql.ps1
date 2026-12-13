@@ -98,7 +98,10 @@ function UserSet([switch]$Admin) {
 function Health {
   if ((Sql 'SELECT 1' | Select-Object -Skip 1) -ne '1') { Die 'health: SELECT 1 failed' }
   if ($U -and $P) {
-    $c = New-Object System.Data.SqlClient.SqlConnection "Server=tcp:127.0.0.1,$PORT;User ID=$U;Password=$P;TrustServerCertificate=True;Connect Timeout=15"
+    # the builder quotes each value: a password holding ;Integrated Security=true stays a password
+    $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $b['Data Source'] = "tcp:127.0.0.1,$PORT"; $b['User ID'] = $U; $b['Password'] = $P; $b['TrustServerCertificate'] = $true; $b['Connect Timeout'] = 15
+    $c = New-Object System.Data.SqlClient.SqlConnection $b.ConnectionString
     try { $c.Open(); $c.Close() } catch { Die "health: login as $U failed" }
     "health: ok (SELECT 1; $U logs in over TCP $PORT)"
   } else { 'health: ok (SELECT 1)' }
@@ -145,7 +148,7 @@ switch ($ACTION) {
     $ld = Sql "SELECT CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(400))" | Select-Object -Skip 1
     $i = 0; $mv = (Sql "RESTORE FILELISTONLY FROM DISK = N'$BK\$FILE'" | Select-Object -Skip 1 | ForEach-Object {
       $f = $_ -split "`t"; $i++; $log = $f[2] -eq 'L'; $x = if ($log) { '.ldf' } elseif ($i -gt 1) { "_$i.ndf" } else { '.mdf' }
-      ", MOVE N'$($f[0])' TO N'$(if ($log) { $ld } else { $dd })$DB$x'" }) -join ''
+      ", MOVE N'$($f[0] -replace "'", "''")' TO N'$(if ($log) { $ld } else { $dd })$DB$x'" }) -join ''
     $r = if ($REPLACE -eq '1') { ', REPLACE' } else { '' }
     Sql "RESTORE DATABASE [$DB] FROM DISK = N'$BK\$FILE' WITH RECOVERY$r$mv" | Out-Null; "imported $FILE (bak) into $DB"
     $v = Sql "USE [$DB]; SELECT CAST(COUNT(DISTINCT t.object_id) AS varchar) + ' tables, ' + CAST(COALESCE(SUM(p.rows), 0) AS varchar) + ' rows' FROM sys.tables t LEFT JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)" | Select-Object -Skip 1
