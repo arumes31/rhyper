@@ -150,7 +150,12 @@ def join():
         if n not in VMS:  # an existing VM (win11-test): onto the lab switch with its static address
             v = next(x for x in json.loads(m.tool("vm_list")) if x["vm"]["name"] == n)
             if v["vm"]["switch"] != SWITCH:
-                if v["running"]: m.tool("vm_shutdown", name=n, timeout_s=300)
+                if v["running"]:
+                    # a logged-on desktop can veto the ACPI shutdown: force it from inside
+                    m.ps(n, "shutdown.exe /s /t 5 /f")
+                    for _ in range(60):
+                        if not next(x for x in json.loads(m.tool("vm_list")) if x["vm"]["name"] == n)["running"]: break
+                        time.sleep(10)
                 m.tool("vm_configure", name=n, switch=SWITCH, network=False, port_forwards=[])
                 v["running"] = False
             if not v["running"]: m.tool("vm_start", name=n, force=True); time.sleep(90)
