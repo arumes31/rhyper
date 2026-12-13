@@ -251,12 +251,14 @@ function Install-FromManifest($id) {
     $url = & $get 'InstallerUrl'; $type = & $get 'InstallerType'; $silent = & $get 'Silent'; $sha = & $get 'InstallerSha256'
     if (-not $url) { throw "no installer for $id in winget-pkgs" }
     if ($sha -notmatch '^[0-9A-Fa-f]{64}$') { throw "no InstallerSha256 for $id in winget-pkgs" }
-    $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } else { 'exe' }
+    $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } elseif ($type -in 'msix', 'appx') { 'msixbundle' } else { 'exe' }
     $f = "$env:TEMP\$id.$ext"
     Say "downloading $id $ver ($type) from $url"
     Invoke-WebRequest $url -OutFile $f -UseBasicParsing
     # the manifest's hash (winget checks the same one): a swapped download is not run
     if ((Get-FileHash $f -Algorithm SHA256).Hash -ne $sha.ToUpper()) { Remove-Item $f -Force; throw "$id download does not match its winget-pkgs SHA-256" }
+    # an MSIX (PowerShell 7) is no executable: provision it for all users (Add-AppxPackage fails as SYSTEM)
+    if ($ext -eq 'msixbundle') { Add-AppxProvisionedPackage -Online -PackagePath $f -SkipLicense | Out-Null; return }
     if ($ext -eq 'msi') { $p = Start-Process msiexec.exe -ArgumentList "/i `"$f`" /qn /norestart" -Wait -PassThru }
     else {
         if (-not $silent) { $silent = @{ inno = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; nullsoft = '/S'; burn = '/quiet /norestart' }[$type] }
@@ -685,6 +687,7 @@ mod tests {
         assert!(s.starts_with("$Apps = @('Tailscale.Tailscale','Fortinet.FortiClientVPN')\n$DomainUsers = @('CORP\\o''neil')\n$Updates = $true\n"));
         assert!(!s.contains("p<&>") && !s.contains("b&b"), "no passwords in the script");
         assert!(s.contains("RHYPER-SETUP-DONE") && s.contains("OpenSSH.Server") && s.contains("-LocalPort 22"));
+        assert!(s.contains("'msix', 'appx'") && s.contains("Add-AppxProvisionedPackage"), "MSIX manifests are provisioned, not run");
         v.apps.clear();
         assert!(setup_ps1(&v, "apps").starts_with("$Apps = @()\n") && setup_ps1(&v, "apps").contains("$Mode = 'apps'"));
         assert!(opts(&json!({ "admin_user": "a", "admin_password": "b", "apps": ["x; rm"] }), "vm").is_err(), "winget ids are checked");
