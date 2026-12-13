@@ -1,3 +1,5 @@
 agent/install/*.sh text eol=lf
 agent/install/*.service text eol=lf
 agent/install/*.openrc text eol=lf
+# scripts rhyperd sends to Linux guests
+rhyperd/src/db/*.sh text eol=lf
