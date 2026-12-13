@@ -280,6 +280,8 @@ try {
         Mark 'agent'
     }
     foreach ($u in $DomainUsers) { try { Add-LocalGroupMember -Group Administrators -Member $u; Say "added $u to Administrators" } catch { Say "domain user ${u}: $_" } }
+    # VM console: never blank the display (Windows default turns it off after 10 min idle)
+    if ($Mode -eq 'setup') { powercfg /change monitor-timeout-ac 0 | Out-Null; powercfg /change monitor-timeout-dc 0 | Out-Null }
     if ($Mode -eq 'setup' -and -not (Done-State 'ssh')) {
         Say 'phase=ssh'
         $c = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
