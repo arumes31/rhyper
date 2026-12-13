@@ -98,6 +98,12 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
   boot; `vm_install_status` reports progress. `vm_linux_apps` installs Docker, Portainer server/agent,
   Nginx Proxy Manager, watchtower and common tools through the agent. The `docker_lab` e2e builds a
   three-VM Docker lab with them: see [docs/LINUX-LAB.md](docs/LINUX-LAB.md).
+- **Windows Server roles**: `vm_windows_role` configures a static network, AD DS (new forest or extra DC),
+  domain join, OUs/users/groups, DHCP (scope, authorized in AD), an Enterprise Root CA or any server features
+  through the guest agent, idempotently, rebooting and resuming as needed; passwords are per call, never
+  stored, and redacted from its output. `scripts/windows_lab.py` builds an eight-VM lab with it (two DCs, DHCP,
+  DFS namespace and replication, an IIS farm with shared configuration, the Centralized Certificate Store and
+  NLB, AD CS, a Server 2019 member, Windows 11): see [docs/WINDOWS-LAB.md](docs/WINDOWS-LAB.md).
 - **Screen control over MCP** (VMs with a `vnc_port`): `vm_screenshot` (PNG image content, downscaled
   to `max_width`, default 1280), `vm_type`, `vm_keys` (combos like `ctrl+alt+del`, `win+r`, `alt+f4`),
   `vm_mouse` (move, click, double, right, drag in screenshot pixels) and `vm_wait_screen` (until the

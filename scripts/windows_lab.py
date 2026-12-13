@@ -70,10 +70,13 @@ Register-ScheduledTask -TaskName {t} -Action $a -User '{ADMIN}' -Password '{pw}'
 Start-ScheduledTask {t}""")
         # poll from here: a long wait inside one vm_exec would hold the agent, which runs one command at a time.
         # Done once the task has written its output file and is no longer running (it can take a while to start).
-        end = time.time() + timeout; time.sleep(5)
-        while time.time() < end and self.ps(vm, f"if ((Test-Path '{f}.out') -and (Get-ScheduledTask {t}).State -ne 'Running') {{ 'done' }} else {{ 'wait' }}") != "done": time.sleep(10)
-        out = self.ps(vm, f"""Stop-ScheduledTask {t} -ErrorAction SilentlyContinue; Unregister-ScheduledTask {t} -Confirm:$false
+        try:
+            end = time.time() + timeout; time.sleep(5)
+            while time.time() < end and self.ps(vm, f"if ((Test-Path '{f}.out') -and (Get-ScheduledTask {t}).State -ne 'Running') {{ 'done' }} else {{ 'wait' }}") != "done": time.sleep(10)
+        finally:  # never leave the task (it holds the password) or the script behind
+            out = self.ps(vm, f"""Stop-ScheduledTask {t} -ErrorAction SilentlyContinue; Unregister-ScheduledTask {t} -Confirm:$false -ErrorAction SilentlyContinue
 Get-Content '{f}.out' -Raw -ErrorAction SilentlyContinue; Remove-Item '{f}', '{f}.out' -ErrorAction SilentlyContinue; exit 0""")
+        out = out.replace(PW, "********")
         if "TASK-FAILED" in out: raise RuntimeError(f"{vm} (as {ADMIN}): {out}")
         return out
 
@@ -283,7 +286,7 @@ def iis():
 NLB = r"""
 Import-Module NetworkLoadBalancingClusters
 $nic = (Get-NetIPAddress -IPAddress '__IP__').InterfaceAlias
-# multicast: unicast mode rewrites the adapter's MAC, which the rhyper switch port does not allow
+# multicast (unicast mode was not tried: it rewrites the adapter's MAC)
 if (-not (Get-NlbCluster -ErrorAction SilentlyContinue)) { New-NlbCluster -InterfaceName $nic -ClusterPrimaryIP '__VIP__' -SubnetMask 255.255.255.0 -ClusterName farm -OperationMode Multicast -Force | Out-Null }
 $c = Get-NlbCluster
 if (-not (Get-NlbClusterNode | Where-Object Name -like 'LAB-WEB2*')) {
@@ -365,7 +368,8 @@ def catalog():
         except Exception as e: log(f"ROLE {name}: FAILS: {e}")
     def print_server(m, n="lab-fs2"):
         m.role(n, "features", names=["Print-Services", "Print-Server"])
-        return m.ps(n, r"""if (-not (Get-PrinterPort LAB-PDF -ErrorAction SilentlyContinue)) { Add-PrinterPort -Name LAB-PDF -PrinterHostAddress 192.168.123.250 }
+        return m.ps(n, r"""$ErrorActionPreference = 'Stop'
+if (-not (Get-PrinterPort LAB-PDF -ErrorAction SilentlyContinue)) { Add-PrinterPort -Name LAB-PDF -PrinterHostAddress 192.168.123.250 }
 if (-not (Get-Printer LabPrinter -ErrorAction SilentlyContinue)) { Add-Printer -Name LabPrinter -DriverName 'Microsoft Print To PDF' -PortName LAB-PDF -Shared -ShareName LabPrinter }
 $p = Get-Printer LabPrinter; "$($p.Name) shared as \\LAB-FS2\$($p.ShareName), driver $($p.DriverName); spooler $((Get-Service Spooler).Status)" """)
     def ftp(m, n="lab-fs2"):
@@ -384,9 +388,9 @@ $w = Get-WsusServer; "WSUS $($w.Version) on port $($w.PortNumber)" """, 1800)
     def cluster(m):
         for n in ("lab-fs1", "lab-fs2"): m.role(n, "features", names=["Failover-Clustering", "RSAT-Clustering-PowerShell"])
         return m.admin("lab-fs1", r"""if (-not $(try { Get-Cluster -Name lab-clu } catch { $null })) { New-Cluster -Name lab-clu -Node LAB-FS1,LAB-FS2 -StaticAddress 192.168.123.111 -NoStorage -Force | Out-Null }
-Set-ClusterQuorum -Cluster lab-clu -FileShareWitness \\LAB-DC2\SYSVOL -ErrorAction SilentlyContinue | Out-Null
-$n = Get-ClusterNode -Cluster lab-clu | ForEach-Object { "$($_.Name)=$($_.State)" }
-$d = Get-ClusterAvailableDisk -Cluster lab-clu -ErrorAction SilentlyContinue
+for ($i = 0; -not $(try { Get-ClusterNode } catch { $null }) -and $i -lt 30; $i++) { Start-Sleep 10 }  # the new cluster answers after a while
+$n = Get-ClusterNode | ForEach-Object { "$($_.Name)=$($_.State)" }
+$d = Get-ClusterAvailableDisk -ErrorAction SilentlyContinue
 "cluster lab-clu nodes: $($n -join ', '); shared disks available: $(@($d).Count)" """, 1800)
     def nested_hyperv(m, n="lab-fs2"):
         return m.ps(n, r"""$r = Install-WindowsFeature Hyper-V -IncludeManagementTools -WhatIf -ErrorAction SilentlyContinue 2>&1 | Out-String

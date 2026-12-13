@@ -149,6 +149,11 @@ fn run(store: &Store, a: &Value) -> Result<String, String> {
     store.load(name)?;
     let sc = script(a)?;
     let role = a["role"].as_str().unwrap_or("");
+    // PowerShell error text quotes the failing line, which can hold a password: never return or log one
+    let secrets: Vec<String> = ["password", "safe_mode_password"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str))
+        .chain(a.get("users").and_then(Value::as_array).into_iter().flatten().filter_map(|u| u.get("password").and_then(Value::as_str)))
+        .filter(|p| !p.is_empty()).flat_map(|p| [p.to_string(), p.replace('\'', "''")]).collect();
+    let redact = |t: &str| secrets.iter().fold(t.to_string(), |t, p| t.replace(p.as_str(), "********"));
     let end = Instant::now() + Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(3600).clamp(60, 4 * 3600));
     let log_path = store.vm_dir(name).join("windows-role.log");
     let mut progress = Vec::new();
@@ -162,7 +167,8 @@ fn run(store: &Store, a: &Value) -> Result<String, String> {
     for round in 1..=6 {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() { return Err(format!("{role}: timed out\n{}", progress.join("\n"))); }
-        let (code, out, err) = store.agent_call(name, "exec", &sc, "", left)?;
+        let (code, out, err) = store.agent_call(name, "exec", &sc, "", left).map_err(|e| redact(&e))?;
+        let (out, err) = (redact(&out), redact(&err));
         for l in out.lines().filter_map(|l| l.trim().strip_prefix("PROGRESS: ")) { note(l, &mut progress); }
         let result = out.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT: ").map(str::to_string));
         match result.as_deref() {
