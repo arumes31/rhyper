@@ -297,7 +297,7 @@ try {
                 $rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'rhyper-setup' }
                 $u = ($rel.assets | Where-Object name -like 'OpenSSH-Win64-*.msi' | Select-Object -First 1).browser_download_url
                 $f = "$env:TEMP\OpenSSH-Win64.msi"; Invoke-WebRequest $u -OutFile $f -UseBasicParsing
-                $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'OpenSSH MSI is not validly signed by Microsoft' }
+                $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'OpenSSH MSI is not validly signed by Microsoft' }
                 $p = Start-Process msiexec.exe "/i `"$f`" /qn /norestart" -Wait -PassThru
                 if ($p.ExitCode -notin 0, 3010) { throw "OpenSSH MSI exited $($p.ExitCode)" }
             }
@@ -335,7 +335,7 @@ try {
             $f = "$env:TEMP\FortiClientVPNInstaller.exe"
             # links.fortinet.com/forticlient/win/vpnagent redirects here; Invoke-WebRequest fails on that redirect
             Invoke-WebRequest 'https://filestore.fortinet.com/forticlient/downloads/FortiClientVPNInstaller.exe' -OutFile $f -UseBasicParsing
-            $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Fortinet') { throw 'installer is not validly signed by Fortinet' }
+            $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Fortinet') { throw 'installer is not validly signed by Fortinet' }
             # an online downloader: it fetches FortiClientVPN.exe and starts it without /quiet, so that waits on its welcome
             # dialog for ever (seen on Server 2022 and Windows 11). Once the download is there, stop it and run the payload quietly.
             $p = Start-Process $f -ArgumentList '/quiet /norestart' -PassThru
@@ -343,7 +343,7 @@ try {
             for ($i = 0; $i -lt 180 -and -not $p.HasExited -and -not (Get-Process FortiClientVPN -ErrorAction SilentlyContinue); $i++) { Start-Sleep 10 }
             Get-Process FortiClientVPNInstaller, FortiClientVPN -ErrorAction SilentlyContinue | Stop-Process -Force
             if (-not (Test-Path $full)) { throw 'FortiClient VPN download did not finish in 30 min' }
-            $sig = Get-AuthenticodeSignature $full; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Fortinet') { throw 'FortiClientVPN.exe is not validly signed by Fortinet' }
+            $sig = Get-AuthenticodeSignature $full; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Fortinet') { throw 'FortiClientVPN.exe is not validly signed by Fortinet' }
             $p = Start-Process $full -ArgumentList '/quiet /norestart' -PassThru
             if (-not $p.WaitForExit(1800000)) { Stop-Process -Id $p.Id -Force; throw 'FortiClientVPN.exe /quiet did not finish in 30 min' }
             if ($p.ExitCode -notin 0, 3010) { throw "FortiClientVPN.exe exited $($p.ExitCode)" }

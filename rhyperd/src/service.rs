@@ -7,7 +7,8 @@ use windows_sys::Win32::System::Services::*;
 
 static STATUS: OnceLock<usize> = OnceLock::new();
 
-/// True in the service process: secrets are then sealed machine-wide (LocalSystem's user-scope DPAPI is unusable by clients).
+/// True in the service process: the client token is then sealed machine-wide (clients cannot unseal LocalSystem's
+/// user-scope DPAPI); the daemon's own secrets stay user-scope (LocalSystem).
 pub fn active() -> bool { STATUS.get().is_some() }
 
 /// Reports STOPPED and exits once the control handler has returned (exiting inside it fails the SCM's ControlService call).

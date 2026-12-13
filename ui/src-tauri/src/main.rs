@@ -388,7 +388,9 @@ async fn vnc_open(daemon: State<'_, Daemon>, name: String) -> Result<String, Str
         let ws = loop {
             let Ok(Ok((tcp, _))) = tokio::time::timeout_at(deadline, listener.accept()).await else { return };
             let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> { handshake_ok(req, &path).then_some(resp).ok_or_else(forbidden) };
-            if let Ok(Ok(ws)) = tokio::time::timeout_at(deadline, tokio_tungstenite::accept_hdr_async(tcp, check)).await { break ws; }
+            // a short handshake limit, so a silent local connection cannot hold the bridge until the deadline
+            let hs = std::cmp::min(deadline, tokio::time::Instant::now() + std::time::Duration::from_secs(3));
+            if let Ok(Ok(ws)) = tokio::time::timeout_at(hs, tokio_tungstenite::accept_hdr_async(tcp, check)).await { break ws; }
         };
         drop(listener);
         let Ok(vnc) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return };

@@ -4,7 +4,8 @@ The installer runs this elevated, as the installing user, after copying the file
 
   - Runtime folder: %ProgramData%\rhyper\runtime, ACL'd to SYSTEM, Administrators and the installing user (read:
     the daemon's endpoint file). The user's %LOCALAPPDATA%\rhyper (host settings, host key, nodes, TLS identity)
-    is copied in once, its secrets re-sealed with machine-scope DPAPI.
+    is copied in once and re-sealed machine-wide; the service then re-seals its own secrets for LocalSystem on first
+    read (only the client token in daemon.json stays machine-scope).
   - Store: the installing user's RHYPER_HOME (and RHYPER_QEMU_IMG, RHYPER_LISTEN) go into the service's environment.
   - The service is not started while another rhyperd.exe (a dev daemon) runs: two daemons must not share a store.
 #>
