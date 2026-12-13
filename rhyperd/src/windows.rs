@@ -219,9 +219,10 @@ pub fn unattend_xml(o: &Opts) -> String {
 
 /// The setup script. Holds no secrets: the Tailscale key is read from the answer media at run time.
 /// `mode`: "setup" (first boot, with resume task, updates and shutdown) or "apps" (vm_install_apps over SSH).
-/// docker-ce app and vm_docker_link: the pinned Docker static build for Windows. Its binaries are not Authenticode-signed
-/// and Docker publishes no checksum, so the zip's hash is pinned here. To update: take a version from
-/// https://download.docker.com/win/static/stable/x86_64/, run `Get-FileHash -Algorithm SHA256` on its zip, change both.
+/// docker-ce app and vm_docker_link: the pinned Docker static build for Windows. Its binaries are not Authenticode-signed,
+/// so the zip's hash is pinned here. To update: take a version from https://download.docker.com/win/static/stable/x86_64/,
+/// run `Get-FileHash -Algorithm SHA256` on its zip, compare it with the `docker-<version>.zip.sha256` file Docker
+/// publishes beside it, and change both constants only when they match.
 pub const DOCKER_VERSION: &str = "29.10.2";
 pub const DOCKER_SHA256: &str = "3438BFA948DBDC580C02D2F8679589A3FF18876192EE5EC999275B27A67B54BF";
 
@@ -380,12 +381,18 @@ try {
         # Docker Engine (Moby static build from download.docker.com) for Windows containers in process isolation: no
         # Hyper-V, so it runs without nested virtualization. Needs the containers feature (listed before it in features).
         'docker-ce' = {
-            # ready within 2 minutes, or the install fails
-            function Wait-Docker { Start-Service docker; foreach ($i in 1..24) { & "$env:ProgramFiles\Docker\docker.exe" version 2>$null | Out-Null; if (-not $LASTEXITCODE) { return }; Start-Sleep 5 }; throw 'docker version still fails 2 minutes after starting the docker service' }
+            # ready within 2 minutes, or the install fails: the local engine's named pipe, whatever DOCKER_HOST says.
+            # Once it is up it is the default: a DOCKER_HOST vm_docker_link set is removed, any other value is the user's.
+            function Wait-Docker {
+                Start-Service docker
+                foreach ($i in 1..24) { & "$env:ProgramFiles\Docker\docker.exe" -H npipe:////./pipe/docker_engine version 2>$null | Out-Null; if (-not $LASTEXITCODE) { break }; Start-Sleep 5 }
+                if ($LASTEXITCODE) { throw 'docker version still fails 2 minutes after starting the docker service' }
+                if ([Environment]::GetEnvironmentVariable('DOCKER_HOST', 'Machine') -eq 'ssh://rhyper-docker') { [Environment]::SetEnvironmentVariable('DOCKER_HOST', $null, 'Machine') }
+            }
             if (Get-Service docker -ErrorAction SilentlyContinue) { Wait-Docker; return }
             $zip = "docker-$DockerVersion.zip"; $f = "$env:TEMP\$zip"
             Invoke-WebRequest "https://download.docker.com/win/static/stable/x86_64/$zip" -OutFile $f -UseBasicParsing
-            # the static binaries are not Authenticode-signed and Docker publishes no checksum: the hash is pinned in rhyperd
+            # the static binaries are not Authenticode-signed: the hash is pinned in rhyperd (checked against Docker's .sha256)
             $h = (Get-FileHash $f -Algorithm SHA256).Hash
             if ($h -ne $DockerSha256) { Remove-Item $f; throw "$zip SHA-256 $h does not match the pinned $DockerSha256" }
             Expand-Archive $f -DestinationPath $env:ProgramFiles -Force
@@ -592,9 +599,11 @@ fn switch_host(store: &Store, win: &str, lin: &str) -> Result<Option<String>, St
 }
 
 /// The first IPv4 address in `ip -o -4 addr` output (`... inet 10.98.98.11/24 ...`).
+/// Link-local (169.254/16) addresses only when there is no other.
 fn first_ipv4(out: &str) -> Option<String> {
-    out.split_whitespace().skip_while(|w| *w != "inet").nth(1).and_then(|a| a.split('/').next())
-        .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()).map(str::to_string)
+    let w: Vec<&str> = out.split_whitespace().collect();
+    let ips: Vec<std::net::Ipv4Addr> = w.windows(2).filter(|p| p[0] == "inet").filter_map(|p| p[1].split('/').next()?.parse().ok()).collect();
+    ips.iter().find(|ip| !ip.is_link_local()).or(ips.first()).map(|ip| ip.to_string())
 }
 
 /// An OpenSSH ed25519 key line, reduced to type and base64 (it goes into scripts that run as SYSTEM or root).
@@ -622,6 +631,19 @@ function Lock($p, $dir, $readers = @($u)) {
 # made by SYSTEM or an administrator, not by a user who could have kept a copy or changed it
 function Trusted($p) { (Get-Acl $p).GetOwner([Security.Principal.SecurityIdentifier]).Value -in 'S-1-5-18', 'S-1-5-32-544' }
 "#;
+
+/// Shell for the Linux agent (root): adds `pubkey` to the account's authorized_keys, running as the account; prints
+/// key-added when it was not there yet; then puts the account in the docker group. `user` and `pubkey` are validated
+/// (account-name characters, ed25519 base64).
+fn authorize_script(user: &str, pubkey: &str) -> String {
+    format!("su -s /bin/sh -c 'umask 077; d=\"$HOME/.ssh\"; f=\"$d/authorized_keys\"; mkdir -p \"$d\" && touch \"$f\" && chmod 700 \"$d\" && chmod 600 \"$f\" && \
+        {{ grep -qxF \"{pubkey}\" \"$f\" || {{ echo \"{pubkey}\" >> \"$f\" && echo key-added; }}; }}' {user} && usermod -aG docker {user}")
+}
+
+/// Shell that removes exactly `pubkey` from the account's authorized_keys, as the account.
+fn unauthorize_script(user: &str, pubkey: &str) -> String {
+    format!("su -s /bin/sh -c 'umask 077; f=\"$HOME/.ssh/authorized_keys\"; grep -vxF \"{pubkey}\" \"$f\" > \"$f.rhyper\"; mv \"$f.rhyper\" \"$f\"' {user}")
+}
 
 fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
@@ -660,35 +682,44 @@ if ($fresh) {{ Remove-Item -Force $k, "$k.pub" -ErrorAction SilentlyContinue }}
 if (-not (Test-Path $k)) {{ cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }}; Lock $k $false; Lock "$k.pub" $false @('S-1-5-32-545') }}
 Get-Content "$k.pub""##), "", t)?;
     let pubkey = out.lines().find_map(ed25519).filter(|_| code == 0).ok_or_else(|| format!("{win}: {}{}", out.trim(), err.trim()))?;
-    // 3. Linux: authorize the key; docker membership only now, undone below if a later step fails
-    let r = store.agent_call(lin, "exec", &format!(
-        "h=$(getent passwd {user} | cut -d: -f6) && mkdir -p $h/.ssh && touch $h/.ssh/authorized_keys && \
-         (grep -qxF '{pubkey}' $h/.ssh/authorized_keys || echo '{pubkey}' >> $h/.ssh/authorized_keys) && \
-         chown -R {user}: $h/.ssh && chmod 700 $h/.ssh && chmod 600 $h/.ssh/authorized_keys && usermod -aG docker {user}"), "", t);
-    let undo = || if !was_member { let _ = store.agent_call(lin, "exec", &format!("gpasswd -d {user} docker"), "", t); };
+    // 3. Linux: authorize the key, as the account itself (a symlinked ~/.ssh gets no more than the account could do),
+    // then docker membership as root. A later failure undoes both: the key only if this run added it, the
+    // membership only if the account was not in docker before.
+    let r = store.agent_call(lin, "exec", &authorize_script(user, &pubkey), "", t);
+    let added = r.as_ref().is_ok_and(|(_, out, _)| out.lines().any(|l| l.trim() == "key-added"));
+    let undo = || {
+        let mut sh = String::new();
+        if added { sh += &unauthorize_script(user, &pubkey); sh += "; "; }
+        if !was_member { sh += &format!("gpasswd -d {user} docker"); }
+        if !sh.is_empty() { let _ = store.agent_call(lin, "exec", &sh, "", t); }
+    };
     let (code, _, err) = r.inspect_err(|_| undo())?;
     if code != 0 { undo(); return Err(format!("{lin}: {}", err.trim())); }
-    // 4. Windows: stage the config, check it with ssh -G (and a connection when SYSTEM may use the key), then
-    // publish; a failure leaves the previous link as it was
-    let test = if wuser.is_none() { "& ssh -F $cn rhyper-docker docker version --format '{{.Server.Os}}'; if ($LASTEXITCODE) { throw \"ssh to the Linux VM failed ($LASTEXITCODE)\" }" } else { "" };
+    // 4. Windows: stage the config, check it with ssh -G and a docker connection through it, then publish; a failure
+    // leaves the previous link as it was. The connection check runs as SYSTEM with a copy of the key only SYSTEM and
+    // administrators can read: OpenSSH refuses the key itself to SYSTEM once windows_user may read it.
     let (code, out, err) = store.agent_call(win, "exec", &format!(r##"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 $u = {sid}
 {LOCK}
 $d = "$env:ProgramData\rhyper-docker"; $k = "$d\key\id_ed25519"
 $oldkey = Get-Acl "$d\key"; $oldacl = Get-Acl $k
+$c = "$env:ProgramData\ssh\ssh_config"; $cn = "$d\ssh_config.new"; $kh = "$d\known_hosts"; $probe = "$d\key\probe"
+$hadkh = Test-Path $kh; $hadc = Test-Path $c; $oldhost = [Environment]::GetEnvironmentVariable('DOCKER_HOST', 'Machine')
 try {{
+# backups before anything changes, so every failure below can restore
+if ($hadkh) {{ Copy-Item -Force $kh "$kh.bak" }}; if ($hadc) {{ Copy-Item -Force $c "$c.rhyper-bak" }}
 Set-Content "$d\known_hosts.new" '{host} {hostkey}' -Encoding ascii
-$c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
+New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
 $rest = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
 # first in the file: OpenSSH takes the first value it finds, so a later 'Host *' cannot override these
 # ends with 'Host *', so options the file had before the block apply to every host again, as they did
 $block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n  BatchMode yes`r`nHost *`r`n# rhyper-docker end`r`n"
-$cn = "$d\ssh_config.new"
 Set-Content $cn (($block -replace [regex]::Escape("$d\known_hosts"), "$d\known_hosts.new") + $rest) -Encoding ascii
 Lock "$d\key" $true; Lock $k $false
 $g = & ssh -G -F $cn rhyper-docker; if ($LASTEXITCODE) {{ throw "ssh -G exited $LASTEXITCODE" }}
 foreach ($want in 'user {user}', 'hostname {host}', 'batchmode yes') {{ if ($g -notcontains $want) {{ throw "ssh -G rhyper-docker does not give '$want'" }} }}
-{test}
+Copy-Item -Force $k $probe; Lock $probe $false @()
+try {{ & ssh -F $cn -i $probe rhyper-docker docker version --format '{{{{.Server.Os}}}}'; if ($LASTEXITCODE) {{ throw "ssh to the Linux VM failed ($LASTEXITCODE)" }} }} finally {{ Remove-Item -Force $probe }}
 $exe = "$env:ProgramFiles\Docker\docker.exe"
 if (-not (Test-Path $exe)) {{
     $zip = "$env:TEMP\docker-{DOCKER_VERSION}.zip"
@@ -699,14 +730,12 @@ if (-not (Test-Path $exe)) {{
     try {{ [IO.Compression.ZipFileExtensions]::ExtractToFile(($z.Entries | Where-Object FullName -eq 'docker/docker.exe'), $exe, $true) }} finally {{ $z.Dispose() }}
     $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$(Split-Path $exe)*") {{ [Environment]::SetEnvironmentVariable('Path', "$mp;$(Split-Path $exe)", 'Machine') }}
 }}
-}} catch {{ Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", $cn -ErrorAction SilentlyContinue; throw }}
-# publish; if that fails partway, put the previous files, ACLs and DOCKER_HOST back
-$kh = "$d\known_hosts"; $hadkh = Test-Path $kh; $hadc = Test-Path $c
-if ($hadkh) {{ Copy-Item -Force $kh "$kh.bak" }}; if ($hadc) {{ Copy-Item -Force $c "$c.rhyper-bak" }}
-$oldhost = [Environment]::GetEnvironmentVariable('DOCKER_HOST', 'Machine')
+}} catch {{ Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", $cn, "$kh.bak", "$c.rhyper-bak" -ErrorAction SilentlyContinue; throw }}
+# publish; if that fails partway, put back what changed: files, ACLs and DOCKER_HOST
+$khdone = $false; $cdone = $false
 try {{
-    Move-Item -Force "$d\known_hosts.new" $kh
-    Set-Content $c ($block + $rest) -Encoding ascii; Remove-Item $cn
+    $khdone = $true; Move-Item -Force "$d\known_hosts.new" $kh
+    $cdone = $true; Set-Content $c ($block + $rest) -Encoding ascii; Remove-Item $cn
     # a local Docker Engine (docker-ce) keeps the default endpoint: DOCKER_HOST would send its commands to Linux.
     # Only a DOCKER_HOST this tool set is removed then; any other value is the user's.
     if (Get-Service docker -ErrorAction SilentlyContinue) {{
@@ -714,8 +743,9 @@ try {{
         'local-engine'
     }} else {{ [Environment]::SetEnvironmentVariable('DOCKER_HOST', 'ssh://rhyper-docker', 'Machine') }}
 }} catch {{
-    if ($hadkh) {{ Move-Item -Force "$kh.bak" $kh }} else {{ Remove-Item $kh -ErrorAction SilentlyContinue }}
-    if ($hadc) {{ Move-Item -Force "$c.rhyper-bak" $c }} else {{ Remove-Item $c -ErrorAction SilentlyContinue }}
+    if ($khdone) {{ if ($hadkh) {{ Move-Item -Force "$kh.bak" $kh }} else {{ Remove-Item $kh -ErrorAction SilentlyContinue }} }}
+    if ($cdone) {{ if ($hadc) {{ Move-Item -Force "$c.rhyper-bak" $c }} else {{ Remove-Item $c -ErrorAction SilentlyContinue }} }}
+    Remove-Item "$kh.bak", "$c.rhyper-bak" -ErrorAction SilentlyContinue
     [Environment]::SetEnvironmentVariable('DOCKER_HOST', $oldhost, 'Machine')
     Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", $cn -ErrorAction SilentlyContinue; throw
 }}
@@ -938,9 +968,36 @@ mod tests {
     }
 
     #[test]
+    fn docker_link_authorizes_as_the_account() {
+        let k = "ssh-ed25519 AAAAC3Nza";
+        let a = authorize_script("rhyper", k);
+        assert!(a.starts_with("su -s /bin/sh -c ") && a.contains("' rhyper && usermod -aG docker rhyper") && !a.contains("chown"), "{a}");
+        assert!(a.contains("echo key-added") && a.contains(&format!("grep -qxF \"{k}\"")));
+        let u = unauthorize_script("rhyper", k);
+        assert!(u.contains(&format!("grep -vxF \"{k}\"")) && u.ends_with("' rhyper"), "{u}");
+        // a real shell: the key is added once, then removed, and a key that was there before stays
+        if std::process::Command::new("sh").arg("-c").arg("true").status().is_ok_and(|s| s.success()) {
+            let home = std::env::temp_dir().join(format!("rhyper-ak-{}", std::process::id()));
+            std::fs::create_dir_all(home.join(".ssh")).unwrap();
+            std::fs::write(home.join(".ssh/authorized_keys"), "ssh-ed25519 OLD\n").unwrap();
+            // the same commands, without su (tests run unprivileged)
+            let body = |s: &str| s.split_once("-c '").unwrap().1.rsplit_once("' rhyper").unwrap().0.to_string();
+            let run = |s: &str| String::from_utf8(std::process::Command::new("sh").arg("-c").arg(s).env("HOME", &home).output().unwrap().stdout).unwrap();
+            assert_eq!(run(&body(&a)).trim(), "key-added");
+            assert_eq!(run(&body(&a)).trim(), "", "added once");
+            run(&body(&u));
+            assert_eq!(std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap(), "ssh-ed25519 OLD\n");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
     fn docker_link_parses_guest_output() {
         assert_eq!(first_ipv4("3: enp0s10    inet 10.0.0.7/24 brd 10.0.0.255 scope global enp0s10").as_deref(), Some("10.0.0.7"));
         assert_eq!(first_ipv4(""), None);
+        let two = "3: e0    inet 169.254.20.10/16 scope link e0\n3: e0    inet 10.0.0.7/24 scope global e0";
+        assert_eq!(first_ipv4(two).as_deref(), Some("10.0.0.7"));
+        assert_eq!(first_ipv4("3: e0    inet 169.254.20.10/16 scope link").as_deref(), Some("169.254.20.10"));
         assert_eq!(ed25519("ssh-ed25519 AAAAC3Nza+/= root@x").as_deref(), Some("ssh-ed25519 AAAAC3Nza+/="));
         assert_eq!(ed25519("ssh-ed25519 AAA';rm -rf /"), None);
         assert_eq!(ed25519("ssh-rsa AAAA"), None);

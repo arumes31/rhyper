@@ -549,11 +549,17 @@ impl Store {
         // OpenVMM on WHP has no VMBus with nested virtualization (the hypervisor refuses the hypercall exit HvPostMessage
         // needs), and only the Generation 1 chipset has a display (VGA) and disks (IDE) without it
         if nested && !bios { return Err("nested_virt needs firmware bios: without VMBus only the BIOS chipset has a display (VGA) and IDE disks".into()); }
+        // saved settings are not validated again at start
+        if nested && linux { return Err("nested_virt needs a disk-booted VM with firmware bios, not a direct kernel boot".into()); }
         let mut a: Vec<String> = Vec::new();
         let mut push = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
         // nested Linux mounts the boot disk over virtio-blk: IDE keeps it read-only for the BIOS and boot loader, so
         // the one file never has two writers
         let mirrored = st.virtio_root_disk();
+        // two opens of one file: plain files share (raw), VHD/VHDX through the Windows VHD driver may not
+        if mirrored && vm.disk.as_deref().is_some_and(|d| [".vhd", ".vhdx", ".vmdk"].iter().any(|e| d.to_ascii_lowercase().ends_with(e))) {
+            return Err("virtio_root needs a raw disk image (like disk.img), not a VHD, VHDX or VMDK".into());
+        }
         // every SCSI/IDE drive: (path, dvd, read_only); the boot disk first. NVMe drives go separately.
         let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, mirrored))
             .chain(st.drives.iter().filter(|d| d.bus != "nvme").map(|d| (d.path.clone(), d.dvd, d.read_only))).collect();
@@ -1176,6 +1182,10 @@ mod tests {
         assert!(bios.virtio_root_disk() == bios.virtio_root && !plain.virtio_root_disk());
         let mut vm = vm;
         vm.settings.firmware = "bios".into();
+        let k = VmConfig { kernel: Some("vmlinuz".into()), ..vm.clone() };
+        assert!(store.settings_args(&k).unwrap_err().contains("direct kernel"), "refused at start too");
+        let v = VmConfig { disk: Some(r"C:\vm\disk.VHDX".into()), ..vm.clone() };
+        assert!(store.settings_args(&v).unwrap_err().contains("raw disk"));
         // the BIOS ROMs come from WinSxS: skip where Windows has none (CI images without Hyper-V files)
         let Ok(a) = store.settings_args(&vm) else { return };
         let a = a.join(" ");
