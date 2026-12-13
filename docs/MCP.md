@@ -38,7 +38,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
-| `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows does not boot without VMBus. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch) |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows Server 2022 Setup did not get past its boot logo without VMBus in tests. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch) |
 | `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `notes` | string |  |  |
@@ -235,7 +235,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
-| `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows does not boot without VMBus. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch) |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows Server 2022 Setup did not get past its boot logo without VMBus in tests. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch) |
 | `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `notes` | string |  |  |
@@ -413,7 +413,7 @@ Give a Windows VM a docker CLI that uses a Linux VM's Docker Engine over SSH: ma
 | `linux_user` | string |  | account on the Linux VM; it joins the docker group |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `windows` | string | yes | VM name: letters, digits, '-' or '_' |
-| `windows_user` | string |  | the Windows account that runs docker: it may read the key. Without it only SYSTEM and elevated administrator sessions can (OpenSSH refuses a key others can read; a non-elevated session cannot use the Administrators grant) |
+| `windows_user` | string |  | the Windows account that runs docker: the key is readable by it (and SYSTEM and Administrators), and OpenSSH then refuses it to everyone else, SYSTEM included. Without it only SYSTEM and elevated administrator sessions can use it |
 
 ## `windows_catalog`
 

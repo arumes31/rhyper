@@ -42,7 +42,7 @@ pub fn tools() -> Value {
         { "name": "vm_docker_link", "description": "Give a Windows VM a docker CLI that uses a Linux VM's Docker Engine over SSH: makes a key in the Windows guest, authorizes it for linux_user on the Linux VM, pins the Linux VM's SSH host key, writes a machine-wide ssh_config host 'rhyper-docker', and sets DOCKER_HOST=ssh://rhyper-docker machine-wide. Installs the pinned docker CLI if missing. Both VMs must run with the guest agent and share a rhyper switch (or give host); the Linux VM needs Docker (vm_linux_apps docker).",
           "inputSchema": { "type": "object", "required": ["windows", "linux"], "properties": { "windows": name, "linux": name,
             "linux_user": { "type": "string", "default": "rhyper", "description": "account on the Linux VM; it joins the docker group" },
-            "windows_user": { "type": "string", "description": "the Windows account that runs docker: it may read the key. Without it only SYSTEM and elevated administrator sessions can (OpenSSH refuses a key others can read; a non-elevated session cannot use the Administrators grant)" },
+            "windows_user": { "type": "string", "description": "the Windows account that runs docker: the key is readable by it (and SYSTEM and Administrators), and OpenSSH then refuses it to everyone else, SYSTEM included. Without it only SYSTEM and elevated administrator sessions can use it" },
             "host": { "type": "string", "description": "address of the Linux VM as the Windows VM reaches it; default: its address on a switch both VMs share" } } } },
         { "name": "windows_catalog", "description": "App names and Windows feature names that vm_install_windows and vm_install_apps accept, with the winget ids or feature names they map to.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "vm_install_status", "description": "Progress of vm_install_windows or vm_install_linux. Windows: phase, progress lines, done or failed from the VM's serial log; once done and the VM is off, deletes the answer media. Linux: phase installing (copy, resize, seed, start), failed, stopped, booting (agent not answering yet), cloud-init (first boot running), ready or ready_with_errors, with hostname and IPs once the agent answers.",
@@ -592,18 +592,22 @@ fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
          usermod -aG docker {user} && cat /etc/ssh/ssh_host_ed25519_key.pub"), "", t)?;
     if code != 0 { return Err(format!("{lin}: {}", err.trim())); }
     let hostkey = hostkey.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    if !hostkey.starts_with("ssh-ed25519 ") { return Err(format!("{lin}: no ed25519 SSH host key")); }
+    // it lands in a script that runs as SYSTEM in the Windows guest: base64 only
+    let b64 = |k: &str| k.strip_prefix("ssh-ed25519 ").is_some_and(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)));
+    if !b64(&hostkey) { return Err(format!("{lin}: no ed25519 SSH host key")); }
     let grant = wuser.map(|u| format!(" /grant '{u}:R'")).unwrap_or_default();
     let ps = format!(r##"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
-$d = "$env:ProgramData\rhyper\docker"; New-Item -ItemType Directory -Force $d | Out-Null
+# not under ProgramData\rhyper (administrators only): users must read known_hosts
+$d = "$env:ProgramData\rhyper-docker"; New-Item -ItemType Directory -Force $d | Out-Null
 $k = "$d\id_ed25519"
 if (-not (Test-Path $k)) {{ cmd /c "ssh-keygen -q -t ed25519 -N """" -C rhyper-docker -f $k"; if ($LASTEXITCODE) {{ throw "ssh-keygen exited $LASTEXITCODE" }} }}
 # OpenSSH refuses a private key others can read: SYSTEM, Administrators (SIDs: names are localized) and the given user
+icacls $k /reset | Out-Null  # drop a previous windows_user's grant
 icacls $k /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F'{grant} | Out-Null; if ($LASTEXITCODE) {{ throw "icacls exited $LASTEXITCODE (unknown windows_user?)" }}
 Set-Content "$d\known_hosts" '{host} {hostkey}' -Encoding ascii
 $c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
 $old = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
-Set-Content $c ($old + "# rhyper-docker begin`nHost rhyper-docker`n  HostName {host}`n  User {user}`n  IdentityFile $k`n  UserKnownHostsFile $d\known_hosts`n  StrictHostKeyChecking yes`n# rhyper-docker end`n") -Encoding ascii
+Set-Content $c ($old + "# rhyper-docker begin`nHost rhyper-docker`n  HostName {host}`n  User {user}`n  IdentityFile $k`n  UserKnownHostsFile $d\known_hosts`n  StrictHostKeyChecking yes`n  HostKeyAlgorithms ssh-ed25519`n# rhyper-docker end`n") -Encoding ascii
 [Environment]::SetEnvironmentVariable('DOCKER_HOST', 'ssh://rhyper-docker', 'Machine')
 $exe = "$env:ProgramFiles\Docker\docker.exe"
 if (-not (Test-Path $exe)) {{
@@ -619,7 +623,8 @@ Get-Content "$k.pub""##);
     let (code, out, err) = store.agent_call(win, "exec", &ps, "", std::time::Duration::from_secs(300))?;
     let pubkey = out.lines().map(str::trim).find(|l| l.starts_with("ssh-ed25519 ")).map(str::to_string);
     let Some(pubkey) = pubkey.filter(|_| code == 0) else { return Err(format!("{win}: {}{}", out.trim(), err.trim())) };
-    if pubkey.contains(['\'', '\n']) { return Err("unexpected public key".into()); }
+    let pubkey = pubkey.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    if !b64(&pubkey) { return Err("unexpected public key".into()); }
     let (code, _, err) = store.agent_call(lin, "exec", &format!(
         "h=$(getent passwd {user} | cut -d: -f6) && mkdir -p $h/.ssh && touch $h/.ssh/authorized_keys && \
          (grep -qxF '{pubkey}' $h/.ssh/authorized_keys || echo '{pubkey}' >> $h/.ssh/authorized_keys) && \
@@ -644,8 +649,8 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     crate::vm::valid_name(&name)?;
     if a.get("nested_virt").and_then(Value::as_bool) == Some(true) {
         // measured: on the BIOS chipset without VMBus, Windows (Server 2022 Setup) never gets past its boot logo
-        return Err("nested_virt is not supported for Windows VMs: OpenVMM on WHP has no VMBus with it and Windows does not boot without \
-            VMBus. For Docker: the docker-ce app (Windows containers) and vm_docker_link to a nested_virt Linux VM (Linux containers)".into());
+        return Err("nested_virt is not supported for Windows VMs: OpenVMM on WHP has no VMBus with it, and Windows Server 2022 Setup did \
+            not get past its boot logo without VMBus in tests. For Docker: the docker-ce app (Windows containers) and vm_docker_link to a nested_virt Linux VM (Linux containers)".into());
     }
     if store.exists(&name) { return Err(format!("VM {name} already exists")); }
     let iso = PathBuf::from(a.get("iso").and_then(Value::as_str).ok_or("missing argument: iso")?);

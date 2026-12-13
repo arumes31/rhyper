@@ -204,7 +204,7 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   the SHA-256 pinned in rhyperd (`DOCKER_VERSION`/`DOCKER_SHA256` in windows.rs, which says how to update them). `features` (telnet, hyper-v, wsl, iis, containers, netfx3, sandbox, or raw
   names) are enabled first, with `Enable-WindowsOptionalFeature` on clients and
   `Install-WindowsFeature` on Server. `nested_virt` is refused for Windows: OpenVMM on WHP has no VMBus with
-  nested virtualization and Windows does not boot without it, so Hyper-V, WSL 2, Sandbox and Docker Desktop do not
+  nested virtualization and Windows Server 2022 Setup did not get past its boot logo without it in tests, so Hyper-V, WSL 2, Sandbox and Docker Desktop do not
   run in Windows guests. Docker in a Windows guest: `docker-ce` for Windows containers, and `vm_docker_link` to a
   `nested_virt` Linux Docker VM for Linux containers (see docs/WINDOWS-LAB.md). `vm_install_apps` runs the same installer on a running VM over SSH. Server ISOs
   default to Standard (Desktop Experience); `tpm: false` for Server 2019. The guest agent is installed from the answer media, so `vm_exec`

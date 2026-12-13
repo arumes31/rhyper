@@ -25,7 +25,9 @@ WHP rejects the hypercall exit OpenVMM needs for VMBus messages on a nested part
 runs without VMBus: Generation 1 (`firmware: bios`, which the Linux installers pick for it), IDE disks and DVDs,
 VGA on VNC with a virtio keyboard and tablet, virtio-net NICs, and for Linux the boot disk also on virtio-blk
 (Linux's `ata_piix` ignores IDE disks under Hyper-V's BIOS). Linux guests get `/dev/kvm` (Docker, KVM). Windows
-guests do not boot without VMBus, so `vm_install_windows` refuses `nested_virt`.
+Server 2022 Setup did not get past its boot logo without VMBus (debug build, up to 10 minutes per configuration;
+Linux's log shows the PCAT firmware still advertises VMBus, `hv_vmbus: hv_post_msg() failed`), so
+`vm_install_windows` refuses `nested_virt`.
 
 Stock OpenVMM refuses `--pcat` with `--no-vmbus` and has no `--virtio-input`. Apply
 `scripts/openvmm-nested.patch` to the OpenVMM checkout (it is against microsoft/openvmm 3410437) and build it,
