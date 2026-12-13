@@ -86,6 +86,8 @@ pub fn preseed(d: Distro, o: &Opts) -> String {
     l("apt-setup/use_mirror", "boolean", "true");
     l("apt-setup/cdrom/set-first", "boolean", "false");
     l("apt-setup/disable-cdrom-entries", "boolean", "true");
+    l("apt-setup/cdrom/set-next", "boolean", "false");
+    l("apt-setup/cdrom/set-failed", "boolean", "false");
     l("passwd/root-login", "boolean", "false");
     l("passwd/user-fullname", "string", &o.user);
     l("passwd/username", "string", &o.user);
