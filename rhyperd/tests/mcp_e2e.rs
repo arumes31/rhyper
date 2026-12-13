@@ -1409,3 +1409,32 @@ fn vm_survives_daemon_restart() {
     assert!(!m.tool("vm_stop", json!({ "name": "keep" })).1);
     drop(guard);
 }
+
+/// vm_install_linux from an installer ISO: Alpine (the smallest) unattended over VNC, reboot from the disk, agent.
+/// RHYPER_TEST_ALPINE_ISO, else D:\ISO\alpine-virt-*.iso. Needs internet (Alpine's mirror); about 10-30 minutes.
+#[test]
+fn linux_iso_install_alpine() {
+    let iso = std::env::var_os("RHYPER_TEST_ALPINE_ISO").map(std::path::PathBuf::from).or_else(|| {
+        std::fs::read_dir(r"D:\ISO").ok()?.flatten().map(|e| e.path()).find(|p| { let n = p.file_name().unwrap().to_string_lossy().to_lowercase(); n.starts_with("alpine-virt-") && n.ends_with(".iso") })
+    });
+    let Some(iso) = iso.filter(|p| p.is_file()) else { eprintln!("skipped: no Alpine ISO"); return; };
+    if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-isoinst-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (t, err) = m.tool("vm_install_linux", json!({ "name": "alp", "iso": iso, "password": "Iso-test-pw1", "memory_mb": 1024, "force": true }));
+    assert!(!err, "{t}");
+    let end = Instant::now() + Duration::from_secs(3600);
+    let st = loop {
+        let (t, _) = m.tool("vm_install_status", json!({ "name": "alp" }));
+        let v: Value = serde_json::from_str(&t).unwrap_or_else(|_| panic!("{t}"));
+        if v["phase"] != "installing" || Instant::now() > end { break v; }
+        std::thread::sleep(Duration::from_secs(20));
+    };
+    assert_eq!(st["phase"], "ready", "{st}\n{}", m.tool("vm_serial", json!({ "name": "alp", "lines": 40 })).0);
+    let cfg = std::fs::read_to_string(home.join("vms").join("alp").join("vm.json")).unwrap();
+    assert!(!cfg.contains("Iso-test-pw1") && !cfg.contains("seed.iso") && !cfg.contains(".iso\""), "password not stored, media detached: {cfg}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "alp", "command": "cat /etc/alpine-release; rc-service rhyper-agent status" }));
+    assert!(!err && t.contains("started"), "{t}");
+    assert!(!m.tool("vm_stop", json!({ "name": "alp" })).1);
+}

@@ -143,10 +143,10 @@ pub fn parse_combo(combo: &str) -> Result<Vec<u32>, String> {
 }
 
 /// Minimal blocking RFB 3.8 client: no auth, raw encoding, 32-bit BGRX pixels.
-struct Rfb { s: TcpStream, w: usize, h: usize, fb: Vec<u8> }
+pub(crate) struct Rfb { s: TcpStream, pub(crate) w: usize, pub(crate) h: usize, pub(crate) fb: Vec<u8> }
 
 impl Rfb {
-    fn connect(port: u16) -> Result<Self, String> {
+    pub(crate) fn connect(port: u16) -> Result<Self, String> {
         let s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(5)).map_err(|e| format!("VNC 127.0.0.1:{port}: {e}"))?;
         s.set_read_timeout(Some(Duration::from_secs(30))).ok();
         s.set_nodelay(true).ok();
@@ -177,7 +177,7 @@ impl Rfb {
     fn write(&mut self, b: &[u8]) -> Result<(), String> { self.s.write_all(b).map_err(|e| format!("VNC write: {e}")) }
 
     /// Reads one full framebuffer into fb.
-    fn shot(&mut self) -> Result<(), String> {
+    pub(crate) fn shot(&mut self) -> Result<(), String> {
         let req = |c: &mut Self| { let (w, h) = ((c.w as u16).to_be_bytes(), (c.h as u16).to_be_bytes()); c.write(&[3, 0, 0, 0, 0, 0, w[0], w[1], h[0], h[1]]) };
         req(self)?;
         loop {
@@ -237,7 +237,7 @@ impl Rfb {
         std::thread::sleep(Duration::from_millis(10)); // let slow guest keyboards (PS/2 in BIOS) keep up
         Ok(())
     }
-    fn tap(&mut self, sym: u32) -> Result<(), String> { self.key(sym, true)?; self.key(sym, false) }
+    pub(crate) fn tap(&mut self, sym: u32) -> Result<(), String> { self.key(sym, true)?; self.key(sym, false) }
     fn combo(&mut self, syms: &[u32]) -> Result<(), String> {
         for &s in syms { self.key(s, true)?; }
         for &s in syms.iter().rev() { self.key(s, false)?; }
