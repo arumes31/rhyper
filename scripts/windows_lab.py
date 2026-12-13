@@ -367,7 +367,7 @@ def catalog():
         m.role(n, "features", names=["Print-Services", "Print-Server"])
         return m.ps(n, r"""if (-not (Get-PrinterPort LAB-PDF -ErrorAction SilentlyContinue)) { Add-PrinterPort -Name LAB-PDF -PrinterHostAddress 192.168.123.250 }
 if (-not (Get-Printer LabPrinter -ErrorAction SilentlyContinue)) { Add-Printer -Name LabPrinter -DriverName 'Microsoft Print To PDF' -PortName LAB-PDF -Shared -ShareName LabPrinter }
-(Get-Printer LabPrinter | ForEach-Object { "$($_.Name) shared=$($_.Shared) driver=$($_.DriverName)" }) + '; spooler ' + (Get-Service Spooler).Status""")
+$p = Get-Printer LabPrinter; "$($p.Name) shared as \\LAB-FS2\$($p.ShareName), driver $($p.DriverName); spooler $((Get-Service Spooler).Status)" """)
     def ftp(m, n="lab-fs2"):
         m.role(n, "features", names=["Web-Ftp-Server", "Web-Mgmt-Console"])
         return m.ps(n, r"""Import-Module WebAdministration; New-Item -ItemType Directory -Force C:\inetpub\ftproot | Out-Null
@@ -383,7 +383,7 @@ $w = Get-WsusServer; "WSUS $($w.Version) on port $($w.PortNumber)" """, 1800)
         return m.ps(n, "(Get-WindowsFeature RDS-RD-Server).InstallState.ToString() + '; TermService ' + (Get-Service TermService).Status + '; licensing grace period applies (no RD Licensing server)'")
     def cluster(m):
         for n in ("lab-fs1", "lab-fs2"): m.role(n, "features", names=["Failover-Clustering", "RSAT-Clustering-PowerShell"])
-        return m.admin("lab-fs1", r"""if (-not (Get-Cluster -Name lab-clu -ErrorAction SilentlyContinue)) { New-Cluster -Name lab-clu -Node LAB-FS1,LAB-FS2 -StaticAddress 192.168.123.111 -NoStorage -Force | Out-Null }
+        return m.admin("lab-fs1", r"""if (-not $(try { Get-Cluster -Name lab-clu } catch { $null })) { New-Cluster -Name lab-clu -Node LAB-FS1,LAB-FS2 -StaticAddress 192.168.123.111 -NoStorage -Force | Out-Null }
 Set-ClusterQuorum -Cluster lab-clu -FileShareWitness \\LAB-DC2\SYSVOL -ErrorAction SilentlyContinue | Out-Null
 $n = Get-ClusterNode -Cluster lab-clu | ForEach-Object { "$($_.Name)=$($_.State)" }
 $d = Get-ClusterAvailableDisk -Cluster lab-clu -ErrorAction SilentlyContinue

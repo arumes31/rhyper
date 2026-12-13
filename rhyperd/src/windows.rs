@@ -373,7 +373,8 @@ try {
                 $code = $LASTEXITCODE
                 if ($code -eq -1978335189) { $code = 0 } # already installed
             }
-            if ($code -ne 0) { throw "winget install exited $code" }
+            # e.g. Tailscale's installer fails under winget on Windows 11 26H2 (-1978335138): its manifest's installer directly
+            if ($code -ne 0) { Say "winget install exited $code; trying the winget-pkgs manifest"; Install-FromManifest $id; Say "installed $id (manifest)"; continue }
             Say "installed $id (winget)"
           } catch { Say "item-failed: ${id}: $($_.Exception.Message)" }
         }
