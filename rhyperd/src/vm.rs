@@ -414,7 +414,10 @@ impl Store {
 
     pub fn save(&self, vm: &VmConfig) -> Result<(), String> {
         fs::create_dir_all(self.dir(&vm.name)).map_err(|e| e.to_string())?;
-        fs::write(self.cfg_path(&vm.name), serde_json::to_string_pretty(vm).unwrap()).map_err(|e| e.to_string())
+        // write then rename: a crash mid-write must not leave a truncated vm.json
+        let (p, tmp) = (self.cfg_path(&vm.name), self.dir(&vm.name).join("vm.json.tmp"));
+        fs::write(&tmp, serde_json::to_string_pretty(vm).unwrap()).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &p).map_err(|e| e.to_string())
     }
 
     pub fn list(&self) -> Vec<(VmConfig, bool)> {
@@ -708,6 +711,10 @@ impl Store {
     fn start_once(&self, name: &str, force: bool) -> Result<u32, String> {
         let mut vm = self.load(name)?;
         if running(name) { return Err(format!("{name} is already running")); }
+        // another rhyperd on the same store may run it: a second OpenVMM on the same disk corrupts it
+        if let (Some(pid), Some(run)) = (vm.pid, &vm.run) {
+            if Proc::adopt(run, pid).is_some() { return Err(format!("{name} is running under another rhyperd (openvmm pid {pid})")); }
+        }
         if !force {
             let (reserve, avail) = (crate::host::reserve_mb(), crate::host::avail_mb());
             if vm.memory_mb as u64 + reserve > avail {

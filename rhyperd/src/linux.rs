@@ -269,6 +269,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn install_routing() {
+        // vm_install_status sends a VM to the Linux side only when it has a cloud-init seed (or a job here)
+        let root = std::env::temp_dir().join(format!("rhyper-route-{}", std::process::id()));
+        let store = Store { root: root.clone(), openvmm: "openvmm.exe".into() };
+        for n in ["lnx", "win"] { std::fs::create_dir_all(store.vm_dir(n)).unwrap(); }
+        std::fs::write(store.vm_dir("lnx").join("seed.iso"), b"x").unwrap();
+        assert!(is_install(&store, "lnx"), "seeded VM routes to Linux");
+        assert!(!is_install(&store, "win"), "unseeded VM routes to Windows");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn seed_and_catalog() {
         let a = json!({ "user": "lab", "ip": "192.168.123.11/24", "ssh_key": "ssh-ed25519 AAAA x" });
         let f = seed(&a, "lnx-docker1", "00-15-5D-01-02-03", Some("$6$hash".into()), vec![]).unwrap();

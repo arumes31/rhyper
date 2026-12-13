@@ -132,7 +132,7 @@ impl AgentConn {
         let mut msg = json!({ "n": n, "op": op, "sh": sh });
         if !shell.is_empty() { msg["shell"] = shell.into(); }
         let msg = msg.to_string();
-        let sig: String = self.key.sign(msg.as_bytes()).to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let sig: String = crate::secret::hex(&self.key.sign(msg.as_bytes()).to_bytes());
         let s = self.stream.get_mut();
         writeln!(s, "{}", json!({ "msg": msg, "sig": sig })).map_err(|e| e.to_string())?;
         let end = Instant::now() + timeout;

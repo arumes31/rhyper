@@ -79,3 +79,12 @@ mod tests {
         let _ = std::fs::remove_file(f);
     }
 }
+
+/// Lowercase hex of bytes.
+pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+
+/// Bytes of hex text; pairs that are not hex are skipped.
+pub fn unhex(s: &str) -> Vec<u8> { (0..s.len()).step_by(2).filter_map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect() }
+
+#[test]
+fn hex_round_trip() { assert_eq!(unhex(&hex(&[0, 15, 255])), vec![0, 15, 255]); }

@@ -19,7 +19,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 pub fn fingerprint(der: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, der).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    crate::secret::hex(ring::digest::digest(&ring::digest::SHA256, der).as_ref())
 }
 
 fn read_or_create(name: &str, make: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
@@ -49,7 +49,7 @@ pub fn identity() -> (Vec<u8>, Vec<u8>, String) {
     let token = read_or_create("remote_token", || {
         let mut b = [0u8; 32];
         getrandom::fill(&mut b).expect("OS random generator");
-        b.iter().map(|x| format!("{x:02x}")).collect::<String>().into_bytes()
+        crate::secret::hex(&b).into_bytes()
     });
     (std::fs::read(cert_path).unwrap(), crate::secret::read(&runtime_dir().join("tls_key.der")).expect("read TLS key"), String::from_utf8(token).unwrap())
 }

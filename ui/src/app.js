@@ -684,7 +684,7 @@ $("win-close").addEventListener("click", () => appWindow.close());
 
 render();
 refresh();
-setInterval(() => { if (auto && !window.rhyperUI?.dragging) refresh(); }, 5000);
+setInterval(() => { if (auto && !document.hidden && !window.rhyperUI?.dragging) refresh(); }, 5000);
 
 // Add node dialog
 function openAddNode() {

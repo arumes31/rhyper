@@ -41,7 +41,7 @@ fn endpoint_file() -> PathBuf {
 fn new_token() -> String {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).expect("OS random generator");
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    crate::secret::hex(&b)
 }
 
 /// A byte stream a session or client runs over: local TCP or TLS.
@@ -54,7 +54,7 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     let token = new_token();
     std::fs::create_dir_all(runtime_dir()).expect("create runtime dir");
     // the token is DPAPI-protected (hex) for this user; clients of the same user unprotect it
-    let sealed: String = crate::secret::protect(token.as_bytes()).expect("protect token").iter().map(|x| format!("{x:02x}")).collect();
+    let sealed = crate::secret::hex(&crate::secret::protect(token.as_bytes()).expect("protect token"));
     let ep = json!({ "port": listener.local_addr().unwrap().port(), "token": sealed, "pid": std::process::id() });
     std::fs::write(endpoint_file(), ep.to_string()).expect("write endpoint file");
     let store = Arc::new(store);
@@ -158,7 +158,7 @@ impl Client {
         let addr = format!("127.0.0.1:{}", ep["port"].as_u64()?);
         let tcp = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(500)).ok()?;
         let hex = ep["token"].as_str()?;
-        let sealed: Vec<u8> = (0..hex.len()).step_by(2).filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
+        let sealed = crate::secret::unhex(hex);
         // a plain hex token: written by an older daemon that is still running
         let token = if sealed.starts_with(crate::secret::MAGIC) { String::from_utf8(crate::secret::unprotect(&sealed).ok()?).ok()? } else { hex.to_string() };
         let mut c = Client::over(Box::new(tcp), &token).ok()?;
