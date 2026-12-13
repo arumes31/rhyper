@@ -156,6 +156,8 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
 /// A vm_install_linux VM: a job for it in this daemon, or its cloud-init seed.
 pub fn is_install(store: &Store, name: &str) -> bool {
     JOBS.lock().unwrap().as_ref().is_some_and(|j| j.contains_key(name)) || store.vm_dir(name).join("seed.iso").exists()
+        // an ISO install keeps no seed afterwards: its notes say where it came from
+        || store.load(name).is_ok_and(|vm| vm.settings.notes.ends_with("(vm_install_linux)"))
 }
 
 /// vm_install_status (Linux side): the background step, then whether the agent answers and what cloud-init says.
