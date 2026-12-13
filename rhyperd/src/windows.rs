@@ -31,6 +31,7 @@ pub fn tools() -> Value {
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
             "tpm": { "type": "boolean", "default": true, "description": "virtual TPM (Windows 11 needs it; Server 2019 does not)" },
             "vnc_port": { "type": "integer", "description": "Default: a free port" },
+            "switch": { "type": "string", "description": "Also an adapter on this virtual switch (switch_create), besides the NAT adapter" }, "mac": { "type": "string", "description": "Static MAC XX-XX-XX-XX-XX-XX of the switch adapter; default: a random one" },
             "ssh_port_forward": { "type": "integer", "description": "host port forwarded to the guest's SSH port 22 (tcp::<port>-:22)" },
             "start": { "type": "boolean", "default": true, "description": "false: create only" },
             "force": { "type": "boolean", "default": false, "description": "start despite the host memory check (see vm_start)" } } } },
@@ -658,7 +659,7 @@ Get-Content "$k.pub""##), "", t)?;
     if code != 0 { undo(); return Err(format!("{lin}: {}", err.trim())); }
     // 4. Windows: stage the config, check it with ssh -G (and a connection when SYSTEM may use the key), then
     // publish; a failure leaves the previous link as it was
-    let test = if wuser.is_none() { "& ssh -F $cn -o BatchMode=yes -o ConnectTimeout=15 rhyper-docker docker version --format '{{.Server.Os}}'; if ($LASTEXITCODE) { throw \"ssh to the Linux VM failed ($LASTEXITCODE)\" }" } else { "" };
+    let test = if wuser.is_none() { "& ssh -F $cn rhyper-docker docker version --format '{{.Server.Os}}'; if ($LASTEXITCODE) { throw \"ssh to the Linux VM failed ($LASTEXITCODE)\" }" } else { "" };
     let (code, out, err) = store.agent_call(win, "exec", &format!(r##"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 $u = {sid}
 {LOCK}
@@ -669,12 +670,12 @@ Set-Content "$d\known_hosts.new" '{host} {hostkey}' -Encoding ascii
 $c = "$env:ProgramData\ssh\ssh_config"; New-Item -ItemType Directory -Force (Split-Path $c) | Out-Null
 $rest = if (Test-Path $c) {{ (Get-Content $c -Raw) -replace '(?s)# rhyper-docker begin.*?# rhyper-docker end\r?\n?', '' }} else {{ '' }}
 # first in the file: OpenSSH takes the first value it finds, so a later 'Host *' cannot override these
-$block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n# rhyper-docker end`r`n"
+$block = "# rhyper-docker begin`r`nHost rhyper-docker`r`n  HostName {host}`r`n  User {user}`r`n  IdentityFile $k`r`n  UserKnownHostsFile $d\known_hosts`r`n  StrictHostKeyChecking yes`r`n  HostKeyAlgorithms ssh-ed25519`r`n  BatchMode yes`r`n  ConnectTimeout 15`r`n# rhyper-docker end`r`n"
 $cn = "$d\ssh_config.new"
 Set-Content $cn (($block -replace [regex]::Escape("$d\known_hosts"), "$d\known_hosts.new") + $rest) -Encoding ascii
 Lock "$d\key" $true; Lock $k $false
 $g = & ssh -G -F $cn rhyper-docker; if ($LASTEXITCODE) {{ throw "ssh -G exited $LASTEXITCODE" }}
-foreach ($want in 'user {user}', 'hostname {host}') {{ if ($g -notcontains $want) {{ throw "ssh -G rhyper-docker does not give '$want'" }} }}
+foreach ($want in 'user {user}', 'hostname {host}', 'batchmode yes') {{ if ($g -notcontains $want) {{ throw "ssh -G rhyper-docker does not give '$want'" }} }}
 {test}
 }} catch {{ Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", "$d\ssh_config.new" -ErrorAction SilentlyContinue; throw }}
 Move-Item -Force "$d\known_hosts.new" "$d\known_hosts"
@@ -698,6 +699,19 @@ if (Get-Service docker -ErrorAction SilentlyContinue) {{ 'local-engine' }} else 
     } else {
         format!("{win}: DOCKER_HOST=ssh://rhyper-docker ({user}@{host}, host key pinned) for new sessions; docker uses {lin}'s engine")
     })
+}
+
+/// The optional `switch` (and `mac`) arguments: a second adapter on that switch, with a static MAC (random unless
+/// given) so vm_docker_link and DHCP reservations can find it.
+fn switch_arg(a: &Value, mut st: Settings) -> Result<Settings, String> {
+    let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+    if let Some(sw) = s("switch") {
+        st.switch = sw;
+        st.mac = s("mac").unwrap_or_else(crate::linux::random_mac);
+    } else if s("mac").is_some() {
+        return Err("mac is for the switch adapter: give switch".into());
+    }
+    Ok(st)
 }
 
 fn media_dir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("install") }
@@ -748,6 +762,8 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             notes: "unattended Windows install (vm_install_windows)".into(),
             ..Default::default()
         };
+        let settings = switch_arg(a, settings)?;
+        if !settings.switch.is_empty() { crate::switch::get(&settings.switch)?; }
         store.create(VmConfig { name: name.clone(), agent: true, cpus: crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2), memory_mb: crate::mcp::u32_arg(a, "memory_mb")?.unwrap_or(8192), disk: Some(disk), settings, ..Default::default() })
     })();
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
@@ -883,6 +899,16 @@ mod tests {
         let s = setup_ps1(&o(), "apps");
         assert!(s.contains(&format!("$DockerSha256 = '{DOCKER_SHA256}'")) && s.contains("does not match the pinned"));
     }
+    #[test]
+    fn install_takes_switch() {
+        let st = switch_arg(&json!({ "switch": "lab" }), Settings { network: true, ..Default::default() }).unwrap();
+        assert!(st.switch == "lab" && st.network && st.mac.len() == 17, "{st:?}");
+        let st = switch_arg(&json!({ "switch": "lab", "mac": "00-15-5D-00-00-01" }), Settings::default()).unwrap();
+        assert_eq!(st.mac, "00-15-5D-00-00-01");
+        assert!(switch_arg(&json!({}), Settings::default()).unwrap().switch.is_empty());
+        assert!(switch_arg(&json!({ "mac": "00-15-5D-00-00-01" }), Settings::default()).is_err());
+    }
+
     #[test]
     fn docker_link_parses_guest_output() {
         assert_eq!(first_ipv4("3: enp0s10    inet 10.0.0.7/24 brd 10.0.0.255 scope global enp0s10").as_deref(), Some("10.0.0.7"));

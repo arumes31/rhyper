@@ -352,6 +352,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         return Err("Debian and Kali ISO installs need UEFI: their BIOS boot menu (isolinux) cannot load the preseed from the seed disc".into());
     }
     if settings.switch.is_empty() { settings.network = true; } // per-VM NAT: its own DHCP and DNS
+    if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = crate::linux::random_mac(); }
     if settings.vnc_port.is_none() { settings.vnc_port = Some(crate::agent::free_port()?); }
     let vnc = settings.vnc_port.unwrap();
     let hash = crate::linux::hash_password(password)?;

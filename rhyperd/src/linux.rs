@@ -92,7 +92,7 @@ pub(crate) fn hash_password(p: &str) -> Result<String, String> {
     sha_crypt::ShaCrypt::SHA512.hash_password_with_salt(p.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| format!("hashing the password: {e:?}"))
 }
 
-fn random_mac() -> String {
+pub(crate) fn random_mac() -> String {
     let mut b = [0u8; 3];
     getrandom::fill(&mut b).expect("OS random generator");
     format!("00-15-5D-{:02X}-{:02X}-{:02X}", b[0], b[1], b[2])

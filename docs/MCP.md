@@ -378,11 +378,13 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `force` | boolean |  | start despite the host memory check (see vm_start) |
 | `iso` | string | yes | Windows 10/11 ISO path |
 | `locale` | string |  |  |
+| `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX of the switch adapter; default: a random one |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `ssh_port_forward` | integer |  | host port forwarded to the guest's SSH port 22 (tcp::<port>-:22) |
 | `start` | boolean |  | false: create only |
+| `switch` | string |  | Also an adapter on this virtual switch (switch_create), besides the NAT adapter |
 | `tailscale_authkey` | string |  | tailscale up --authkey after the apps (install Tailscale.Tailscale in apps) |
 | `timezone` | string |  | Windows time zone id, e.g. W. Europe Standard Time |
 | `tpm` | boolean |  | virtual TPM (Windows 11 needs it; Server 2019 does not) |
