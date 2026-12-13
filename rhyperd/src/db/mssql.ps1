@@ -109,7 +109,7 @@ function Detect {
   }
 }
 if ($ACTION -notin 'detect', 'install') { if (-not $svc) { Die 'SQL Server is not installed' }; if ($ACTION -ne 'access') { Access | Out-Null } }
-New-Item -ItemType Directory -Force $BK | Out-Null
+if ($ACTION -in 'backup', 'backups', 'import', 'restore') { New-Item -ItemType Directory -Force $BK | Out-Null }
 switch ($ACTION) {
   'detect' { Detect }
   'access' { Access }
