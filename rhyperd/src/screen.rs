@@ -46,20 +46,23 @@ fn run(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     let max_w = a.get("max_width").and_then(Value::as_u64).unwrap_or(1280).clamp(64, 8192) as usize;
     let mut c = Rfb::connect(port)?;
     match tool {
-        "vm_screenshot" => { c.shot()?; Ok(c.png(max_w)) }
+        "vm_screenshot" => { c.shot()?; c.png(max_w) }
         "vm_wait_screen" => {
             let timeout = Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600));
             let changed = a.get("until_changed").and_then(Value::as_bool).unwrap_or(true);
             let start = Instant::now();
             c.shot()?;
-            let (first, mut last, mut since) = (c.fb.clone(), c.fb.clone(), Instant::now());
+            // frames are compared by hash, not kept: a framebuffer is megabytes
+            let digest = |c: &Rfb| { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (c.w, c.h, &c.fb).hash(&mut h); h.finish() };
+            let (first, mut last, mut since) = (digest(&c), digest(&c), Instant::now());
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 c.shot()?;
-                if c.fb != last { last = c.fb.clone(); since = Instant::now(); }
-                let done = if changed { c.fb != first } else { since.elapsed() >= Duration::from_secs(3) };
-                if done { return Ok(c.png(max_w) + if changed { " (changed)" } else { " (settled)" }); }
-                if start.elapsed() >= timeout { return Ok(c.png(max_w) + " (timed out)"); }
+                let now = digest(&c);
+                if now != last { last = now; since = Instant::now(); }
+                let done = if changed { now != first } else { since.elapsed() >= Duration::from_secs(3) };
+                if done { return Ok(c.png(max_w)? + if changed { " (changed)" } else { " (settled)" }); }
+                if start.elapsed() >= timeout { return Ok(c.png(max_w)? + " (timed out)"); }
             }
         }
         "vm_type" => {
@@ -142,6 +145,16 @@ pub fn parse_combo(combo: &str) -> Result<Vec<u32>, String> {
     Ok(syms)
 }
 
+/// Largest framebuffer side and size the client accepts from a server (a guest controls its resolution).
+const MAX_SIDE: usize = 8192;
+const MAX_FB: usize = 64 << 20;
+
+/// A screen size the client will allocate for.
+fn check_size(w: usize, h: usize) -> Result<(), String> {
+    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) || w * h * 4 > MAX_FB { return Err(format!("VNC screen size {w}x{h} out of range")); }
+    Ok(())
+}
+
 /// Minimal blocking RFB 3.8 client: no auth, raw encoding, 32-bit BGRX pixels.
 pub(crate) struct Rfb { s: TcpStream, pub(crate) w: usize, pub(crate) h: usize, pub(crate) fb: Vec<u8> }
 
@@ -161,7 +174,9 @@ impl Rfb {
         c.write(&[1])?; // shared: keep other viewers (the app's console) connected
         let si = c.read(24)?;
         (c.w, c.h) = (u16::from_be_bytes([si[0], si[1]]) as usize, u16::from_be_bytes([si[2], si[3]]) as usize);
+        check_size(c.w, c.h)?;
         let name_len = u32::from_be_bytes([si[20], si[21], si[22], si[23]]) as usize;
+        if name_len > 4096 { return Err("VNC desktop name too long".into()); }
         c.read(name_len)?;
         c.fb = vec![0; c.w * c.h * 4];
         // SetPixelFormat 32bpp depth 24 little-endian true colour, red at 16 -> bytes B G R X
@@ -190,10 +205,11 @@ impl Rfb {
                         let g = |i: usize| u16::from_be_bytes([r[i], r[i + 1]]) as usize;
                         let (x, y, w, h, enc) = (g(0), g(2), g(4), g(6), i32::from_be_bytes([r[8], r[9], r[10], r[11]]));
                         match enc {
-                            -223 => { (self.w, self.h) = (w, h); self.fb = vec![0; w * h * 4]; resized = true; }
+                            -223 => { check_size(w, h)?; (self.w, self.h) = (w, h); self.fb = vec![0; w * h * 4]; resized = true; }
                             0 => {
-                                let d = self.read(w * h * 4)?;
+                                // checked before reading: the size bounds the read
                                 if x + w > self.w || y + h > self.h { return Err("VNC rectangle outside the screen".into()); }
+                                let d = self.read(w * h * 4)?;
                                 for j in 0..h { self.fb[((y + j) * self.w + x) * 4..][..w * 4].copy_from_slice(&d[j * w * 4..][..w * 4]); }
                                 pixels = true;
                             }
@@ -204,14 +220,19 @@ impl Rfb {
                 }
                 1 => { let h = self.read(5)?; self.read(u16::from_be_bytes([h[3], h[4]]) as usize * 6)?; }
                 2 => {}
-                3 => { let h = self.read(7)?; self.read(u32::from_be_bytes([h[3], h[4], h[5], h[6]]) as usize)?; }
+                3 => {
+                    let h = self.read(7)?;
+                    let n = u32::from_be_bytes([h[3], h[4], h[5], h[6]]) as usize;
+                    if n > 1 << 20 { return Err("VNC clipboard text too long".into()); }
+                    self.read(n)?;
+                }
                 t => return Err(format!("VNC message type {t}")),
             }
         }
     }
 
     /// The framebuffer as an IMAGE result string, downscaled to max_w.
-    fn png(&self, max_w: usize) -> String {
+    fn png(&self, max_w: usize) -> Result<String, String> {
         let (w, h) = if self.w > max_w { (max_w, (self.h * max_w / self.w).max(1)) } else { (self.w, self.h) };
         let mut rgb = Vec::with_capacity(w * h * 3);
         // shortcut: nearest-neighbour scaling, blurs small text; use a box filter if agents misread scaled screens
@@ -224,11 +245,11 @@ impl Rfb {
             let mut e = png::Encoder::new(&mut out, w as u32, h as u32);
             e.set_color(png::ColorType::Rgb);
             e.set_depth(png::BitDepth::Eight);
-            e.write_header().and_then(|mut wr| wr.write_image_data(&rgb)).expect("PNG to memory");
+            e.write_header().and_then(|mut wr| wr.write_image_data(&rgb)).map_err(|e| format!("PNG: {e}"))?;
         }
         use base64::Engine;
         let scaled = if (w, h) != (self.w, self.h) { format!(", scaled to {w}x{h}") } else { String::new() };
-        format!("{IMAGE}{}\nscreen {}x{}{scaled}", base64::engine::general_purpose::STANDARD.encode(out), self.w, self.h)
+        Ok(format!("{IMAGE}{}\nscreen {}x{}{scaled}", base64::engine::general_purpose::STANDARD.encode(out), self.w, self.h))
     }
 
     fn key(&mut self, sym: u32, down: bool) -> Result<(), String> {
@@ -259,16 +280,15 @@ pub fn ssh_exec(store: &Store, a: &Value, timeout: Duration) -> Result<String, S
     let s = |k: &str| a.get(k).and_then(Value::as_str);
     let name = s("name").ok_or("missing argument: name")?;
     let (user, cmd) = (s("user").unwrap_or_default(), s("command").ok_or("missing argument: command")?);
+    crate::ssh::check_user(user)?;
     let vm = store.load(name)?;
     if !crate::vm::running(name) { return Err(format!("{name} is not running")); }
     let port = match a.get("ssh_port").and_then(Value::as_u64) {
-        Some(p) => u16::try_from(p).map_err(|_| "bad ssh_port")?,
-        None => ssh_forward(&vm.settings.port_forwards).ok_or(format!("{name} has no port forward to guest port 22 (add e.g. tcp:127.0.0.1:2222-:22) and no ssh_port"))?,
+        Some(p) => crate::ssh::port_arg(p)?,
+        None => crate::ssh::forward_port(&vm.settings.port_forwards).ok_or(format!("{name} has no port forward to guest port 22 (add e.g. tcp:127.0.0.1:2222-:22) and no ssh_port"))?,
     };
-    let ssh = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join(r"System32\OpenSSH\ssh.exe");
-    let mut child = std::process::Command::new(ssh).args(ssh_args(port, user, cmd)?)
-        .env("SSH_ASKPASS", std::env::current_exe().map_err(|e| e.to_string())?).env("SSH_ASKPASS_REQUIRE", "force")
-        .env("RHYPER_ASKPASS", s("password").unwrap_or_default())
+    let mut c = crate::ssh::command("ssh", port, &crate::ssh::known_hosts(&store.vm_dir(name)), Some(s("password").unwrap_or_default()));
+    let mut child = c.args(["-l", user, "--", "127.0.0.1", cmd])
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .spawn().map_err(|e| format!("ssh: {e}"))?;
     let pipe = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || { let mut b = Vec::new(); if let Some(mut r) = r { let _ = r.read_to_end(&mut b); } String::from_utf8_lossy(&b).into_owned() });
@@ -281,24 +301,7 @@ pub fn ssh_exec(store: &Store, a: &Value, timeout: Duration) -> Result<String, S
     };
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     if code == 255 { return Err(format!("ssh failed: {}", err.trim())); }
-    Ok(serde_json::to_string_pretty(&json!({ "exit_code": code, "stdout": out, "stderr": err })).unwrap())
-}
-
-/// The host port of a "tcp:[addr]:port-[addr]:22" forward.
-pub fn ssh_forward(forwards: &[String]) -> Option<u16> {
-    forwards.iter().filter(|f| f.starts_with("tcp:")).find_map(|f| {
-        let (host, guest) = f.split_once('-')?;
-        if guest.rsplit(':').next()? != "22" { return None; }
-        host.rsplit(':').next()?.parse().ok().filter(|&p| p != 0)
-    })
-}
-
-pub fn ssh_args(port: u16, user: &str, cmd: &str) -> Result<Vec<String>, String> {
-    if user.is_empty() || user.starts_with('-') || !user.chars().all(|c| c.is_alphanumeric() || "._-\\@".contains(c)) { return Err("user: letters, digits, . _ - \\ @".into()); }
-    let mut v: Vec<String> = ["-p", &port.to_string(), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10",
-        "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1", "-l", user, "127.0.0.1"].map(String::from).into();
-    v.push(cmd.to_string());
-    Ok(v)
+    Ok(serde_json::to_string_pretty(&json!({ "exit_code": code, "stdout": out, "stderr": err })).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -319,15 +322,40 @@ mod tests {
         for bad in ["f13", "hyper+x", "", "ctrl+"] { assert!(parse_combo(bad).is_err(), "{bad}"); }
     }
 
+    /// A server that sends `init` (24 bytes: size, pixel format, name length) and then `update` after the request.
+    fn fake(init: Vec<u8>, update: Vec<u8>) -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let rd = |s: &mut TcpStream, n: usize| { let mut b = vec![0; n]; let _ = s.read_exact(&mut b); };
+            s.write_all(b"RFB 003.008\n").unwrap();
+            rd(&mut s, 12);
+            s.write_all(&[1, 1]).unwrap();
+            rd(&mut s, 1);
+            s.write_all(&[0, 0, 0, 0]).unwrap();
+            rd(&mut s, 1);
+            let _ = s.write_all(&init);
+            rd(&mut s, 20 + 12 + 10);
+            let _ = s.write_all(&update);
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        port
+    }
+
+    fn init(w: u16, h: u16) -> Vec<u8> { let mut si = [w.to_be_bytes(), h.to_be_bytes()].concat(); si.extend([0; 16]); si.extend([0, 0, 0, 0]); si }
+
     #[test]
-    fn ssh_command() {
-        assert_eq!(ssh_forward(&["udp::53-:53".into(), "tcp:127.0.0.1:2222-:22".into()]), Some(2222));
-        assert_eq!(ssh_forward(&["tcp::2222-:22".into()]), Some(2222));
-        assert_eq!(ssh_forward(&["tcp::0-:22".into(), "tcp::8080-:80".into()]), None);
-        let a = ssh_args(2222, "Administrator", "powershell -c \"Get-Date\"").unwrap();
-        assert_eq!(&a[..2], ["-p", "2222"]);
-        assert_eq!(a[a.len() - 3..], ["Administrator", "127.0.0.1", "powershell -c \"Get-Date\""]);
-        for bad in ["", "-oProxyCommand=x", "a b"] { assert!(ssh_args(22, bad, "x").is_err(), "{bad}"); }
+    fn rfb_rejects_bad_sizes_and_rectangles() {
+        for (w, h) in [(0, 10), (10, 0), (65535, 65535), (8193, 1)] {
+            assert!(Rfb::connect(fake(init(w, h), vec![])).err().unwrap().contains("out of range"), "{w}x{h}");
+        }
+        // a rectangle past the screen, then a DesktopSize far too large
+        let rect = |x: u16, w: u16, enc: i32| { let mut u = vec![0, 0, 0, 1]; u.extend(x.to_be_bytes()); u.extend([0, 0]); u.extend(w.to_be_bytes()); u.extend(1u16.to_be_bytes()); u.extend(enc.to_be_bytes()); u };
+        let mut c = Rfb::connect(fake(init(2, 1), rect(1, 2, 0))).unwrap();
+        assert!(c.shot().unwrap_err().contains("outside"));
+        let mut c = Rfb::connect(fake(init(2, 1), rect(0, 60000, -223))).unwrap();
+        assert!(c.shot().unwrap_err().contains("out of range"));
     }
 
     /// The RFB messages against a fake server: handshake, a raw update, keys and pointer events.
@@ -356,7 +384,7 @@ mod tests {
         let mut c = Rfb::connect(port).unwrap();
         c.shot().unwrap();
         assert_eq!(c.fb, [1, 2, 3, 0, 4, 5, 6, 0]);
-        assert!(c.png(1280).starts_with(IMAGE));
+        assert!(c.png(1280).unwrap().starts_with(IMAGE));
         c.tap(0xff0d).unwrap();
         c.click(4, 1, 0).unwrap();
         srv.join().unwrap();

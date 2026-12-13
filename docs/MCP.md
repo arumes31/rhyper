@@ -599,11 +599,12 @@ No arguments.
 
 ## `host_settings`
 
-Get the host settings, or change those given: reserve_mb (RAM kept for the host when starting VMs, default 2048), vm_dir (folder for new VMs; empty: RHYPER_HOME) and disk_dir (folder for relative disk_create paths). Returns the settings.
+Get the host settings, or change those given: reserve_mb (RAM kept for the host when starting VMs, default 2048), vm_dir (folder for new VMs; empty: RHYPER_HOME), disk_dir (folder for relative disk_create paths) and remote_roots (more folders whose files clients of remote nodes may use, e.g. an ISO library). Returns the settings.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `disk_dir` | string |  | absolute path, or empty |
+| `remote_roots` | array |  | Existing local folders; remote clients' file paths (disks, drives, ISOs, images, keys) must be in the VM store, vm_dir, disk_dir or one of these |
 | `reserve_mb` | integer |  |  |
 | `vm_dir` | string |  | absolute path, or empty |
 

@@ -366,12 +366,13 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         let seed_dvd = !matches!(d, Distro::Debian | Distro::Kali);
         settings.drives.push(Drive { path: seed.display().to_string(), dvd: seed_dvd, read_only: true, ..Default::default() });
         settings.notes = format!("unattended {d:?} install from {iso} (vm_install_linux)");
-        let vm = VmConfig { name: name.clone(), cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 4096) as u32, disk: Some(disk), agent: true, settings, ..Default::default() };
+        let vm = VmConfig { name: name.clone(), cpus: crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2), memory_mb: crate::mcp::u32_arg(a, "memory_mb")?.unwrap_or(4096), disk: Some(disk), agent: true, settings, ..Default::default() };
         vm.settings.validate(false)?;
         // create first: it makes the VM's agent key, whose public half goes on the seed
         store.create(vm)?;
         let files = seed_files(d, &o, crate::agent_media::files(store, &name, "linux")?);
         crate::agent_media::build_iso(&files, &seed, match d { Distro::Ubuntu => "cidata", Distro::Fedora | Distro::Rocky => "OEMDRV", _ => "RHYPERSEED" })?;
+        crate::agent_media::private(&seed)?; // the password hash
         if !start { return Ok(format!("created {name}; it installs when vm_install_linux starts it (start: true)")); }
         store.start(&name, force)?;
         Ok(String::new())

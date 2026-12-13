@@ -1,12 +1,33 @@
 {
   "identifier": "default",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-start-dragging",
-    "core:window:allow-set-fullscreen"
-  ]
+    "core:window:allow-set-fullscreen",
+    "allow-rhyper-tool",
+    "allow-clipboard-read",
+    "allow-clipboard-write",
+    "allow-vnc-open",
+    "allow-save-screenshot",
+    "allow-term-open",
+    "allow-term-write",
+    "allow-term-resize",
+    "allow-term-close",
+    "allow-list-vms",
+    "allow-wsl-action",
+    "allow-wsl-shutdown",
+    "allow-docker-list",
+    "allow-docker-stats",
+    "allow-docker-action",
+    "allow-docker-logs",
+    "allow-networks",
+    "allow-host-info"
+  ],
+  "description": "The main window: core window controls, and each of rhyper's own commands by name (build.rs lists them)."
 }

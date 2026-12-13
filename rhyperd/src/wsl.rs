@@ -8,7 +8,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Runs wsl.exe hidden; it prints UTF-16LE.
 fn wsl(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("wsl.exe").args(args).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| format!("wsl.exe: {e}"))?;
+    let out = Command::new(crate::system32("wsl.exe")).args(args).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| format!("wsl.exe: {e}"))?;
     let decode = |b: &[u8]| {
         let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u).replace('\0', "")
@@ -64,7 +64,7 @@ pub fn call(tool: &str, a: &Value) -> Option<Result<String, String>> {
             match action {
                 "start" => {
                     // shortcut: a hidden keep-alive process holds the distro up past WSL's idle timeout, like the desktop app.
-                    Command::new("wsl.exe").args(["-d", n, "--exec", "sleep", "infinity"]).creation_flags(CREATE_NO_WINDOW)
+                    Command::new(crate::system32("wsl.exe")).args(["-d", n, "--exec", "sleep", "infinity"]).creation_flags(CREATE_NO_WINDOW)
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("wsl.exe: {e}"))?;
                     Ok(format!("started {n}"))
                 }

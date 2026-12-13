@@ -276,7 +276,16 @@ fn manage_vms_on_another_node_over_tls() {
 
     // a VM on the node: created, started and controlled from here; it lives in the node's store
     let n = |extra: Value| { let mut a = json!({ "node": "n1", "name": "rv" }); a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); a };
-    let (t, err) = m.tool("vm_create", n(json!({ "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true })));
+    // remote clients' files must be in the node's store or a folder the node allows (host_settings remote_roots)
+    let create = json!({ "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true });
+    let (t, err) = m.tool("vm_create", n(create.clone()));
+    assert!(err && t.contains("outside the folders"), "{t}");
+    let (t, err) = m.tool("vm_create", n(json!({ "kernel": r"\\server\share\vmlinux" })));
+    assert!(err && t.contains("UNC"), "{t}");
+    assert!(on_node.tool("host_settings", json!({ "remote_roots": ["no-such-folder"] })).1);
+    let (t, err) = on_node.tool("host_settings", json!({ "remote_roots": [PKG] }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_create", n(create));
     assert!(!err, "{t}");
     assert!(remote.join("vms").join("rv").join("vm.json").exists() && !local.join("vms").join("rv").exists());
     assert!(m.tool("vm_list", json!({})).0.trim() == "[]", "not on this machine");
@@ -1063,7 +1072,7 @@ fn screenshot(m: &mut Mcp, vm: &str, save: &str) -> (u32, u32, Vec<u8>) {
     let png = base64::engine::general_purpose::STANDARD.decode(c[1]["data"].as_str().unwrap()).unwrap();
     if let Some(d) = std::env::var_os("RHYPER_SHOTS") { std::fs::write(Path::new(&d).join(format!("{save}.png")), &png).unwrap(); }
     let mut rd = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
-    let mut buf = vec![0; rd.output_buffer_size()];
+    let mut buf = vec![0; rd.output_buffer_size().ok_or("png size").unwrap()];
     let info = rd.next_frame(&mut buf).unwrap();
     buf.truncate(info.buffer_size());
     (info.width, info.height, buf)

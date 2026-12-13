@@ -28,6 +28,8 @@ fn daemon_log() -> PathBuf { runtime_dir().join("daemon.log") }
 
 /// A line in the daemon log and an event under source "rhyper" in the Application log.
 pub fn event(error: bool, msg: &str) {
+    // one record per line: a message with line breaks (an error text from a client) cannot forge log lines
+    let msg = &msg.replace('\r', "\\r").replace('\n', "\\n");
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     rotate(&daemon_log());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(daemon_log()) {
@@ -47,9 +49,7 @@ pub fn event(error: bool, msg: &str) {
     }
 }
 
-fn system32(file: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join(file)
-}
+use crate::system32;
 
 fn health(store: &Store) -> Value {
     let vms = store.list();
@@ -57,7 +57,7 @@ fn health(store: &Store) -> Value {
     // shortcut: WHP is taken as available when its DLL is present (the optional feature installs it); call WHvGetCapability for certainty.
     let whp = system32("WinHvPlatform.dll").is_file();
     // the Hyper-V management service exists only while the Hyper-V role is installed
-    let hyperv = std::process::Command::new("sc.exe").args(["query", "vmms"]).creation_flags(0x0800_0000).output().map(|o| o.status.success()).unwrap_or(false);
+    let hyperv = service_exists("vmms");
     use windows_sys::Win32::System::SystemInformation::*;
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -77,6 +77,22 @@ fn health(store: &Store) -> Value {
         "openvmm_exists": store.openvmm.is_file(),
         "memory": memory(),
     })
+}
+
+/// Whether a Windows service is installed (asked of the service control manager, no process spawned).
+fn service_exists(name: &str) -> bool {
+    use windows_sys::Win32::System::Services::*;
+    let n: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: plain SCM calls; every handle opened here is closed before returning
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() { return false; }
+        let svc = OpenServiceW(scm, n.as_ptr(), SERVICE_QUERY_STATUS);
+        let found = !svc.is_null();
+        if found { CloseServiceHandle(svc); }
+        CloseServiceHandle(scm);
+        found
+    }
 }
 
 /// Whole-host CPU busy % since the previous call (first call: since boot), from GetSystemTimes.
@@ -123,8 +139,10 @@ pub struct HostSettings {
     pub vm_dir: String,
     /// Folder for disk_create paths that are not absolute; empty: none.
     pub disk_dir: String,
+    /// More folders whose files remote nodes' clients may use (ISOs, images); the VM store, vm_dir and disk_dir always count.
+    pub remote_roots: Vec<String>,
 }
-impl Default for HostSettings { fn default() -> Self { HostSettings { reserve_mb: 2048, vm_dir: String::new(), disk_dir: String::new() } } }
+impl Default for HostSettings { fn default() -> Self { HostSettings { reserve_mb: 2048, vm_dir: String::new(), disk_dir: String::new(), remote_roots: Vec::new() } } }
 
 fn settings_file() -> PathBuf { runtime_dir().join("host_settings.json") }
 
@@ -137,6 +155,10 @@ fn set_settings(a: &Value) -> Result<String, String> {
     for (k, val) in v.as_object_mut().unwrap().iter_mut() { if let Some(x) = a.get(k) { *val = x.clone(); } }
     let s: HostSettings = serde_json::from_value(v).map_err(|e| format!("invalid host settings: {e}"))?;
     if s.reserve_mb > 1_048_576 { return Err("reserve_mb must be 0-1048576".into()); }
+    for d in s.remote_roots.iter() {
+        let p = Path::new(d);
+        if !p.is_absolute() || d.starts_with("\\\\") || !p.is_dir() { return Err(format!("remote_roots: {d} must be an existing local folder")); }
+    }
     for d in [&s.vm_dir, &s.disk_dir] {
         if d.is_empty() { continue; }
         if !Path::new(d).is_absolute() { return Err(format!("{d}: give an absolute path")); }
@@ -176,19 +198,29 @@ pub fn reserve_mb() -> u64 {
 pub fn nested_supported() -> Option<bool> {
     use windows_sys::Win32::System::Hypervisor::*;
     use windows_sys::Win32::System::LibraryLoader::*;
-    // loaded at run time, so rhyperd still starts on hosts without WHP
+    type Create = unsafe extern "system" fn(*mut WHV_PARTITION_HANDLE) -> i32;
+    type Set = unsafe extern "system" fn(WHV_PARTITION_HANDLE, WHV_PARTITION_PROPERTY_CODE, *const core::ffi::c_void, u32) -> i32;
+    type Delete = unsafe extern "system" fn(WHV_PARTITION_HANDLE) -> i32;
+    // loaded at run time (from System32 only), so rhyperd still starts on hosts without WHP
+    let name: Vec<u16> = "WinHvPlatform.dll\0".encode_utf16().collect();
+    // SAFETY: the library stays loaded until FreeLibrary below, after the last call through its functions; each
+    // function pointer is cast to the signature WinHvPlatform.h declares for that export
     unsafe {
-        let lib = LoadLibraryW("WinHvPlatform.dll\0".encode_utf16().collect::<Vec<_>>().as_ptr());
+        let lib = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if lib.is_null() { return None; }
-        let create: unsafe extern "system" fn(*mut WHV_PARTITION_HANDLE) -> i32 = std::mem::transmute(GetProcAddress(lib, c"WHvCreatePartition".as_ptr().cast())?);
-        let set: unsafe extern "system" fn(WHV_PARTITION_HANDLE, WHV_PARTITION_PROPERTY_CODE, *const core::ffi::c_void, u32) -> i32 = std::mem::transmute(GetProcAddress(lib, c"WHvSetPartitionProperty".as_ptr().cast())?);
-        let delete: unsafe extern "system" fn(WHV_PARTITION_HANDLE) -> i32 = std::mem::transmute(GetProcAddress(lib, c"WHvDeletePartition".as_ptr().cast())?);
-        let mut h: WHV_PARTITION_HANDLE = 0;
-        if create(&mut h) < 0 { return None; }
-        let on: i32 = 1;
-        let ok = set(h, WHvPartitionPropertyCodeNestedVirtualization, (&on as *const i32).cast(), 4) >= 0;
-        delete(h);
-        Some(ok)
+        let r = (|| {
+            let create: Create = std::mem::transmute::<_, Create>(GetProcAddress(lib, c"WHvCreatePartition".as_ptr().cast())?);
+            let set: Set = std::mem::transmute::<_, Set>(GetProcAddress(lib, c"WHvSetPartitionProperty".as_ptr().cast())?);
+            let delete: Delete = std::mem::transmute::<_, Delete>(GetProcAddress(lib, c"WHvDeletePartition".as_ptr().cast())?);
+            let mut h: WHV_PARTITION_HANDLE = 0;
+            if create(&mut h) < 0 { return None; }
+            let on: i32 = 1;
+            let ok = set(h, WHvPartitionPropertyCodeNestedVirtualization, (&on as *const i32).cast(), 4) >= 0;
+            delete(h);
+            Some(ok)
+        })();
+        windows_sys::Win32::Foundation::FreeLibrary(lib);
+        r
     }
 }
 
@@ -201,8 +233,11 @@ fn put(dir: &Path, name: &str, src: &Path) {
 // Secrets (tokens, TLS key, host key, daemon.json) are never copied; nodes.json is rewritten without tokens.
 fn diagnostics(store: &Store) -> Result<String, String> {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let stage = runtime_dir().join(format!("diagnostics-{secs}"));
-    let zip = runtime_dir().join(format!("diagnostics-{secs}.zip"));
+    // pid and a counter keep two calls in the same second apart
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tag = format!("{secs}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let stage = runtime_dir().join(format!("diagnostics-{tag}"));
+    let zip = runtime_dir().join(format!("diagnostics-{tag}.zip"));
     std::fs::create_dir_all(stage.join("vms")).map_err(|e| e.to_string())?;
     let log = daemon_log();
     put(&stage, "daemon.log", &log);
@@ -215,7 +250,7 @@ fn diagnostics(store: &Store) -> Result<String, String> {
     }
     std::fs::write(stage.join("health.json"), serde_json::to_string_pretty(&health(store)).unwrap()).map_err(|e| e.to_string())?;
     // no zip crate in the tree: PowerShell's Compress-Archive; paths are passed in the environment, not spliced into the script
-    let out = std::process::Command::new("powershell.exe")
+    let out = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-Command", "Compress-Archive -Path (Join-Path $env:RHYPER_DIAG_SRC '*') -DestinationPath $env:RHYPER_DIAG_ZIP -Force"])
         .env("RHYPER_DIAG_SRC", &stage).env("RHYPER_DIAG_ZIP", &zip)
         .creation_flags(0x0800_0000)

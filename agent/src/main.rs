@@ -4,7 +4,9 @@
 //! Request:  {"msg": "<json text>", "sig": "<hex ed25519 signature of msg>"}
 //!   msg:    {"n": <counter, strictly increasing>, "op": "ping" | "exec" | "info", "sh": "<command>",
 //!            "shell": "cmd" (Windows only, optional; default PowerShell)}
-//! Response: {"n": <counter>, "ok": bool, "code": <exit code>, "out": "...", "err": "..."}
+//!   msg also carries "s": the session id from this agent's ping reply; every op but ping needs it, so a request
+//!   recorded before the agent (re)started is refused. The counter only has to increase within a session.
+//! Response: {"n": <counter>, "ok": bool, "code": <exit code>, "out": "...", "err": "..."}; ping adds "session".
 //! `info` (Windows only) returns guest details as JSON text in `out`.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -27,6 +29,21 @@ struct Msg {
     #[serde(default)]
     #[cfg_attr(unix, allow(dead_code))] // Windows only
     shell: String,
+    #[serde(default)]
+    s: String,
+}
+
+/// Longest request line: a command plus its signature.
+const MAX_LINE: u64 = 1 << 20;
+
+/// A fresh id for this agent process: unique across boots and restarts (it need not be secret).
+fn new_session() -> String {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    (std::time::SystemTime::now(), std::process::id()).hash(&mut h);
+    let a = h.finish();
+    let b = std::collections::hash_map::RandomState::new().hash_one(a);
+    format!("{a:016x}{b:016x}")
 }
 
 #[cfg(windows)]
@@ -39,12 +56,15 @@ fn hex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
-/// Verifies and decodes one request line. `last` is the highest counter accepted so far.
-fn check(line: &str, key: &VerifyingKey, last: u64) -> Result<Msg, String> {
+/// Verifies and decodes one request line. `last` is the highest counter accepted so far in `session`.
+fn check(line: &str, key: &VerifyingKey, last: u64, session: &str) -> Result<Msg, String> {
     let env: Envelope = serde_json::from_str(line).map_err(|e| format!("bad request: {e}"))?;
     let sig = hex(&env.sig).and_then(|b| <[u8; 64]>::try_from(b).ok()).ok_or("bad signature encoding")?;
     key.verify(env.msg.as_bytes(), &Signature::from_bytes(&sig)).map_err(|_| "signature rejected".to_string())?;
     let msg: Msg = serde_json::from_str(&env.msg).map_err(|e| format!("bad message: {e}"))?;
+    if msg.op != "ping" && msg.s != session {
+        return Err("stale session: ping for the current one".into());
+    }
     if msg.n <= last {
         return Err("replayed or stale counter".into());
     }
@@ -78,9 +98,9 @@ fn output(n: u64, c: std::io::Result<std::process::Output>) -> Value {
     }
 }
 
-fn run(msg: &Msg) -> Value {
+fn run(msg: &Msg, session: &str) -> Value {
     match msg.op.as_str() {
-        "ping" => json!({ "n": msg.n, "ok": true, "code": 0, "out": format!("rhyper-agent {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS), "err": "" }),
+        "ping" => json!({ "n": msg.n, "ok": true, "code": 0, "out": format!("rhyper-agent {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS), "err": "", "session": session }),
         "exec" => output(msg.n, command(msg).output()),
         #[cfg(windows)]
         "info" => output(msg.n, windows::info().output()),
@@ -88,26 +108,45 @@ fn run(msg: &Msg) -> Value {
     }
 }
 
-/// Answers requests until the port closes.
-fn serve(input: impl BufRead, mut out: impl Write, key: &VerifyingKey) {
+/// Answers requests until the port closes or cannot be written (the caller reopens it).
+fn serve(mut input: impl BufRead, mut out: impl Write, key: &VerifyingKey, session: &str) {
     let mut last = 0u64;
-    for line in input.lines().map_while(Result::ok) {
-        let line = line.trim();
-        if line.is_empty() {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match std::io::Read::take(input.by_ref(), MAX_LINE).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let too_long = !buf.ends_with(b"\n") && buf.len() as u64 >= MAX_LINE;
+        if too_long {
+            // skip the rest of the line
+            loop {
+                buf.clear();
+                match std::io::Read::take(input.by_ref(), MAX_LINE).read_until(b'\n', &mut buf) { Ok(0) | Err(_) => return, Ok(_) if buf.ends_with(b"\n") => break, Ok(_) => {} }
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.trim();
+        if line.is_empty() && !too_long {
             continue;
         }
-        let reply = match check(line, key, last) {
+        let reply = match if too_long { Err("request line too long".to_string()) } else { check(line, key, last, session) } {
             Ok(msg) => {
                 last = msg.n;
-                run(&msg)
+                run(&msg, session)
             }
             Err(e) => {
                 log(&format!("refused request: {e}"));
-                json!({ "n": claimed_n(line), "ok": false, "code": -1, "out": "", "err": e })
+                json!({ "n": if too_long { 0 } else { claimed_n(line) }, "ok": false, "code": -1, "out": "", "err": e })
             }
         };
-        let _ = writeln!(out, "{reply}");
-        let _ = out.flush();
+        let mut b = reply.to_string().into_bytes();
+        b.push(b'\n');
+        if out.write_all(&b).and_then(|_| out.flush()).is_err() {
+            log("cannot write the reply; reopening the port");
+            return;
+        }
     }
 }
 
@@ -127,7 +166,7 @@ fn agent(dev: &str, key: &VerifyingKey) {
             std::process::exit(1)
         });
         let out = s.try_clone().expect("clone socket");
-        return serve(BufReader::new(s), out, key);
+        return serve(BufReader::new(s), out, key, &new_session());
     }
     // the device appears once /dev is mounted by the distro's init
     let port = loop {
@@ -141,7 +180,7 @@ fn agent(dev: &str, key: &VerifyingKey) {
     let out = port.try_clone().expect("clone serial handle");
     #[cfg(windows)]
     let port = windows::Waiting(port);
-    serve(BufReader::new(port), out, key);
+    serve(BufReader::new(port), out, key, &new_session());
 }
 
 /// Raw mode: no echo, no CR/LF translation, so the line protocol passes through unchanged.
@@ -206,30 +245,45 @@ mod tests {
         let host = SigningKey::from_bytes(&[7; 32]);
         let other = SigningKey::from_bytes(&[9; 32]);
         let pubkey = host.verifying_key();
-        let m = r#"{"n":5,"op":"exec","sh":"echo hi"}"#;
+        let m = r#"{"n":5,"op":"exec","sh":"echo hi","s":"S1"}"#;
 
-        let ok = check(&signed(&host, m), &pubkey, 4).unwrap();
+        let ok = check(&signed(&host, m), &pubkey, 4, "S1").unwrap();
         assert_eq!((ok.n, ok.op.as_str(), ok.sh.as_str()), (5, "exec", "echo hi"));
-        assert!(check(&signed(&host, m), &pubkey, 5).unwrap_err().contains("replayed"));
-        assert!(check(&signed(&other, m), &pubkey, 0).unwrap_err().contains("rejected"));
+        assert!(check(&signed(&host, m), &pubkey, 5, "S1").unwrap_err().contains("replayed"));
+        // a request from an earlier session (before a reboot) is refused, whatever its counter
+        assert!(check(&signed(&host, m), &pubkey, 0, "S2").unwrap_err().contains("session"));
+        assert!(check(&signed(&host, r#"{"n":5,"op":"exec","sh":"x"}"#), &pubkey, 0, "S1").unwrap_err().contains("session"));
+        assert!(check(&signed(&host, r#"{"n":5,"op":"ping"}"#), &pubkey, 0, "S1").is_ok(), "ping needs no session");
+        assert!(check(&signed(&other, m), &pubkey, 0, "S1").unwrap_err().contains("rejected"));
         // tampering with the signed text breaks the signature
         let tampered = signed(&host, m).replace("echo hi", "rm -rf /");
-        assert!(check(&tampered, &pubkey, 0).unwrap_err().contains("rejected"));
-        assert!(check("not json", &pubkey, 0).is_err());
+        assert!(check(&tampered, &pubkey, 0, "S1").unwrap_err().contains("rejected"));
+        assert!(check("not json", &pubkey, 0, "S1").is_err());
+        assert!(check(r#"{"msg":"{}","sig":"zz"}"#, &pubkey, 0, "S1").unwrap_err().contains("encoding"));
+        assert!(check(r#"{"msg":"{}","sig":"00"}"#, &pubkey, 0, "S1").unwrap_err().contains("encoding"), "short signature");
+        assert_eq!((claimed_n(r#"{"msg":"{\"n\":-1}","sig":""}"#), claimed_n(r#"{"msg":"[]","sig":""}"#), claimed_n("")), (0, 0, 0));
         assert_eq!((claimed_n(&signed(&other, m)), claimed_n("8\"}")), (5, 0));
     }
 
     #[test]
     fn serve_answers_signed_requests_and_refuses_replays() {
         let host = SigningKey::from_bytes(&[7; 32]);
-        let input = [signed(&host, r#"{"n":3,"op":"ping"}"#), signed(&host, r#"{"n":3,"op":"ping"}"#), signed(&host, r#"{"n":4,"op":"bogus"}"#)].join("\n");
+        let long = "x".repeat(MAX_LINE as usize + 10);
+        let input = [signed(&host, r#"{"n":3,"op":"ping"}"#), signed(&host, r#"{"n":3,"op":"ping"}"#), signed(&host, r#"{"n":4,"op":"bogus","s":"S"}"#), long, signed(&host, r#"{"n":5,"op":"ping"}"#)].join("\n");
         let mut out = Vec::new();
-        serve(input.as_bytes(), &mut out, &host.verifying_key());
+        serve(input.as_bytes(), &mut out, &host.verifying_key(), "S");
         let r: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(r.len(), 3);
-        assert!(r[0]["ok"] == true && r[0]["out"].as_str().unwrap().starts_with("rhyper-agent ") && r[0]["n"] == 3);
+        assert_eq!(r.len(), 5);
+        assert!(r[0]["ok"] == true && r[0]["out"].as_str().unwrap().starts_with("rhyper-agent ") && r[0]["n"] == 3 && r[0]["session"] == "S");
         assert!(r[1]["ok"] == false && r[1]["err"].as_str().unwrap().contains("replayed"));
         assert!(r[2]["ok"] == false && r[2]["err"].as_str().unwrap().contains("unknown op"));
+        assert!(r[3]["ok"] == false && r[3]["err"].as_str().unwrap().contains("too long"));
+        assert!(r[4]["ok"] == true, "the agent keeps serving after a long line");
+        // a broken output stream ends serve instead of looping
+        struct Broken;
+        impl Write for Broken { fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { Err(std::io::ErrorKind::BrokenPipe.into()) } fn flush(&mut self) -> std::io::Result<()> { Ok(()) } }
+        let two = [signed(&host, r#"{"n":1,"op":"ping"}"#), signed(&host, r#"{"n":2,"op":"ping"}"#)].join("\n");
+        serve(two.as_bytes(), Broken, &host.verifying_key(), "S");
     }
 
     #[test]
@@ -246,7 +300,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exec_reports_output_and_exit_code() {
-        let r = run(&Msg { n: 1, op: "exec".into(), sh: "echo out; echo err >&2; exit 3".into(), shell: String::new() });
+        let r = run(&Msg { n: 1, op: "exec".into(), sh: "echo out; echo err >&2; exit 3".into(), shell: String::new(), s: String::new() }, "S");
         assert_eq!((r["out"].as_str(), r["err"].as_str(), r["code"].as_i64()), (Some("out\n"), Some("err\n"), Some(3)));
     }
 }

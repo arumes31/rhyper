@@ -6,7 +6,7 @@ use std::os::windows::process::CommandExt;
 use portable_pty::{native_pty_system, Child as PtyChild, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, State};
@@ -74,33 +74,30 @@ fn find(name: &str) -> Result<Vm, String> {
         .ok_or_else(|| format!("unknown WSL distribution: {name}"))
 }
 
+/// Runs blocking work (processes, the daemon connection) off the async runtime's worker threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn list_vms() -> Result<Vec<Vm>, String> {
     // wsl -l -v fails when no distro is installed; that is an empty list, not an error.
-    Ok(wsl(&["-l", "-v"]).map(|s| parse_list(&s)).unwrap_or_default())
+    blocking(|| Ok(wsl(&["-l", "-v"]).map(|s| parse_list(&s)).unwrap_or_default())).await
+}
+
+/// WSL actions go through rhyperd's WSL module, which keeps Docker Desktop's distros running and never deletes one.
+fn wsl_tool(args: serde_json::Value) -> Result<(), String> {
+    rhyperd::wsl::call("wsl_action", &args).unwrap_or_else(|| Err("WSL tools unavailable".into())).map(drop)
 }
 
 #[tauri::command]
 async fn wsl_action(name: String, action: String) -> Result<(), String> {
-    let vm = find(&name)?; // only act on names wsl itself reports
-    match action.as_str() {
-        "start" => {
-            // shortcut: a hidden keep-alive process holds the distro up past WSL's idle timeout; replace with rhyperd-owned sessions.
-            Command::new("wsl.exe")
-                .args(["-d", &vm.name, "--exec", "sleep", "infinity"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("wsl.exe: {e}"))?;
-            Ok(())
-        }
-        "stop" => wsl(&["--terminate", &vm.name]).map(drop),
-        "default" => wsl(&["--set-default", &vm.name]).map(drop),
-        "delete" => Err(format!("{} is a protected WSL distribution and cannot be deleted here", vm.name)),
-        _ => Err(format!("unknown action: {action}")),
-    }
+    let action = match action.as_str() {
+        "default" => "set_default".to_string(),
+        "delete" => return Err(format!("{name} is a protected WSL distribution and cannot be deleted here")),
+        a => a.to_string(),
+    };
+    blocking(move || wsl_tool(serde_json::json!({ "name": name, "action": action }))).await
 }
 
 /// Runs a program hidden and returns stdout as UTF-8.
@@ -124,13 +121,13 @@ fn parse_json_lines(s: &str) -> Vec<serde_json::Value> {
 
 #[tauri::command]
 async fn docker_list() -> Result<Vec<serde_json::Value>, String> {
-    run("docker", &["ps", "-a", "--no-trunc", "--format", "json"]).map(|s| parse_json_lines(&s))
+    blocking(|| run("docker", &["ps", "-a", "--no-trunc", "--format", "json"]).map(|s| parse_json_lines(&s))).await
 }
 
 /// CPU and memory of running containers (one sample; takes about two seconds).
 #[tauri::command]
 async fn docker_stats() -> Result<Vec<serde_json::Value>, String> {
-    run("docker", &["stats", "--no-stream", "--no-trunc", "--format", "json"]).map(|s| parse_json_lines(&s))
+    blocking(|| run("docker", &["stats", "--no-stream", "--no-trunc", "--format", "json"]).map(|s| parse_json_lines(&s))).await
 }
 
 /// Only act on container ids docker itself reports.
@@ -143,19 +140,25 @@ fn known_container(id: &str) -> Result<(), String> {
 
 #[tauri::command]
 async fn docker_action(id: String, action: String) -> Result<(), String> {
-    known_container(&id)?;
-    match action.as_str() {
-        "start" | "stop" | "restart" => run("docker", &[action.as_str(), id.as_str()]).map(drop),
-        _ => Err(format!("unknown action: {action}")),
-    }
+    blocking(move || {
+        known_container(&id)?;
+        match action.as_str() {
+            "start" | "stop" | "restart" => run("docker", &[action.as_str(), id.as_str()]).map(drop),
+            _ => Err(format!("unknown action: {action}")),
+        }
+    }).await
 }
 
 /// Last `tail` log lines; docker writes the container's stderr to its own stderr, so both are returned.
 #[tauri::command]
 async fn docker_logs(id: String, tail: u32) -> Result<String, String> {
-    known_container(&id)?;
+    blocking(move || docker_logs_now(&id, tail)).await
+}
+
+fn docker_logs_now(id: &str, tail: u32) -> Result<String, String> {
+    known_container(id)?;
     let out = Command::new("docker")
-        .args(["logs", "--timestamps", "--tail", &tail.min(10_000).to_string(), id.as_str()])
+        .args(["logs", "--timestamps", "--tail", &tail.min(10_000).to_string(), id])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("docker: {e}"))?;
@@ -174,7 +177,10 @@ fn ps_json(script: &str) -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 async fn networks() -> Result<serde_json::Value, String> {
-    ps_json(r#"
+    blocking(|| ps_json(NETWORKS_PS)).await
+}
+
+const NETWORKS_PS: &str = r#"
 $ip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue
 @{
   adapters = @(Get-NetAdapter -IncludeHidden:$false | Sort-Object Name | ForEach-Object {
@@ -183,11 +189,14 @@ $ip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue
       Speed = $a.LinkSpeed; IPv4 = (($ip | Where-Object InterfaceIndex -eq $a.ifIndex | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" }) -join ', ') } })
   nats = @(Get-NetNat -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Prefix = $_.InternalIPInterfaceAddressPrefix; Active = $_.Active } })
 } | ConvertTo-Json -Depth 4 -Compress
-"#)
-}
+"#;
 
 #[tauri::command]
 async fn host_info() -> Result<serde_json::Value, String> {
+    blocking(host_info_now).await
+}
+
+fn host_info_now() -> Result<serde_json::Value, String> {
     let mut info = ps_json(r#"
 $cs = Get-CimInstance Win32_ComputerSystem; $os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 [ordered]@{
@@ -257,7 +266,7 @@ async fn term_open(app: AppHandle, terms: State<'_, Terms>, kind: String, id: St
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let sid = terms.next.fetch_add(1, Ordering::Relaxed) + 1;
-    terms.map.lock().unwrap().insert(sid, Term { master: pair.master, writer, child });
+    lock(&terms.map).insert(sid, Term { master: pair.master, writer, child });
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut carry = Vec::new();
@@ -275,20 +284,24 @@ async fn term_open(app: AppHandle, terms: State<'_, Terms>, kind: String, id: St
             }
         }
         let _ = app.emit("term-exit", sid);
+        // the shell ended: drop its pseudo console even if the page never calls term_close
+        use tauri::Manager;
+        let gone = lock(&app.state::<Terms>().map).remove(&sid);
+        drop(gone);
     });
     Ok(sid)
 }
 
 #[tauri::command]
 async fn term_write(terms: State<'_, Terms>, sid: u32, data: String) -> Result<(), String> {
-    let mut map = terms.map.lock().unwrap();
+    let mut map = lock(&terms.map);
     let t = map.get_mut(&sid).ok_or("terminal closed")?;
     t.writer.write_all(data.as_bytes()).and_then(|_| t.writer.flush()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn term_resize(terms: State<'_, Terms>, sid: u32, cols: u16, rows: u16) -> Result<(), String> {
-    let map = terms.map.lock().unwrap();
+    let map = lock(&terms.map);
     let t = map.get(&sid).ok_or("terminal closed")?;
     t.master
         .resize(PtySize { rows: rows.clamp(2, 500), cols: cols.clamp(2, 1000), pixel_width: 0, pixel_height: 0 })
@@ -297,15 +310,39 @@ async fn term_resize(terms: State<'_, Terms>, sid: u32, cols: u16, rows: u16) ->
 
 #[tauri::command]
 async fn term_close(terms: State<'_, Terms>, sid: u32) -> Result<(), String> {
-    if let Some(mut t) = terms.map.lock().unwrap().remove(&sid) {
+    let t = lock(&terms.map).remove(&sid); // the lock is released before the kill
+    if let Some(mut t) = t {
         let _ = t.child.kill();
     }
     Ok(())
 }
 
-/// Connection to the rhyperd daemon, which owns rhyper VMs (they outlive this app).
-#[derive(Default)]
-struct Daemon(Mutex<Option<rhyperd::daemon::Client>>);
+/// Locks a mutex, also after a panic in another thread poisoned it.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// An idle connection to the rhyperd daemon, which owns rhyper VMs (they outlive this app). A call takes it out
+/// for its duration, so a slow call (a remote node, a disk conversion) does not hold up the others; those open
+/// their own connection meanwhile.
+#[derive(Default, Clone)]
+struct Daemon(std::sync::Arc<Mutex<Option<rhyperd::daemon::Client>>>);
+
+/// The rhyper_tool allowlist: what the webview may ask the daemon for.
+const TOOLS: [&str; 32] = ["vm_list", "vm_guest_info", "vm_clone", "vm_open_folder", "vm_create", "vm_configure", "vm_start", "vm_stop", "vm_pause", "vm_resume", "vm_shutdown", "vm_checkpoint", "vm_delete", "vm_serial", "disk_create", "disk_convert", "disk_info", "node_list", "node_add", "node_remove", "node_info", "switch_create", "switch_list", "switch_delete", "host_health", "host_settings", "host_storage", "wsl_list", "disk_compact", "disk_resize", "disk_check", "disk_orphans"];
+
+impl Daemon {
+    /// Calls a tool; reconnects (starting the daemon) once if the connection dropped.
+    fn call(&self, tool: &str, args: &serde_json::Value) -> Result<String, String> {
+        let mut client = lock(&self.0).take();
+        for attempt in 0..2 {
+            let mut c = match client.take() { Some(c) => c, None => rhyperd::daemon::Client::connect_or_start(&rhyperd_exe())? };
+            match c.tool(tool, args.clone()) {
+                Err(e) if attempt == 0 && e.contains("os error") => continue, // dropped connection: retry on a new one
+                r => { *lock(&self.0) = Some(c); return r; }
+            }
+        }
+        Err("rhyperd connection lost".into())
+    }
+}
 
 fn rhyperd_exe() -> std::path::PathBuf {
     // installed: beside rhyper-ui.exe; otherwise the dev build next to this source tree
@@ -317,25 +354,15 @@ fn rhyperd_exe() -> std::path::PathBuf {
 /// Calls an rhyperd MCP tool; reconnects (starting the daemon) once if the connection dropped.
 #[tauri::command]
 async fn rhyper_tool(daemon: State<'_, Daemon>, tool: String, args: serde_json::Value) -> Result<String, String> {
-    const TOOLS: [&str; 32] = ["vm_list", "vm_guest_info", "vm_clone", "vm_open_folder", "vm_create", "vm_configure", "vm_start", "vm_stop", "vm_pause", "vm_resume", "vm_shutdown", "vm_checkpoint", "vm_delete", "vm_serial", "disk_create", "disk_convert", "disk_info", "node_list", "node_add", "node_remove", "node_info", "switch_create", "switch_list", "switch_delete", "host_health", "host_settings", "host_storage", "wsl_list", "disk_compact", "disk_resize", "disk_check", "disk_orphans"];
     if !TOOLS.contains(&tool.as_str()) {
         return Err(format!("unknown tool: {tool}"));
     }
-    let call = |args: &serde_json::Value| -> Result<String, String> {
-        let mut guard = daemon.0.lock().unwrap();
-        for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(rhyperd::daemon::Client::connect_or_start(&rhyperd_exe())?);
-            }
-            match guard.as_mut().unwrap().tool(&tool, args.clone()) {
-                Err(e) if attempt == 0 && e.contains("os error") => *guard = None, // dropped connection: retry
-                r => return r,
-            }
-        }
-        unreachable!()
-    };
-    // WSL and Explorer run in this app, as the user: the daemon may be a LocalSystem service
-    rhyperd::mcp::as_user(&tool, &args, &call).unwrap_or_else(|| call(&args))
+    let daemon = daemon.inner().clone();
+    blocking(move || {
+        let call = |args: &serde_json::Value| daemon.call(&tool, args);
+        // WSL and Explorer run in this app, as the user: the daemon may be a LocalSystem service
+        rhyperd::mcp::as_user(&tool, &args, call).unwrap_or_else(|| call(&args))
+    }).await
 }
 
 /// Graphical console: a one-shot WebSocket-to-TCP bridge from noVNC to a running local VM's VNC port.
@@ -344,7 +371,7 @@ async fn rhyper_tool(daemon: State<'_, Daemon>, tool: String, args: serde_json::
 async fn vnc_open(daemon: State<'_, Daemon>, name: String) -> Result<String, String> {
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_tungstenite::tungstenite::{handshake::server::{ErrorResponse, Request, Response}, http::StatusCode, Message};
+    use tokio_tungstenite::tungstenite::{handshake::server::{ErrorResponse, Request, Response}, Message};
     let list: serde_json::Value = serde_json::from_str(&rhyper_tool(daemon, "vm_list".into(), serde_json::json!({})).await?).map_err(|e| e.to_string())?;
     let port = list.as_array().into_iter().flatten()
         .find(|v| v["vm"]["name"] == name.as_str() && v["running"] == true)
@@ -352,18 +379,20 @@ async fn vnc_open(daemon: State<'_, Daemon>, name: String) -> Result<String, Str
         .ok_or_else(|| format!("{name} is not a running local VM with a VNC port"))? as u16;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let path = format!("/{}", vnc_token());
+    let path = format!("/{}", vnc_token()?);
     let url = format!("ws://{addr}{path}");
     tauri::async_runtime::spawn(async move {
-        let Ok(Ok((tcp, _))) = tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept()).await else { return };
-        drop(listener);
-        let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-            if req.uri().path() == path { return Ok(resp); }
-            let mut e = ErrorResponse::new(None);
-            *e.status_mut() = StatusCode::FORBIDDEN;
-            Err(e)
+        // the listener stays open until one client completes the handshake: a stray local connection (a port
+        // scan, a wrong path, a web page on another origin) is refused without spending the one-shot bridge
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let ws = loop {
+            let Ok(Ok((tcp, _))) = tokio::time::timeout_at(deadline, listener.accept()).await else { return };
+            let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> { handshake_ok(req, &path).then_some(resp).ok_or_else(forbidden) };
+            // a short handshake limit, so a silent local connection cannot hold the bridge until the deadline
+            let hs = std::cmp::min(deadline, tokio::time::Instant::now() + std::time::Duration::from_secs(3));
+            if let Ok(Ok(ws)) = tokio::time::timeout_at(hs, tokio_tungstenite::accept_hdr_async(tcp, check)).await { break ws; }
         };
-        let Ok(ws) = tokio_tungstenite::accept_hdr_async(tcp, check).await else { return };
+        drop(listener);
         let Ok(vnc) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return };
         let (mut wtx, mut wrx) = ws.split();
         let (mut vr, mut vw) = vnc.into_split();
@@ -388,24 +417,44 @@ async fn vnc_open(daemon: State<'_, Daemon>, name: String) -> Result<String, Str
     Ok(url)
 }
 
-/// shortcut: 128 bits from std's randomly keyed SipHash, enough for a localhost one-shot path; use a CSPRNG crate if it ever leaves 127.0.0.1.
-fn vnc_token() -> String {
-    use std::hash::BuildHasher;
-    let s = std::collections::hash_map::RandomState::new();
-    format!("{:016x}{:016x}", s.hash_one(1u8), s.hash_one(std::time::SystemTime::now()))
+/// 128 random bits (OS CSPRNG) for the one-shot path.
+fn vnc_token() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+    Ok(rhyperd::secret::hex(&b))
+}
+
+/// Origins of this app's own pages (release and debug builds).
+const ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"];
+
+/// The console's WebSocket handshake: the secret path, from one of the app's own pages.
+fn handshake_ok(req: &tokio_tungstenite::tungstenite::handshake::server::Request, path: &str) -> bool {
+    let origin = req.headers().get("origin").and_then(|o| o.to_str().ok()).unwrap_or("");
+    req.uri().path() == path && ORIGINS.contains(&origin)
+}
+
+fn forbidden() -> tokio_tungstenite::tungstenite::handshake::server::ErrorResponse {
+    let mut e = tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(None);
+    *e.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+    e
 }
 
 /// Saves a console screenshot (PNG bytes) to Pictures\rhyper and returns its path.
 #[tauri::command]
 async fn save_screenshot(name: String, png: Vec<u8>) -> Result<String, String> {
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("not a PNG image".into()); }
-    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let safe = safe_name(&name);
     let dir = std::path::PathBuf::from(std::env::var_os("USERPROFILE").ok_or("USERPROFILE not set")?).join("Pictures").join("rhyper");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let path = dir.join(format!("{safe}-{secs}.png"));
     std::fs::write(&path, png).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+/// A file name part from a VM name: letters, digits, '-' and '_' only, so no path can be formed.
+fn safe_name(name: &str) -> String {
+    name.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
 /// Native clipboard: WebView2's navigator.clipboard.readText waits on a permission prompt.
@@ -421,7 +470,7 @@ async fn clipboard_write(text: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn wsl_shutdown() -> Result<(), String> {
-    wsl(&["--shutdown"]).map(drop)
+    blocking(|| wsl_tool(serde_json::json!({ "action": "shutdown" }))).await
 }
 
 /// Tray icon (logo #547): left click shows the window; menu with Show and Quit.
@@ -490,6 +539,29 @@ mod tests {
         let rows = parse_json_lines("{\"ID\":\"abc\",\"State\":\"running\"}\n\n{\"ID\":\"def\"}\n");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["State"], "running");
+    }
+
+    #[test]
+    fn tool_allowlist_and_names() {
+        assert!(TOOLS.contains(&"vm_start") && !TOOLS.iter().any(|t| t.starts_with("vm_exec") || *t == "host_diagnostics" || *t == "vm_install_windows"));
+        assert_eq!(safe_name("../..\\x:y"), "______x_y");
+        assert_eq!(safe_name(&"a".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    fn console_handshake_needs_path_and_origin() {
+        use tokio_tungstenite::tungstenite::handshake::server::Request;
+        let req = |path: &str, origin: Option<&str>| {
+            let mut b = Request::builder().uri(path);
+            if let Some(o) = origin { b = b.header("origin", o); }
+            b.body(()).unwrap()
+        };
+        assert!(handshake_ok(&req("/abc", Some("http://tauri.localhost")), "/abc"));
+        assert!(handshake_ok(&req("/abc", Some("tauri://localhost")), "/abc"));
+        assert!(!handshake_ok(&req("/abd", Some("http://tauri.localhost")), "/abc"), "wrong path");
+        assert!(!handshake_ok(&req("/abc", Some("http://evil.example")), "/abc"), "other origin");
+        assert!(!handshake_ok(&req("/abc", None), "/abc"), "no origin");
+        assert_eq!(vnc_token().unwrap().len(), 32);
     }
 
     #[test]

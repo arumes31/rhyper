@@ -35,7 +35,7 @@ $ips = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne 
   mem_available_mb = [int]($os.FreePhysicalMemory / 1024); ips = $ips; users = $users } | ConvertTo-Json -Compress"#;
 
 pub fn info() -> std::process::Command {
-    command(&super::Msg { n: 0, op: "exec".into(), sh: INFO_PS.into(), shell: String::new() })
+    command(&super::Msg { n: 0, op: "exec".into(), sh: INFO_PS.into(), shell: String::new(), s: String::new() })
 }
 
 /// 115200 8N1, and reads that return as soon as any byte arrives (or after 1 s with none, see `Waiting`).
@@ -129,20 +129,20 @@ mod tests {
     use super::super::*;
 
     fn msg(sh: &str, shell: &str) -> Msg {
-        Msg { n: 1, op: "exec".into(), sh: sh.into(), shell: shell.into() }
+        Msg { n: 1, op: "exec".into(), sh: sh.into(), shell: shell.into(), s: String::new() }
     }
 
     #[test]
     fn powershell_and_cmd_exec() {
-        let r = run(&msg("Write-Output out; [Console]::Error.WriteLine('err'); exit 3", ""));
+        let r = run(&msg("Write-Output out; [Console]::Error.WriteLine('err'); exit 3", ""), "S");
         assert_eq!((r["out"].as_str().map(str::trim), r["err"].as_str().map(str::trim), r["code"].as_i64()), (Some("out"), Some("err"), Some(3)), "{r}");
-        let r = run(&msg(r#"echo "a b" & exit /b 4"#, "cmd"));
+        let r = run(&msg(r#"echo "a b" & exit /b 4"#, "cmd"), "S");
         assert_eq!((r["out"].as_str().map(str::trim), r["code"].as_i64()), (Some("\"a b\""), Some(4)), "{r}");
     }
 
     #[test]
     fn info_reports_host_details() {
-        let r = run(&Msg { n: 2, op: "info".into(), sh: String::new(), shell: String::new() });
+        let r = run(&Msg { n: 2, op: "info".into(), sh: String::new(), shell: String::new(), s: String::new() }, "S");
         let v: Value = serde_json::from_str(r["out"].as_str().unwrap()).unwrap_or_else(|e| panic!("{e}: {r}"));
         assert!(v["os"].as_str().unwrap().contains("Windows") && !v["hostname"].as_str().unwrap().is_empty(), "{v}");
         assert!(v["uptime_s"].as_u64().unwrap() > 0 && v["mem_total_mb"].as_u64().unwrap() > 0 && v["ips"].is_array() && v["users"].is_array(), "{v}");

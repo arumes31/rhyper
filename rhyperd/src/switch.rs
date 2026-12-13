@@ -120,7 +120,7 @@ pub fn hns_delete(id: &str) -> Result<(), String> {
 }
 
 fn ps(script: &str) -> Result<String, String> {
-    let o = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output().map_err(|e| e.to_string())?;
+    let o = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", script]).output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
 }
 
@@ -138,6 +138,9 @@ fn nat_down(s: &Switch) {
 
 fn registry() -> std::path::PathBuf { runtime_dir().join("switches.json") }
 
+/// Serializes create, delete and rename (each a read-modify-write of switches.json).
+static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn list() -> Vec<Switch> {
     std::fs::read_to_string(registry()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
@@ -151,9 +154,18 @@ pub fn get(name: &str) -> Result<Switch, String> {
     list().into_iter().find(|s| s.name == name).ok_or_else(|| format!("unknown switch: {name}"))
 }
 
-/// Physical adapters an external switch can bind to.
+/// Physical adapters an external switch can bind to; cached for a minute (switch_list is polled).
 pub fn adapters() -> Vec<String> {
-    let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "Get-NetAdapter -Physical | ForEach-Object Name"])
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = std::sync::Mutex::new(None);
+    let mut c = crate::vm::lock(&CACHE);
+    if let Some((t, v)) = c.as_ref() { if t.elapsed() < std::time::Duration::from_secs(60) { return v.clone(); } }
+    let v = adapters_now();
+    *c = Some((std::time::Instant::now(), v.clone()));
+    v
+}
+
+fn adapters_now() -> Vec<String> {
+    let out = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-Command", "Get-NetAdapter -Physical | ForEach-Object Name"])
         .output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
@@ -167,6 +179,7 @@ fn valid_subnet(s: &str) -> bool {
 
 pub fn create(name: &str, kind: &str, subnet: Option<String>, adapter: Option<String>) -> Result<Switch, String> {
     crate::vm::valid_name(name)?;
+    let _g = crate::vm::lock(&REGISTRY);
     let mut all = list();
     if all.iter().any(|s| s.name == name) { return Err(format!("switch {name} already exists")); }
     let subnet = match kind {
@@ -190,7 +203,7 @@ pub fn create(name: &str, kind: &str, subnet: Option<String>, adapter: Option<St
     }
     let adapter = if kind == "external" {
         let a = adapter.ok_or("external switches need adapter: the physical network adapter's name")?;
-        if !adapters().contains(&a) { return Err(format!("no physical network adapter named {a}; have: {}", adapters().join(", "))); }
+        if !adapters_now().contains(&a) { return Err(format!("no physical network adapter named {a}; have: {}", adapters().join(", "))); }
         a
     } else { String::new() };
     let s = Switch { name: name.into(), kind: kind.into(), id: new_guid(), subnet, adapter };
@@ -205,6 +218,7 @@ pub fn create(name: &str, kind: &str, subnet: Option<String>, adapter: Option<St
 }
 
 pub fn delete(name: &str, in_use_by: Vec<String>) -> Result<(), String> {
+    let _g = crate::vm::lock(&REGISTRY);
     let s = get(name)?;
     if !in_use_by.is_empty() { return Err(format!("switch {name} is used by {}", in_use_by.join(", "))); }
     if s.kind == "nat" { nat_down(&s); }
@@ -217,22 +231,37 @@ pub fn delete(name: &str, in_use_by: Vec<String>) -> Result<(), String> {
 /// keeps its id (VMs attach by it) and old name.
 pub fn rename(name: &str, new: &str, running: Vec<String>) -> Result<(), String> {
     crate::vm::valid_name(new)?;
+    let _g = crate::vm::lock(&REGISTRY);
     let mut all = list();
     if all.iter().any(|s| s.name == new) { return Err(format!("switch {new} already exists")); }
     let s = all.iter_mut().find(|s| s.name == name).ok_or_else(|| format!("unknown switch: {name}"))?;
     if !running.is_empty() { return Err(format!("switch {name} has running VMs: {}", running.join(", "))); }
-    if s.kind == "nat" { nat_down(s); }
-    s.name = new.into();
-    if s.kind == "nat" { nat_up(s)?; }
+    if s.kind == "nat" {
+        nat_down(s);
+        let old = s.name.clone();
+        s.name = new.into();
+        if let Err(e) = nat_up(s) {
+            // put the old NAT back: a failed rename must not leave the switch without one
+            s.name = old;
+            if let Err(e2) = nat_up(s) { crate::host::event(true, &format!("switch {name}: restoring its NAT failed: {e2}")); }
+            return Err(e);
+        }
+    } else {
+        s.name = new.into();
+    }
     save(&all)
 }
 
 /// HNS networks do not survive a reboot: recreate the registered ones (same ids) if missing.
 pub fn ensure_all() {
-    let Ok(ids) = hns_ids() else { return };
+    let ids = match hns_ids() { Ok(i) => i, Err(e) => { crate::host::event(true, &format!("switches: {e}")); return; } };
     for s in list() {
-        if !ids.contains(&s.id) { let _ = hns_create(&s); }
-        if s.kind == "nat" { let _ = nat_up(&s); }
+        if !ids.contains(&s.id) {
+            if let Err(e) = hns_create(&s) { crate::host::event(true, &format!("switch {}: recreating it: {e}", s.name)); }
+        }
+        if s.kind == "nat" {
+            if let Err(e) = nat_up(&s) { crate::host::event(true, &format!("switch {}: {e}", s.name)); }
+        }
         crate::dhcp::ensure(&s);
     }
 }

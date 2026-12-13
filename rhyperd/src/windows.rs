@@ -248,12 +248,15 @@ function Install-FromManifest($id) {
     $b = ($blocks | Where-Object { $_ -match 'Architecture:\s*x64' -and $_ -notmatch 'Scope:\s*user' } | Select-Object -First 1)
     if (-not $b) { $b = $blocks | Where-Object { $_ -match 'InstallerUrl' } | Select-Object -First 1 }
     $get = { param($k) foreach ($t in @($b, $y)) { if ($t -match "(?m)^\s*${k}:\s*'?([^'\r\n]+)'?") { return $Matches[1].Trim() } } }
-    $url = & $get 'InstallerUrl'; $type = & $get 'InstallerType'; $silent = & $get 'Silent'
+    $url = & $get 'InstallerUrl'; $type = & $get 'InstallerType'; $silent = & $get 'Silent'; $sha = & $get 'InstallerSha256'
     if (-not $url) { throw "no installer for $id in winget-pkgs" }
+    if ($sha -notmatch '^[0-9A-Fa-f]{64}$') { throw "no InstallerSha256 for $id in winget-pkgs" }
     $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } else { 'exe' }
     $f = "$env:TEMP\$id.$ext"
     Say "downloading $id $ver ($type) from $url"
     Invoke-WebRequest $url -OutFile $f -UseBasicParsing
+    # the manifest's hash (winget checks the same one): a swapped download is not run
+    if ((Get-FileHash $f -Algorithm SHA256).Hash -ne $sha.ToUpper()) { Remove-Item $f -Force; throw "$id download does not match its winget-pkgs SHA-256" }
     if ($ext -eq 'msi') { $p = Start-Process msiexec.exe -ArgumentList "/i `"$f`" /qn /norestart" -Wait -PassThru }
     else {
         if (-not $silent) { $silent = @{ inno = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; nullsoft = '/S'; burn = '/quiet /norestart' }[$type] }
@@ -294,7 +297,7 @@ try {
                 $rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'rhyper-setup' }
                 $u = ($rel.assets | Where-Object name -like 'OpenSSH-Win64-*.msi' | Select-Object -First 1).browser_download_url
                 $f = "$env:TEMP\OpenSSH-Win64.msi"; Invoke-WebRequest $u -OutFile $f -UseBasicParsing
-                if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Microsoft') { throw 'OpenSSH MSI is not signed by Microsoft' }
+                $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'OpenSSH MSI is not validly signed by Microsoft' }
                 $p = Start-Process msiexec.exe "/i `"$f`" /qn /norestart" -Wait -PassThru
                 if ($p.ExitCode -notin 0, 3010) { throw "OpenSSH MSI exited $($p.ExitCode)" }
             }
@@ -332,7 +335,7 @@ try {
             $f = "$env:TEMP\FortiClientVPNInstaller.exe"
             # links.fortinet.com/forticlient/win/vpnagent redirects here; Invoke-WebRequest fails on that redirect
             Invoke-WebRequest 'https://filestore.fortinet.com/forticlient/downloads/FortiClientVPNInstaller.exe' -OutFile $f -UseBasicParsing
-            if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Fortinet') { throw 'installer is not signed by Fortinet' }
+            $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Fortinet') { throw 'installer is not validly signed by Fortinet' }
             # an online downloader: it fetches FortiClientVPN.exe and starts it without /quiet, so that waits on its welcome
             # dialog for ever (seen on Server 2022 and Windows 11). Once the download is there, stop it and run the payload quietly.
             $p = Start-Process $f -ArgumentList '/quiet /norestart' -PassThru
@@ -340,7 +343,7 @@ try {
             for ($i = 0; $i -lt 180 -and -not $p.HasExited -and -not (Get-Process FortiClientVPN -ErrorAction SilentlyContinue); $i++) { Start-Sleep 10 }
             Get-Process FortiClientVPNInstaller, FortiClientVPN -ErrorAction SilentlyContinue | Stop-Process -Force
             if (-not (Test-Path $full)) { throw 'FortiClient VPN download did not finish in 30 min' }
-            if ((Get-AuthenticodeSignature $full).SignerCertificate.Subject -notmatch 'Fortinet') { throw 'FortiClientVPN.exe is not signed by Fortinet' }
+            $sig = Get-AuthenticodeSignature $full; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Fortinet') { throw 'FortiClientVPN.exe is not validly signed by Fortinet' }
             $p = Start-Process $full -ArgumentList '/quiet /norestart' -PassThru
             if (-not $p.WaitForExit(1800000)) { Stop-Process -Id $p.Id -Force; throw 'FortiClientVPN.exe /quiet did not finish in 30 min' }
             if ($p.ExitCode -notin 0, 3010) { throw "FortiClientVPN.exe exited $($p.ExitCode)" }
@@ -435,7 +438,7 @@ try {
 "#;
 
 fn ps(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
-    let mut c = std::process::Command::new("powershell.exe");
+    let mut c = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe"));
     c.args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000);
     for (k, v) in env { c.env(k, v); }
     let o = c.output().map_err(|e| format!("powershell: {e}"))?;
@@ -534,35 +537,11 @@ fn media_dir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("in
 
 /// Builds `<vm>\install\answers.iso` from the files; the folder gets an ACL for the current user only first.
 fn build_media(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<PathBuf, String> {
-    let src = dir.join("src");
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // a fresh DACL: this user only, nothing inherited or explicit from elsewhere
-    ps("$u = [Security.Principal.WindowsIdentity]::GetCurrent().User; $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetAccessRuleProtection($true, $false); \
-        $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))); \
-        $a.SetOwner($u); Set-Acl -LiteralPath $env:RHYPER_DIR -AclObject $a", &[("RHYPER_DIR", dir)])?;
-    std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
-    for (n, body) in files {
-        let p = src.join(n);
-        if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-        std::fs::write(p, body).map_err(|e| e.to_string())?;
-    }
+    crate::agent_media::private(dir)?;
     let iso = dir.join("answers.iso");
-    let r = ps(r#"
-$fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
-$fsi.FileSystemsToCreate = 3
-$fsi.VolumeName = 'RHYPER'
-$fsi.Root.AddTree($env:RHYPER_SRC, $false)
-Add-Type -TypeDefinition @'
-using System; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
-public static class RhyperIso { public static void Save(object o, string p) {
-  var s = (IStream)o; var b = new byte[65536]; IntPtr n = Marshal.AllocHGlobal(4);
-  try { using (var f = System.IO.File.Create(p)) { while (true) { s.Read(b, b.Length, n); int k = Marshal.ReadInt32(n); if (k <= 0) break; f.Write(b, 0, k); } } }
-  finally { Marshal.FreeHGlobal(n); } } }
-'@
-[RhyperIso]::Save($fsi.CreateResultImage().ImageStream, $env:RHYPER_OUT)
-"#, &[("RHYPER_SRC", &src), ("RHYPER_OUT", &iso)]);
-    let _ = std::fs::remove_dir_all(&src);
-    r.map(|_| iso)
+    crate::agent_media::build_iso(files, &iso, "RHYPER").map(|_| iso)
 }
 
 fn install(store: &Store, a: &Value) -> Result<String, String> {
@@ -598,7 +577,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             nested_virt: a.get("nested_virt").and_then(Value::as_bool).unwrap_or(false),
             ..Default::default()
         };
-        store.create(VmConfig { name: name.clone(), agent: true, cpus: num("cpus", 2) as u32, memory_mb: num("memory_mb", 8192) as u32, disk: Some(disk), settings, ..Default::default() })
+        store.create(VmConfig { name: name.clone(), agent: true, cpus: crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2), memory_mb: crate::mcp::u32_arg(a, "memory_mb")?.unwrap_or(8192), disk: Some(disk), settings, ..Default::default() })
     })();
     if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
@@ -617,30 +596,24 @@ fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
     if !crate::vm::running(name) { return Err(format!("{name} is not running")); }
     let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string).ok_or(format!("missing argument: {k}"));
     let (user, pw) = (s("user")?, s("password")?);
-    if !user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return Err("invalid user name".into()); }
-    let port = a.get("ssh_port").and_then(Value::as_u64).map(|p| p as u16)
-        .or_else(|| vm.settings.port_forwards.iter().find_map(|f| f.strip_prefix("tcp::")?.strip_suffix("-:22")?.parse().ok()))
+    if user.starts_with('-') || !user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return Err("invalid user name".into()); }
+    let port = match a.get("ssh_port").and_then(Value::as_u64) { Some(p) => Some(crate::ssh::port_arg(p)?), None => crate::ssh::forward_port(&vm.settings.port_forwards) }
         .ok_or("no ssh_port given and the VM has no tcp::<port>-:22 port forward")?;
     let mut o = opts(&json!({ "admin_user": user, "admin_password": "-", "apps": a.get("apps"), "features": a.get("features") }), "x")?;
     o.windows_updates = false;
     if o.apps.is_empty() && o.features.is_empty() { return Err("give apps or features".into()); }
     let script = setup_ps1(&o, "apps");
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = store.vm_dir(name).join("install-apps.log");
     let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     // a script on ssh's stdin stalls past a few KB on Server 2022's inbox OpenSSH: copy it over with scp, then run the file
     let local = store.vm_dir(name).join("install-apps.ps1");
     std::fs::write(&local, &script).map_err(|e| e.to_string())?;
-    let common = |c: &mut std::process::Command| { c.args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ConnectTimeout=15"])
-        // ssh asks rhyperd itself for the password (see main): it is only in this child's environment
-        .env("SSH_ASKPASS", &exe).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", &pw).stdin(std::process::Stdio::null()).creation_flags(0x0800_0000); };
-    let mut scp = std::process::Command::new("scp");
-    common(&mut scp);
-    scp.args(["-P", &port.to_string()]).arg(&local).arg(format!("{user}@127.0.0.1:C:/rhyper/install-apps.ps1"))
+    let kh = crate::ssh::known_hosts(&store.vm_dir(name));
+    let mut scp = crate::ssh::command("scp", port, &kh, Some(&pw));
+    scp.stdin(std::process::Stdio::null()).arg("--").arg(&local).arg(format!("{user}@127.0.0.1:C:/rhyper/install-apps.ps1"))
         .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out.try_clone().map_err(|e| e.to_string())?);
-    let mut ssh = std::process::Command::new("ssh");
-    common(&mut ssh);
-    ssh.args(["-p", &port.to_string(), &format!("{user}@127.0.0.1"),
+    let mut ssh = crate::ssh::command("ssh", port, &kh, Some(&pw));
+    ssh.stdin(std::process::Stdio::null()).args(["--", &format!("{user}@127.0.0.1"),
         "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\rhyper\\install-apps.ps1"])
         .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
     std::thread::spawn(move || {
@@ -765,5 +738,11 @@ mod tests {
         let xml = "<WIM><IMAGE INDEX=\"1\"><NAME>Windows 11 Home</NAME></IMAGE><IMAGE INDEX=\"2\"><NAME>Windows 11 Pro</NAME></IMAGE></WIM>";
         let b: Vec<u8> = xml.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         assert_eq!(wim_names(&b), ["Windows 11 Home", "Windows 11 Pro"]);
+        // malformed XML: odd length, no NAME, unclosed NAME, garbage
+        assert_eq!(wim_names(&b[..b.len() - 1]), ["Windows 11 Home", "Windows 11 Pro"]);
+        let enc = |x: &str| -> Vec<u8> { x.encode_utf16().flat_map(|c| c.to_le_bytes()).collect() };
+        assert!(wim_names(&enc("<IMAGE INDEX=\"1\"></IMAGE>")).is_empty());
+        assert_eq!(wim_names(&enc("<IMAGE x><NAME>cut")), ["cut"]);
+        assert!(wim_names(&[0xff; 7]).is_empty() && wim_names(&[]).is_empty());
     }
 }

@@ -6,7 +6,7 @@ Windows hypervisor, so WSL2 and Docker Desktop (WSL2 backend) keep working.
 ## Architecture
 
 - `rhyperd`: Rust Windows service; VMs run on OpenVMM over the Windows Hypervisor
-  Platform (WHP). Remote API (mTLS) + MCP server, audit log.
+  Platform (WHP). Remote API (TLS 1.3, pinned server certificate plus a bearer token) + MCP server, audit log.
 - Docker: Docker Desktop stays on WSL2. rhyper adds Docker host VMs reachable
   through `docker context use rhyper` (Docker Desktop backends cannot be swapped).
 - Desktop UI: Tauri, assets hosted locally.
@@ -21,9 +21,11 @@ and starts the VMs marked `auto_start`. The installer contains the app, `rhyperd
 agent and the UEFI firmware from your local OpenVMM `.packages` (not in git). Upgrades keep VMs running and never
 touch the store (`RHYPER_HOME`) or settings; see `CONTRIBUTING.md`.
 
-Security: the daemon listens on 127.0.0.1 only; its endpoint file (port and token) lives in
-`%ProgramData%\rhyper\runtime`, readable only by SYSTEM, Administrators and the installing user, and the
-token, host key and TLS key there are sealed with machine-scope DPAPI.
+Security (details and threat model: [docs/SECURITY.md](docs/SECURITY.md)): the local API listens on 127.0.0.1; its
+endpoint file (port and token) lives in `%ProgramData%\rhyper\runtime`, readable only by SYSTEM, Administrators and
+the installing user. The client token is sealed with machine-scope DPAPI, so the user's app can read it; the daemon's
+own secrets (TLS key, remote token, node list with other nodes' tokens, VM agent keys) are sealed for the daemon's
+account only (LocalSystem for the service). `--listen` opens a second, remote port: see below.
 
 ## Host migration (done 2026-12-12)
 
@@ -123,7 +125,9 @@ Note: this host is itself a VM; nested virtualization on the outer host is requi
 - **Nodes**: `rhyperd serve --listen 0.0.0.0:7443` also accepts other rhyper hosts over TLS (self-signed
   certificate, pinned by SHA-256 fingerprint, plus a remote token; both from MCP `node_info` on that
   host). `node_add`, `node_list`, `node_remove` manage nodes; every `vm_*` tool takes `node` to act on
-  one. Remote connections get VM tools only: no node tools, no forwarding, no shutdown. In the app:
+  one. Remote connections get VM tools only: no node tools, no forwarding, no shutdown; their file paths must be
+  inside the node's store, VM and disk folders or the folders in its `remote_roots` host setting (no UNC paths), and
+  `ssh_port` must be one of the VM's own port forwards. TLS 1.3 only; failed logins are logged and delayed. In the app:
   Add node / Remove node, a tree entry per node, a NODE column, and New VM "Create on".
 
 ### Tests
@@ -211,7 +215,8 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
 - **Host:** `host_health` (version, uptime, host CPU % and memory, VM counts, WHP, OpenVMM, warning when the Hyper-V role is
   on) and `host_diagnostics` (a support zip with secrets left out or redacted). The daemon logs to
   `daemon.log` in its runtime folder; logs rotate at 10 MB and keep 3 old files. VM events go to the
-  Windows Application log under source "rhyper". Tokens and keys at rest are protected with DPAPI.
+  Windows Application log under source "rhyper" (registered by the installer). Tokens and keys at rest are protected
+  with DPAPI.
 - **Unattended Windows:** `vm_install_windows` creates and starts a Windows 11 VM (UEFI, Secure Boot
   with the windows template, TPM, NAT, VNC) that installs from an ISO with a generated
   `autounattend.xml`: GPT layout, edition picked from the ISO's `install.wim`, local admin and
