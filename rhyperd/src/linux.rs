@@ -163,7 +163,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
             store.save(&vm)?;
             if !start { return Ok(format!("created {name}; start it, then poll vm_install_status")); }
             job(&name, false, "starting");
-            store.start(&name, force)?;
+            store.start_picked_vnc(&name, force, a.get("vnc_port").is_none())?;
             Ok(format!("{name} started; cloud-init installs the agent on first boot"))
         })();
         match r {
