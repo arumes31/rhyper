@@ -158,7 +158,7 @@ def ca():
     m = Mcp()
     m.role("lab-ca", "ca", user=ADMIN, password=PW, ca_name="rhyper Lab Root CA")
     # web servers may enroll for the WebServer template
-    m.ps("lab-ca", r"""$t = [ADSI]"LDAP://CN=WebServer,CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,DC=lab,DC=rhyper,DC=test"
+    m.admin("lab-ca", r"""$t = [ADSI]"LDAP://CN=WebServer,CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,DC=lab,DC=rhyper,DC=test"
 $sid = (New-Object Security.Principal.NTAccount('LAB\Domain Computers')).Translate([Security.Principal.SecurityIdentifier])
 $enroll = [Guid]'0e10c968-78fb-11d2-90d4-00c04f79dc55'
 if (-not ($t.ObjectSecurity.Access | Where-Object { $_.IdentityReference -like '*Domain Computers' -and $_.ObjectType -eq $enroll })) {
@@ -212,6 +212,8 @@ Update-DfsrConfigurationFromAD -ComputerName LAB-FS1,LAB-FS2
 IIS_NODE = r"""
 $pw = '__PW__'
 New-Item -ItemType Directory -Force C:\rhyper | Out-Null
+# the site's content is read as LAB\svc-iis (UNC), so ASP.NET compiles as that user
+foreach ($d in "$env:windir\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files", "$env:windir\Temp") { icacls $d /grant 'LAB\svc-iis:(OI)(CI)M' /Q | Out-Null }
 # Centralized Certificate Store and shared configuration, both on the DFS namespace
 $ccs = Get-ItemProperty HKLM:\SOFTWARE\Microsoft\IIS\CentralCertProvider -ErrorAction SilentlyContinue
 if (-not $ccs.Enabled) { Enable-WebCentralCertProvider -CertStoreLocation '\\lab.rhyper.test\lab\iis-certs' -UserName 'LAB\svc-iis' -Password $pw -PrivateKeyPassword $pw; 'ccs enabled' }
@@ -244,9 +246,15 @@ CERT = r"""
 $pw = '__PW__'
 $f = '\\lab.rhyper.test\lab\iis-certs\__FARM__.pfx'
 if (-not (Test-Path $f)) {
-  certutil -pulse | Out-Null
-  $r = Get-Certificate -Template WebServer -DnsName '__FARM__','farm.lab.rhyper.test' -SubjectName 'CN=__FARM__' -CertStoreLocation Cert:\LocalMachine\My
-  if ($r.Status -ne 'Issued') { throw "certificate request: $($r.Status)" }
+  # certreq, not Get-Certificate: the WebServer template marks keys non-exportable, and the CCS needs a PFX
+  $d = "$env:TEMP\farm-cert"; New-Item -ItemType Directory -Force $d | Out-Null
+  Set-Content "$d\req.inf" "[NewRequest]`r`nSubject=`"CN=__FARM__`"`r`nExportable=TRUE`r`nKeyLength=2048`r`nMachineKeySet=TRUE`r`n[Extensions]`r`n2.5.29.17=`"{text}dns=__FARM__&dns=farm.lab.rhyper.test`"`r`n[RequestAttributes]`r`nCertificateTemplate=WebServer"
+  Remove-Item "$d\req.req","$d\req.cer","$d\req.rsp" -ErrorAction SilentlyContinue
+  certreq -q -f -new "$d\req.inf" "$d\req.req" | Out-Null
+  certreq -q -f -submit -config 'LAB-CA.lab.rhyper.test\rhyper Lab Root CA' "$d\req.req" "$d\req.cer" | Out-Null
+  if (-not (Test-Path "$d\req.cer")) { throw 'the CA issued no certificate' }
+  certreq -q -accept "$d\req.cer" | Out-Null
+  $r = @{ Certificate = (Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq 'CN=__FARM__' -and $_.HasPrivateKey -and $_.PrivateKey.CspKeyContainerInfo.Exportable -ne $false } | Sort-Object NotBefore | Select-Object -Last 1) }
   Export-PfxCertificate -Cert $r.Certificate -FilePath $f -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null }
 $c = Get-PfxData -FilePath $f -Password (ConvertTo-SecureString $pw -AsPlainText -Force)
 "$($c.EndEntityCertificates[0].Subject) issued by $($c.EndEntityCertificates[0].Issuer)"
@@ -259,10 +267,10 @@ def iis():
     sub = lambda s: s.replace("__PW__", PW.replace("'", "''")).replace("__FARM__", FARM)
     parallel(w, lambda m, n: m.role(n, "features", names=feats))
     m = Mcp()
-    log("certificate: " + m.ps("lab-web1", sub(CERT), 900))
-    for n in w: log(f"{n}: " + m.ps(n, sub(IIS_NODE)))
-    log("lab-web1: " + m.ps("lab-web1", sub(IIS_FIRST)))
-    for n in w: log(f"{n} shared config: " + m.ps(n, sub(IIS_SHARED)))
+    log("certificate: " + m.admin("lab-web1", sub(CERT), 900))
+    for n in w: log(f"{n}: " + m.admin(n, sub(IIS_NODE)))
+    log("lab-web1: " + m.admin("lab-web1", sub(IIS_FIRST)))
+    for n in w: log(f"{n} shared config: " + m.admin(n, sub(IIS_SHARED)))
 
 
 NLB = r"""
@@ -282,12 +290,12 @@ def farm():
     target = VIP
     if lb == "nlb":
         parallel(["lab-web1", "lab-web2"], lambda m, n: m.role(n, "features", names=["NLB", "RSAT-NLB"]))
-        m.ps("lab-web1", NLB.replace("__IP__", NET + "104").replace("__VIP__", VIP).replace("__FIRST__", "1"), 600)
-        m.ps("lab-web1", f"if (-not (Get-NlbClusterNode | Where-Object Name -eq 'LAB-WEB2')) {{ Get-NlbCluster | Add-NlbClusterNode -NewNodeName LAB-WEB2.{DOMAIN} -NewNodeInterface (Invoke-Command LAB-WEB2 {{ (Get-NetIPAddress -IPAddress '{NET}105').InterfaceAlias }}) | Out-Null }}; Get-NlbClusterNode | Out-String", 600)
+        m.admin("lab-web1", NLB.replace("__IP__", NET + "104").replace("__VIP__", VIP).replace("__FIRST__", "1"), 600)
+        m.admin("lab-web1", f"if (-not (Get-NlbClusterNode | Where-Object Name -eq 'LAB-WEB2')) {{ Get-NlbCluster | Add-NlbClusterNode -NewNodeName LAB-WEB2.{DOMAIN} -NewNodeInterface (Invoke-Command LAB-WEB2 {{ (Get-NetIPAddress -IPAddress '{NET}105').InterfaceAlias }}) | Out-Null }}; Get-NlbClusterNode | Out-String", 600)
     else:
         target = NET + "106"
         m.role("lab-ca", "features", names=["Web-Server", "Web-Mgmt-Console"])
-        m.ps("lab-ca", ARR_SETUP, 900)
+        m.admin("lab-ca", ARR_SETUP, 900)
     m.ps("lab-dc1", f"Add-DnsServerResourceRecordA -ZoneName {DOMAIN} -Name www -IPv4Address {target} -ErrorAction SilentlyContinue; Add-DnsServerResourceRecordA -ZoneName {DOMAIN} -Name farm -IPv4Address {target} -ErrorAction SilentlyContinue; 'ok'")
     # the host reaches the lab switch at .1: a host port forward (portproxy) to the load balancer
     for hp, gp in ((PORT, 80), (PORT + 363, 443)):
