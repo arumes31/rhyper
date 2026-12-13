@@ -1,0 +1,24 @@
+[package]
+name = "rhyper-agent"
+version = "0.1.0"
+publish = false
+license = "Apache-2.0"
+edition = "2021"
+rust-version = "1.87"
+
+[dependencies]
+ed25519-dalek = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Devices_Communication"] }
+
+[profile.release]
+opt-level = "z"
+strip = true
+lto = true

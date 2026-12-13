@@ -1,0 +1,119 @@
+# Windows Server lab and Windows 11 on rhyper
+
+## `vm_windows_role`
+
+Configures a Windows Server role in a running VM through the guest agent (COM2; no network or WinRM needed).
+Each role is one idempotent PowerShell script: it checks what is there, does the rest, prints `PROGRESS:` lines
+and ends with `RESULT: done` or `RESULT: reboot`. On `reboot` the tool restarts the guest, waits for the agent
+and runs the script again (up to 6 rounds). Progress lines are returned and appended to `<vm>\windows-role.log`.
+
+| Role | Arguments | Does |
+|---|---|---|
+| `network` | `ip`, `prefix_length`, `gateway`, `dns`, `mtu` | static IPv4 on the switch adapter |
+| `ad_forest` | `domain`, `netbios`, `safe_mode_password`, `password` | AD DS + DNS, new forest; `password` becomes `DOMAIN\Administrator`'s |
+| `ad_dc` | `domain`, `user`, `password`, `safe_mode_password` | extra domain controller (with DNS) |
+| `domain_join` | `domain`, `user`, `password`, `ou` | joins and reboots |
+| `ad_objects` | `ous` (`Lab/Users` nests), `groups`, `users` [{name, password, ou, groups}] | OUs, global groups, users |
+| `dhcp` | `scope_start`, `scope_end`, `prefix_length`, `router`, `dns`, `domain` | DHCP role, scope, options, authorized in AD |
+| `ca` | `user`, `password`, `ca_name` | AD CS Enterprise Root CA |
+| `features` | `names` | `Install-WindowsFeature`, reboot when asked |
+
+Passwords are passed per call and never stored on the host. They are inside the script text for that run, so
+the guest sees them on the PowerShell command line while it runs. The agent runs as SYSTEM: steps that need a
+domain admin's network identity (DFS namespace and replication, certificate template ACLs, NLB across nodes, IIS
+shared configuration on a UNC path) run in `scripts/windows_lab.py` as a one-off scheduled task under
+`LAB\Administrator`; its script file is deleted when it finishes. The agent runs one command at a time, so that
+helper polls the task with short `vm_exec` calls instead of waiting inside one.
+
+## The lab
+
+`scripts/windows_lab.py` builds it from scratch over MCP (stages `vms network ad dhcp join ca dfs iis farm w19
+lease catalog check`, each idempotent):
+
+```powershell
+$env:RHYPERD = 'C:\Program Files\rhyper\rhyperd.exe'   # or a build
+$env:RHYPER_LAB_PASSWORD = '<password>'                # rhadmin, LAB\Administrator, DSRM, lab users
+python scripts\windows_lab.py                          # or: python scripts\windows_lab.py iis farm check
+```
+
+| VM | OS | IP | Role |
+|---|---|---|---|
+| `lab-dc1` | Server 2022 | 192.168.123.100 | first DC of `lab.rhyper.test` (NetBIOS `LAB`), DNS, DHCP (scope .200-.220) |
+| `lab-dc2` | Server 2022 | .101 | second DC, DNS |
+| `lab-fs1`, `lab-fs2` | Server 2022 | .102, .103 | DFS namespace `\\lab.rhyper.test\lab` (files, www, iis-config, iis-certs), DFS-R between both |
+| `lab-web1`, `lab-web2` | Server 2022 | .104, .105 | IIS farm: site `farm` from `\\lab.rhyper.test\lab\www`, shared configuration and Centralized Certificate Store on the namespace, NLB (multicast) VIP .110 |
+| `lab-ca` | Server 2022 | .106 | Enterprise Root CA `rhyper Lab Root CA`; WSUS |
+| `lab-w19` | Server 2019 | .107 | domain member, IIS, RDS Session Host |
+| `win11-test` | Windows 11 Enterprise | .108 | domain member |
+
+All are 8192 MB, 2 vCPUs (`win11-test` 4), on the `lab` nat switch (192.168.123.0/24, host .1), MTU 1280
+(Tailscale exit node), static addresses with both DCs as DNS. Installs run on rhyper's per-VM NAT first
+(`vm_install_windows`, no updates), then the VMs move to the switch. OUs `Lab/{Users,Servers,Groups}`, groups
+`Lab-Admins`, `Lab-WebOps`, `Lab-Users`, users `alice`, `bob`, `svc-iis` (IIS UNC identity).
+
+The farm certificate (`www.lab.rhyper.test`, SAN `farm.lab.rhyper.test`) comes from the lab CA's WebServer
+template through `certreq` (Get-Certificate would make the key non-exportable; the CCS needs a PFX). The host
+reaches the farm through `netsh interface portproxy`: `127.0.0.1:8080` to VIP:80 and `127.0.0.1:8443` to VIP:443.
+
+```powershell
+curl.exe http://127.0.0.1:8080/node.aspx                      # LAB-WEB1 or LAB-WEB2
+curl.exe --ssl-no-revoke --cacert $env:TEMP\rhyper-lab-root.pem --resolve www.lab.rhyper.test:8443:127.0.0.1 https://www.lab.rhyper.test:8443/node.aspx
+```
+
+## What works on OpenVMM, what does not
+
+Measured on this lab (Server 2022 unless noted), from the `catalog` and `check` stages:
+
+| Item | Result | Evidence / why |
+|---|---|---|
+| AD DS, 2 DCs | works | `repadmin /replsummary`: LAB-DC1 and LAB-DC2 0/5 fails |
+| AD-integrated DNS | works | `lab.rhyper.test` (Domain), `_msdcs.lab.rhyper.test` (Forest) |
+| DHCP | works | authorized `lab-dc1.lab.rhyper.test`; `lab-w19` leased 192.168.123.200 from .100 |
+| DFS-N + DFS-R | works | file written on LAB-FS1 read on LAB-FS2 |
+| IIS shared config + CCS | works | both nodes serve the site from the namespace; HTTPS by SNI from the CCS |
+| NLB | works (multicast) | VIP .110; 20 host requests: LAB-WEB1 11, LAB-WEB2 9. ARR not needed |
+| AD CS | works | `CN=www.lab.rhyper.test` issued by `rhyper Lab Root CA`; host curl checks the chain |
+| Server 2019 member | works | domain member, IIS 200 |
+| Print Server | works | `LabPrinter` shared as `\\LAB-FS2\LabPrinter` (Generic / Text Only; Microsoft Print to PDF is not on Server) |
+| FTP | works | `220 Microsoft FTP Service` |
+| RDS Session Host | works | TermService running; licensing grace period (no RD Licensing server) |
+| WSUS | works | WSUS 10.0.20348.143 on 8530 (no sync run: it downloads tens of GB) |
+| Failover Clustering | works, no storage | `lab-clu` (.111), both nodes Up; no shared disks (rhyper has no shared VHDX / iSCSI target in the lab) |
+| Windows Admin Center | works | service running, gateway answers HTTPS (403 to an unauthenticated curl) |
+| Nested Hyper-V, WSL 2, Docker Desktop, Sandbox | does not run | the features install, but OpenVMM on WHP cannot give a VMBus guest virtualization extensions (`synic ports are not supported with nested virtualization on Windows`) |
+
+Rough timings on this host: an unattended Server install to the agent about 12 min, AD forest 6 min,
+second DC 8 min, the whole lab about 3 h. The OpenSSH capability and the winget bootstrap dominate app installs.
+
+## Windows 11 (`win11-test`)
+
+Windows 11 Enterprise Evaluation 26H2 (build 26300.10251 after updates), 8192 MB, 4 vCPUs, TPM and Secure Boot,
+`rhadmin` (admin) and `user1` (not admin). Installed and checked from the registry: Tailscale, FortiClient VPN,
+7-Zip, Docker Desktop, Adobe Acrobat Reader, Notepad++, VS Code, the VC++ 2005-2022 redistributables, Claude Code
+and the Codex CLI; TelnetClient, Hyper-V, WSL and VirtualMachinePlatform enabled; all Windows updates. Hyper-V's
+services run and `Get-VMHost` answers, but `Start-VM` fails ("one of the Hyper-V components is not running": no
+virtualization extensions in the guest), and Docker Desktop starts and stops at "WSL not installed" for the same
+reason (WSL 2 needs the hypervisor).
+
+## Pitfalls met on the way
+
+- `vm_install_windows` used to turn on `nested_virt` for Hyper-V, WSL and Docker Desktop. OpenVMM on WHP refuses
+  VMBus (synic) with nested virtualization, and the network and disks need VMBus, so such a VM did not start.
+  `nested_virt` is now opt-in; those features install but their hypervisor does not run.
+- `Add-WindowsCapability OpenSSH.Server` hung for about an hour on Windows 11 26H2; it is bounded to 15 minutes,
+  then Microsoft's Win32-OpenSSH MSI (signature checked) is installed. `Repair-WinGetPackageManager` spun for over
+  an hour on Server 2022; the winget bootstrap is bounded to 10 minutes, then apps install from their winget-pkgs
+  manifest. When winget itself fails an app (Tailscale on Windows 11 26H2: `-1978335138`), the manifest is tried.
+- First-boot winget installs on Windows 11 26H2 failed with `-1978335138` while the same installs over SSH
+  later worked; the manifest fallback covers it. FortiClient's online installer starts its payload without
+  `/quiet` and waits on a dialog: setup now runs the downloaded payload quietly. The Codex installer asks y/N on a
+  console unless `CODEX_NON_INTERACTIVE` is set.
+- A script piped to ssh's stdin stalls past a few KB on Server 2022's inbox OpenSSH: `vm_install_apps` copies it
+  with `scp` and runs it with `-File`.
+- `vm_install_apps` fed its script to `powershell -Command -`, which runs stdin line by line and breaks multi-line
+  `try`/`catch`; it now reads stdin whole. It also skipped apps already marked done by the first-boot setup.
+- MCP tools run in the daemon: a new build needs a daemon restart (VMs are adopted).
+- IIS: after shared configuration switches over, WAS can read a half-written app pool config (500.19); an
+  `iisreset` fixes it. http.sys needs `netsh http add sslcert ccs=443` on every node for the CCS. ASP.NET compiles
+  as the UNC user, so `svc-iis` needs write access to `Temporary ASP.NET Files`. NLB rules: the cluster-wide
+  default rule is replaced by one per port, else the default host takes all traffic.

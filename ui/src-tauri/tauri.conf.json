@@ -1,0 +1,16 @@
+{
+  "productName": "rhyper",
+  "version": "0.1.0",
+  "identifier": "dev.rhyper.desktop",
+  "build": { "frontendDist": "../src" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{ "title": "rhyper", "label": "main", "create": false, "decorations": false, "dragDropEnabled": false, "width": 1200, "height": 760, "minWidth": 860, "minHeight": 520 }],
+    "security": { "csp": "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' ws://127.0.0.1:*; img-src 'self' data:" }
+  },
+  "bundle": {
+    "active": true, "targets": ["nsis"], "icon": ["icons/icon.ico"],
+    "resources": { "../../scripts/service.ps1": "service.ps1" },
+    "windows": { "nsis": { "installMode": "perMachine", "installerHooks": "./windows/hooks.nsh" } }
+  }
+}

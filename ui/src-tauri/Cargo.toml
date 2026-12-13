@@ -1,0 +1,26 @@
+[package]
+name = "rhyper-ui"
+version = "0.1.0"
+publish = false
+license = "Apache-2.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+portable-pty = "0.9"
+arboard = "3"
+tokio = { version = "1", features = ["net", "io-util", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = "0.3"
+getrandom = "0.3"
+rhyperd = { path = "../../rhyperd" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,2 @@
+noVNC 1.7.0 core library (core/ and vendor/pako/) from https://github.com/novnc/noVNC/releases/tag/v1.7.0.
+core/ is MPL-2.0 (LICENSE.MPL-2.0, LICENSE.txt); pako is MIT (vendor/pako/LICENSE); some files BSD-3-Clause.

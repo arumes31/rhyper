@@ -1,0 +1,650 @@
+# MCP tools
+
+Generated from `rhyperd/src/mcp.rs` by the `mcp_reference_is_current` test; do not edit by hand.
+Regenerate with `$env:RHYPER_UPDATE_DOCS=1; cargo test --lib mcp_reference`.
+
+## `vm_list`
+
+List rhyper VMs with their configuration and running state; running VMs also report memory_bytes (working set of the OpenVMM process), uptime_s and cpu_percent (CPU time of the OpenVMM process since the previous vm_list, per virtual processor: 100 = all its processors busy; null on the first call after a start). checkpoints: number of checkpoints. Guest IPv4 addresses: ips (from the agent when connected, else DHCP leases of rhyper switches); agent_connected tells whether the guest agent has answered (after the first vm_exec or vm_guest_info).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_create`
+
+Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI boot; with both, the disk is attached to the Linux VM. The disk may be raw, VHD, VHDX, VMDK, QCOW2, VDI or Parallels: anything but raw or fixed VHD is converted into the VM's folder first.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `agent` | boolean |  | The rhyper guest agent, so vm_exec works: injected into the initrd for Linux direct boot (needs kernel + initrd); for disk-booted VMs COM2 is wired for an agent installed with vm_agent_install |
+| `auto_start` | boolean |  | Start when the rhyper daemon starts |
+| `auto_start_delay_s` | integer |  | Seconds to wait before this VM auto-starts |
+| `auto_stop_action` | `"turn_off"`, `"shut_down"` |  | When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk |
+| `boot_order` | array |  | BIOS boot order |
+| `cmdline` | string |  |  |
+| `cpus` | integer |  |  |
+| `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
+| `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
+| `disk` | string |  |  |
+| `disk_size_gb` | integer |  | Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives |
+| `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
+| `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `folder` | string |  | Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs |
+| `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
+| `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
+| `initrd` | string |  |  |
+| `kernel` | string |  |  |
+| `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
+| `memory_mb` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest |
+| `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `notes` | string |  |  |
+| `on_guest_crash` | `"reset"`, `"halt"` |  | When the guest triple-faults; default halt (the VM turns off) |
+| `on_guest_reset` | `"reset"`, `"halt"` |  |  |
+| `on_guest_shutdown` | `"reset"`, `"halt"` |  | When the guest powers off; default halt (the VM turns off) |
+| `on_guest_watchdog` | `"reset"`, `"halt"` |  | When the watchdog fires (needs guest_watchdog); default reset. halt turns the VM off |
+| `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
+| `secure_boot` | boolean |  |  |
+| `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
+| `smbios_manufacturer` | string |  | SMBIOS system manufacturer (sys_vendor); empty = default |
+| `smbios_product` | string |  | SMBIOS product name |
+| `smbios_serial` | string |  | SMBIOS serial number |
+| `smbios_uuid` | string |  | SMBIOS system UUID: a GUID or "random" |
+| `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
+| `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
+| `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `tags` | array |  | Labels for grouping and filtering (at most 16; letters, digits, - _ .). Can change while the VM runs |
+| `template` | string |  | Clone this stopped VM's disk into the new VM's folder as a fixed VHD (firmware boot, no disk or kernel given); settings are not copied |
+| `tpm` | boolean |  |  |
+| `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
+| `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
+| `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
+| `vps_per_socket` | [integer,null] |  | Virtual processors per socket (sockets = cpus / this); null = one socket |
+
+## `vm_start`
+
+Start a VM. Refused when its memory plus the host reserve (host_settings reserve_mb) exceeds the host's free RAM, unless force is set. Warns when nested_virt is set and the host cannot run nested virtualization.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `force` | boolean |  | Start despite the host memory check |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_stop`
+
+Turn off a VM immediately (like pulling the power).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_shutdown`
+
+Shut down a VM cleanly from inside (needs the guest agent). Waits until it has powered off.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `timeout_s` | integer |  |  |
+
+## `disk_create`
+
+Create an empty virtual disk. VHD is created fixed-size, which VMs boot directly. With parent, creates a qcow2 differencing disk on it (size_gb is ignored); a VM given one gets a flattened copy, as OpenVMM cannot read the chain.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `allocation` | `"fixed"`, `"dynamic"` |  | default: fixed for VHD (which VMs boot), dynamic otherwise; parallels has no fixed |
+| `format` | `"raw"`, `"vhd"`, `"vhdx"`, `"vmdk"`, `"qcow2"`, `"vdi"`, `"parallels"` |  |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `parent` | string |  | parent disk path |
+| `path` | string | yes | relative paths go under the host setting disk_dir |
+| `size_gb` | integer |  |  |
+
+## `disk_compact`
+
+Reclaim unused space: rewrite the disk in its own format (qemu-img convert) and replace it. Refused while a VM using it runs, and for differencing disks.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+
+## `disk_resize`
+
+Set a disk's virtual size (qemu-img resize). Only the disk grows: extend the guest's partition and filesystem inside the guest afterwards. Shrinking cuts data off the end and needs shrink: true. Refused while a VM using it runs.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+| `shrink` | boolean |  |  |
+| `size_gb` | integer | yes |  |
+
+## `disk_check`
+
+Check a disk for corruption and leaked clusters (qemu-img check; qcow2, vhdx, vdi, vmdk, parallels).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+
+## `disk_orphans`
+
+Disk files under the VM store that no VM uses (checkpoints excluded).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `disk_convert`
+
+Convert a disk between formats (raw, vhd, vhdx, vmdk, qcow2, vdi, parallels), e.g. import a VMware VMDK or export to QCOW2. vm_create also converts a non-native disk automatically.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `dest` | string | yes |  |
+| `format` | `"raw"`, `"vhd"`, `"vhdx"`, `"vmdk"`, `"qcow2"`, `"vdi"`, `"parallels"` | yes |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `source` | string | yes |  |
+
+## `disk_info`
+
+Format, virtual size and allocation of a disk file, and its parent (backing-filename) if it is a differencing disk.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+
+## `disk_merge`
+
+Merge a differencing disk's changes into its parent (qemu-img commit). Stop VMs using either first.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `path` | string | yes |  |
+
+## `vm_checkpoint`
+
+Checkpoints of a VM's disk: op create, restore, delete (VM stopped), rename, notes or list. Restore replaces the VM's current disk contents. list returns name, created (unix seconds) and notes of each. Checkpoints are flat full copies: there is no parent chain.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `checkpoint` | string |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `new_name` | string |  | rename: the new checkpoint name |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `notes` | string |  | notes, or create: the checkpoint's description |
+| `op` | `"create"`, `"restore"`, `"delete"`, `"rename"`, `"notes"`, `"list"` | yes |  |
+
+## `vm_pause`
+
+Pause a running VM (its processors stop; memory is kept).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_resume`
+
+Resume a paused VM.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_clone`
+
+Copy a stopped VM to a new name. Full (default): its writable disks are copied into the new VM's folder; DVDs and read-only drives are shared. linked: share the source's files instead, only for VMs without writable disks (Linux direct boot), as OpenVMM cannot boot differencing disks. The clone gets no static MAC and no port forwards, and a new VNC port if the source has one.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `linked` | boolean |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `new_name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_configure`
+
+Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `auto_start` | boolean |  | Start when the rhyper daemon starts |
+| `auto_start_delay_s` | integer |  | Seconds to wait before this VM auto-starts |
+| `auto_stop_action` | `"turn_off"`, `"shut_down"` |  | When the daemon stops: turn_off (default) or shut_down through the guest agent (needs agent; turned off if it does not power off in 30 s). Save is not possible yet: OpenVMM cannot save state to disk |
+| `boot_order` | array |  | BIOS boot order |
+| `cpus` | integer |  |  |
+| `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
+| `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
+| `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
+| `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
+| `folder` | string |  | Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs |
+| `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
+| `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
+| `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
+| `memory_mb` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest |
+| `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `notes` | string |  |  |
+| `on_guest_crash` | `"reset"`, `"halt"` |  | When the guest triple-faults; default halt (the VM turns off) |
+| `on_guest_reset` | `"reset"`, `"halt"` |  |  |
+| `on_guest_shutdown` | `"reset"`, `"halt"` |  | When the guest powers off; default halt (the VM turns off) |
+| `on_guest_watchdog` | `"reset"`, `"halt"` |  | When the watchdog fires (needs guest_watchdog); default reset. halt turns the VM off |
+| `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
+| `secure_boot` | boolean |  |  |
+| `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
+| `smbios_manufacturer` | string |  | SMBIOS system manufacturer (sys_vendor); empty = default |
+| `smbios_product` | string |  | SMBIOS product name |
+| `smbios_serial` | string |  | SMBIOS serial number |
+| `smbios_uuid` | string |  | SMBIOS system UUID: a GUID or "random" |
+| `smt` | `"auto"`, `"force"`, `"off"` |  | SMT (hyperthreading) topology; empty = auto |
+| `start_order` | integer |  | Auto-start VMs start in ascending order (then by name) |
+| `switch` | string |  | Network adapter on this virtual switch (switch_create); empty = none |
+| `tags` | array |  | Labels for grouping and filtering (at most 16; letters, digits, - _ .). Can change while the VM runs |
+| `tpm` | boolean |  |  |
+| `uefi_console` | `"default"`, `"com1"`, `"com2"`, `"none"` |  | UEFI console mode |
+| `virtio_rng` | boolean |  | virtio entropy device (/dev/hwrng) |
+| `vnc_port` | [integer,null] |  | Graphical console over VNC on 127.0.0.1:port; null = none |
+| `vps_per_socket` | [integer,null] |  | Virtual processors per socket (sockets = cpus / this); null = one socket |
+
+## `switch_create`
+
+Create a virtual switch like Hyper-V's: private (VMs only), internal (VMs and this host), nat (DHCP, DNS and NAT, like the Default Switch) or external (bridged to a physical adapter; the host's connection on it is shared). Attach VMs with the switch setting.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `adapter` | string |  | external: physical adapter name (see switch_list) |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `subnet` | string |  | internal/nat: a.b.c.0/24; the host is .1 |
+| `type` | `"private"`, `"internal"`, `"nat"`, `"external"` | yes |  |
+
+## `switch_list`
+
+Virtual switches and the physical adapters an external switch can use.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `switch_rename`
+
+Rename a virtual switch and update the VMs on it. Its VMs must be stopped.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `new_name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `switch_delete`
+
+Delete a virtual switch no VM uses.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_delete`
+
+Delete a stopped VM's definition and logs. Disk files given at create time are kept.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_exec`
+
+Run a command inside a running VM through the rhyper guest agent (commands are signed with the VM's agent key), or with user and password over SSH (Windows guests). Linux guests run it with /bin/sh, Windows guests with PowerShell (or cmd with shell: cmd). Returns exit code, stdout and stderr.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `command` | string | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `password` | string |  | SSH password for user; used for this call only, never stored |
+| `shell` | `"powershell"`, `"cmd"` |  | Windows guests only; default powershell |
+| `ssh_port` | integer |  | SSH host port, if not a port_forwards entry to guest port 22 |
+| `timeout_s` | integer |  |  |
+| `user` | string |  | Run over SSH instead (Windows guests: OpenSSH Server, cmd.exe shell) as this user, through the VM's port forward to guest port 22 |
+
+## `vm_guest_info`
+
+Guest OS name, kernel, hostname, uptime, memory (mem_total_mb, mem_available_mb) and first IPv4 address (ipv4; null without one) of a running VM, through the rhyper guest agent. Windows guests also report ips and logged-on users.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_agent_install`
+
+Install the rhyper guest agent in a disk-booted Windows or Linux guest and set agent: true (COM2 becomes the agent channel; COM1 stays the console). media: build an ISO with the agent, the VM's public key and install.ps1 / install.sh, and attach it as a read-only DVD to the stopped VM; run the installer in the guest. ssh: copy and install over SSH through the VM's NAT port forward to guest port 22 (the VM must run; an administrator or a sudo-capable user). Credentials are used once and never stored.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `method` | `"media"`, `"ssh"` | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `os` | `"windows"`, `"linux"` | yes |  |
+| `ssh_key` | string |  | Path of a private key file on this host |
+| `ssh_password` | string |  | Secret; not stored |
+| `ssh_port` | integer |  | Host port; default: the port forward to guest port 22 |
+| `ssh_user` | string |  |  |
+
+## `vm_serial`
+
+Read the last lines of a VM's serial console.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `lines` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_install_windows`
+
+Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM, NAT network, VNC) that installs itself unattended from a Windows ISO, then runs C:\rhyper\setup.ps1: local users, OpenSSH Server, winget apps, optional Tailscale login, Windows Update until none are left, then it shuts down. Follow it with vm_install_status. The answer media holds the passwords: it stays in the VM's folder with an ACL for the current user only and is deleted after setup finishes or with the VM. A domain join only works when the guest can reach a domain controller over the NAT network.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `admin_password` | string | yes |  |
+| `admin_user` | string | yes |  |
+| `apps` | array |  | catalog names (windows_catalog) or winget package ids |
+| `computer_name` | string |  | default: the VM name (15 characters at most) |
+| `cpus` | integer |  |  |
+| `disk_size_gb` | integer |  |  |
+| `domain` | object |  | optional unattended domain join (needs a reachable domain controller) |
+| `domain_users` | array |  | DOMAIN\user accounts added to local Administrators |
+| `edition` | string |  | image name in the ISO's install.wim/esd, exact or a unique part (e.g. "Datacenter (Desktop Experience)"); default: Windows 11 Pro, or Standard (Desktop Experience) on a Server ISO |
+| `features` | array |  | Windows features before the apps: friendly names (windows_catalog) or raw optional-feature / server-feature names |
+| `force` | boolean |  | start despite the host memory check (see vm_start) |
+| `iso` | string | yes | Windows 10/11 ISO path |
+| `locale` | string |  |  |
+| `memory_mb` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `nested_virt` | boolean |  | expose virtualization extensions. OpenVMM on WHP cannot combine it with VMBus (synic), which the network and disks need, so such a VM does not start; Hyper-V, WSL 2, Sandbox and Docker Desktop install but do not run without it |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `ssh_port_forward` | integer |  | host port forwarded to the guest's SSH port 22 (tcp::<port>-:22) |
+| `start` | boolean |  | false: create only |
+| `tailscale_authkey` | string |  | tailscale up --authkey after the apps (install Tailscale.Tailscale in apps) |
+| `timezone` | string |  | Windows time zone id, e.g. W. Europe Standard Time |
+| `tpm` | boolean |  | virtual TPM (Windows 11 needs it; Server 2019 does not) |
+| `users` | array |  | more local accounts |
+| `vnc_port` | integer |  |  |
+| `windows_updates` | boolean |  |  |
+
+## `vm_install_apps`
+
+Install catalog apps and Windows features on a running Windows VM over SSH (OpenSSH Server, as set up by vm_install_windows), with the same installer logic. Returns at once; follow it with vm_install_status. Features that need a reboot are reported, not rebooted.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `apps` | array |  | catalog names (windows_catalog) or winget ids |
+| `features` | array |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `password` | string | yes |  |
+| `ssh_port` | integer |  | host port forwarded to the guest's 22; default: from the VM's port_forwards |
+| `user` | string | yes | a local administrator |
+
+## `windows_catalog`
+
+App names and Windows feature names that vm_install_windows and vm_install_apps accept, with the winget ids or feature names they map to.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_install_status`
+
+Progress of vm_install_windows or vm_install_linux. Windows: phase, progress lines, done or failed from the VM's serial log; once done and the VM is off, deletes the answer media. Linux: phase installing (copy, resize, seed, start), failed, stopped, booting (agent not answering yet), cloud-init (first boot running), ready or ready_with_errors, with hostname and IPs once the agent answers.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `lines` | integer |  |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_windows_role`
+
+Configure a Windows Server role in a running VM through the guest agent: idempotent (re-running skips what is done), reboots the guest and resumes when the role needs it, and returns the PROGRESS lines (also appended to <vm>\windows-role.log). Roles: network (static IPv4: ip, prefix_length, gateway, dns, mtu), ad_forest (new forest: domain, netbios, safe_mode_password; password becomes DOMAIN\Administrator's), ad_dc (extra DC: domain, user, password, safe_mode_password), domain_join (domain, user, password, ou; dns first), ad_objects (ous, groups, users [{name, password, ou, groups}]), dhcp (scope_start, scope_end, prefix_length, router, dns, domain; authorized in AD), ca (Enterprise Root CA: user, password, ca_name), features (Install-WindowsFeature names). Passwords are used for this call only and never stored.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `ca_name` | string |  |  |
+| `dns` | array |  |  |
+| `domain` | string |  |  |
+| `gateway` | string |  |  |
+| `groups` | array |  |  |
+| `ip` | string |  |  |
+| `mtu` | integer |  |  |
+| `name` | string | yes |  |
+| `names` | array |  |  |
+| `netbios` | string |  |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `ou` | string |  |  |
+| `ous` | array |  |  |
+| `password` | string |  |  |
+| `prefix_length` | integer |  |  |
+| `role` | `"network"`, `"ad_forest"`, `"ad_dc"`, `"domain_join"`, `"ad_objects"`, `"dhcp"`, `"ca"`, `"features"` | yes |  |
+| `router` | string |  |  |
+| `safe_mode_password` | string |  | DSRM password |
+| `scope_end` | string |  |  |
+| `scope_start` | string |  |  |
+| `timeout_s` | integer |  | whole call, reboots included |
+| `user` | string |  | domain admin, e.g. LAB\Administrator |
+| `users` | array |  |  |
+
+## `vm_screenshot`
+
+Screenshot of a running VM's display (needs vnc_port). Returns a PNG image and its resolution.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_type`
+
+Type text on a VM's keyboard (needs vnc_port). ASCII, newline and tab work everywhere; other Latin-1 characters are typed with Alt+Numpad and work in Windows only.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `text` | string | yes |  |
+
+## `vm_keys`
+
+Press key combos in order on a VM's keyboard (needs vnc_port), e.g. ctrl+alt+del, win+r, enter, alt+f4, f12, shift+tab. Modifiers: ctrl, alt, shift, win. Keys: a-z, 0-9, punctuation, enter, esc, tab, space, backspace, delete, insert, home, end, pgup, pgdn, up, down, left, right, f1-f12.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `keys` | array | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+
+## `vm_mouse`
+
+Move or click the mouse at x, y in vm_screenshot pixels (needs vnc_port). The pointer is Hyper-V's absolute synthetic mouse: it works in Windows and Linux desktops, not in UEFI/BIOS screens or text consoles.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `action` | `"move"`, `"click"`, `"double"`, `"right"`, `"drag"` |  |  |
+| `button` | `"left"`, `"middle"`, `"right"` |  |  |
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `to_x` | integer |  | drag: end point |
+| `to_y` | integer |  | drag: end point |
+| `x` | integer | yes |  |
+| `y` | integer | yes |  |
+
+## `vm_wait_screen`
+
+Wait until a VM's screen changes (until_changed, default) or stops changing for 3 s, then return a screenshot. On timeout returns the last screenshot and says so.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `max_width` | integer |  | Downscale screenshots wider than this; x/y of vm_mouse are in this scale too |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `timeout_s` | integer |  |  |
+| `until_changed` | boolean |  |  |
+
+## `vm_install_linux`
+
+Create and start a Linux VM from a cloud image (Ubuntu/Debian cloud .img, any disk format): copies it into the VM's folder as a raw disk, resizes it, and boots it with a cloud-init seed ISO that sets hostname, user, password (SHA-512 hash only; never stored in clear) or SSH key, network (static ip on the switch adapter, else DHCP) and installs the rhyper guest agent on first boot. Runs in the background: poll vm_install_status. With iso instead of image: an unattended install from the distro's own installer ISO (Ubuntu Server/Desktop autoinstall, Debian/Kali preseed, Alpine setup-alpine answer file, Fedora/Rocky kickstart), driven over the VM's VNC console where the boot needs a key; the installer puts the agent in place, powers off, and the VM is booted from its disk without the ISO. Per-VM NAT unless switch is given; UEFI unless firmware: bios (not Debian/Kali).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `cpus` | integer |  |  |
+| `desktop` | boolean |  | ISO installs: a desktop (Fedora Workstation, Debian Xfce, Rocky Server with GUI); Kali defaults to its Xfce desktop |
+| `disk_gb` | integer |  |  |
+| `distro` | `"ubuntu"`, `"debian"`, `"kali"`, `"alpine"`, `"fedora"`, `"rocky"` |  | Default: from the ISO file name |
+| `dns` | array |  | Default: 1.1.1.1, 8.8.8.8 |
+| `firmware` | `"uefi"`, `"bios"` |  |  |
+| `force` | boolean |  | Start even if host memory looks short |
+| `gateway` | string |  | Default: .1 of ip's subnet |
+| `hostname` | string |  | Default: name |
+| `image` | string |  | Cloud image path on this host (or give iso) |
+| `ip` | string |  | Static address on the switch adapter, like 192.168.123.11/24; omit for DHCP |
+| `iso` | string |  | Installer ISO path (Ubuntu live-server/desktop, Debian netinst/DVD, Kali installer, Alpine, Fedora Server netinst/Everything, Rocky); needs password |
+| `memory_mb` | integer |  |  |
+| `mtu` | integer |  | MTU of the switch adapter (with ip), e.g. 1280 when the host routes through Tailscale |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `network` | boolean |  | Also a per-VM NAT adapter (for port_forwards) |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `password` | string |  | Secret; only its hash goes into the guest |
+| `port_forwards` | array |  | Host-to-guest forwards like tcp::9443-:9443 (needs network) |
+| `ssh_key` | string |  | OpenSSH public key line |
+| `start` | boolean |  |  |
+| `switch` | string |  | Virtual switch for the main adapter |
+| `user` | string |  | Sudo user (passwordless sudo) |
+| `vnc_port` | integer |  | Default: a free port |
+
+## `vm_linux_apps`
+
+Install apps in a running Linux VM through the guest agent, in the order given; each is idempotent. docker (Docker Engine + compose plugin from Docker's apt repo), hello-world (docker run hello-world), portainer-server (9443, 8000), portainer-agent (9001), nginx-proxy-manager (compose in /opt/nginx-proxy-manager; 80, 81, 443), watchtower, git, curl, htop, unattended-upgrades, node, python. Returns each app's result and output tail; stops at the first failure.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `apps` | array | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `timeout_s` | integer |  | Per app |
+
+## `vm_open_folder`
+
+Open a VM's folder (its vm.json, logs and copied disks) in Explorer on this machine, and return the folder's path. Local only.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `open` | boolean |  | false: only return the path |
+
+## `node_info`
+
+This machine's node identity for pairing: TLS certificate fingerprint and remote token (secret). Remote access is on only when the daemon runs with --listen.
+
+No arguments.
+
+## `node_add`
+
+Add another rhyper node. Connects over TLS, checks the certificate fingerprint and the token, then saves it.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `address` | string | yes | host:port |
+| `fingerprint` | string | yes |  |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `token` | string | yes |  |
+
+## `node_list`
+
+List added nodes and whether each is reachable.
+
+No arguments.
+
+## `node_remove`
+
+Forget a node.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+
+## `host_health`
+
+Daemon version and uptime, host CPU busy % since the previous host_health call, physical memory (total and available bytes; memory: total_mb, available_mb, commit_limit_mb, committed_mb), VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.
+
+No arguments.
+
+## `host_settings`
+
+Get the host settings, or change those given: reserve_mb (RAM kept for the host when starting VMs, default 2048), vm_dir (folder for new VMs; empty: RHYPER_HOME), disk_dir (folder for relative disk_create paths) and remote_roots (more folders whose files clients of remote nodes may use, e.g. an ISO library). Returns the settings.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `disk_dir` | string |  | absolute path, or empty |
+| `remote_roots` | array |  | Existing local folders; remote clients' file paths (disks, drives, ISOs, images, keys) must be in the VM store, vm_dir, disk_dir or one of these |
+| `reserve_mb` | integer |  |  |
+| `vm_dir` | string |  | absolute path, or empty |
+
+## `host_diagnostics`
+
+Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.
+
+No arguments.
+
+## `host_storage`
+
+Total and free bytes of the drives holding RHYPER_HOME and the vm_dir and disk_dir host settings.
+
+No arguments.
+
+## `wsl_list`
+
+WSL distros on this machine: name, state, version and whether it is the default.
+
+No arguments.
+
+## `wsl_action`
+
+Start, stop or set_default a WSL distro, or shutdown all of WSL (no name). Distros are never deleted; Docker Desktop's distros are not stopped.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `action` | `"start"`, `"stop"`, `"set_default"`, `"shutdown"` | yes |  |
+| `name` | string |  |  |
+
+## `wsl_online`
+
+WSL distros that can be installed (wsl --list --online).
+
+No arguments.
+
+## `wsl_install`
+
+Install a WSL distro from wsl_online without launching it.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes |  |
