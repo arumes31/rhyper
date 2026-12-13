@@ -412,7 +412,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha-crypt",
+ "subtle",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]

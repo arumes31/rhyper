@@ -6,7 +6,24 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Locks a static map, also after a panic in another thread poisoned it (the maps stay consistent: every
+/// update is a single insert or remove).
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// One lock per VM name, held by every operation that changes a VM (create, start, stop, configure, checkpoint,
+/// clone, delete, installs), so two clients cannot, say, start the same VM twice or delete it while it boots.
+static OPS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
+
+/// The operation lock of VM `name`; hold `.lock()` on it for the operation.
+pub fn op_lock(name: &str) -> Arc<Mutex<()>> {
+    lock(&OPS).get_or_insert_with(HashMap::new).entry(name.to_string()).or_default().clone()
+}
+
+/// Per-VM agent channel lock: OpenVMM's COM2 listener takes one connection, so concurrent agent calls
+/// (vm_exec, the guest IP refresh) take turns instead of opening competing connections.
+static AGENT_OPS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
 
 /// Every running VM's OpenVMM process, by name: started by this daemon or adopted from an earlier one.
 static VMS: Mutex<Option<HashMap<String, Proc>>> = Mutex::new(None);
@@ -75,6 +92,16 @@ static AGENTS: Mutex<Option<HashMap<String, (u16, Option<crate::agent::AgentConn
 /// Newest copy of a Windows component file in the component store (WinSxS), by folder version.
 // shortcut: relies on Windows keeping Hyper-V's payload after the role is removed; ship the ROMs with an installer if that changes.
 fn winsxs(prefix: &str, file: &str) -> Option<String> {
+    // cached: WinSxS holds thousands of folders, and these files change only with Windows updates
+    static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+    let key = format!("{prefix}|{file}");
+    if let Some(v) = lock(&CACHE).as_ref().and_then(|c| c.get(&key)) { return v.clone(); }
+    let v = winsxs_scan(prefix, file);
+    lock(&CACHE).get_or_insert_with(HashMap::new).insert(key, v.clone());
+    v
+}
+
+fn winsxs_scan(prefix: &str, file: &str) -> Option<String> {
     let dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("WinSxS");
     let ver = |n: &str| n.split('_').nth(3).map(|v| v.split('.').map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>()).unwrap_or_default();
     fs::read_dir(dir).ok()?.flatten()
@@ -88,20 +115,43 @@ fn winsxs(prefix: &str, file: &str) -> Option<String> {
 static IPS: Mutex<Option<HashMap<String, (Option<std::time::Instant>, Vec<String>, bool)>>> = Mutex::new(None);
 static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-pub fn paused(name: &str) -> bool { PAUSED.lock().unwrap().iter().any(|n| n == name) }
+pub fn paused(name: &str) -> bool { lock(&PAUSED).iter().any(|n| n == name) }
 
 /// OpenVMM keeps running after its guest powers off; end it then, so the VM reads as stopped.
-fn watch_for_halt(name: String, log: PathBuf, pid: u32) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let mut g = VMS.lock().unwrap();
-        let Some(child) = g.get_or_insert_with(HashMap::new).get(&name) else { return };
-        if child.pid != pid || !child.alive() { return } // stopped, or restarted
-        if fs::read_to_string(&log).is_ok_and(|l| halted(&l)) {
-            child.kill();
-            g.as_mut().unwrap().remove(&name);
+/// The log is tailed from where the last look ended, and nothing slow runs under the VMS lock.
+fn watch_for_halt(store: &Store, name: String, log: PathBuf, pid: u32) {
+    let store = Store { root: store.root.clone(), openvmm: store.openvmm.clone() };
+    std::thread::spawn(move || {
+        let (mut pos, mut tail) = (0u64, String::new());
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            {
+                let mut g = lock(&VMS);
+                let Some(child) = g.get_or_insert_with(HashMap::new).get(&name) else { return };
+                if child.pid != pid || !child.alive() { return } // stopped, or restarted
+            }
+            if let Ok(mut f) = fs::File::open(&log) {
+                use std::io::{Read, Seek, SeekFrom};
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if len < pos { pos = 0; tail.clear(); } // rotated
+                let mut b = Vec::new();
+                if f.seek(SeekFrom::Start(pos)).is_ok() && f.take(4 << 20).read_to_end(&mut b).is_ok() {
+                    pos += b.len() as u64;
+                    tail.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+            let complete = tail.rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let lines: String = tail.drain(..complete).collect();
+            if !halted(&lines) { continue; }
+            let child = {
+                let mut g = lock(&VMS);
+                let map = g.get_or_insert_with(HashMap::new);
+                if map.get(&name).is_none_or(|c| c.pid != pid) { return; }
+                map.remove(&name)
+            };
+            if let Some(c) = child { c.kill(); }
             crate::host::event(false, &format!("VM {name}: guest powered off"));
-            AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(&name);
+            store.stopped(&name);
             return;
         }
     });
@@ -113,9 +163,17 @@ fn halted(log: &str) -> bool {
     log.lines().any(|l| l.contains("guest halted") && !l.contains("vm_controller"))
 }
 
+/// Running VMs' names (one VMS lock for a whole listing); exited processes are dropped.
+fn running_set() -> std::collections::HashSet<String> {
+    let mut g = lock(&VMS);
+    let map = g.get_or_insert_with(HashMap::new);
+    map.retain(|_, p| p.alive());
+    map.keys().cloned().collect()
+}
+
 /// True while the OpenVMM process this daemon started for `name` has not exited.
 pub fn running(name: &str) -> bool {
-    let mut g = VMS.lock().unwrap();
+    let mut g = lock(&VMS);
     let map = g.get_or_insert_with(HashMap::new);
     match map.get(name).map(Proc::alive) {
         Some(true) => true,
@@ -134,7 +192,7 @@ pub fn process_stats(name: &str, cpus: u32) -> Option<(u64, u64, Option<f64>)> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetProcessTimes;
-    let g = VMS.lock().unwrap();
+    let g = lock(&VMS);
     let child = g.as_ref()?.get(name)?;
     let (h, pid) = (child.raw(), child.pid);
     let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
@@ -150,7 +208,7 @@ pub fn process_stats(name: &str, cpus: u32) -> Option<(u64, u64, Option<f64>)> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let up = now.saturating_sub((ft(created) / 10_000_000).saturating_sub(11_644_473_600));
     let (cpu, t) = (ft(kernel) + ft(user), std::time::Instant::now());
-    let mut samples = CPU.lock().unwrap();
+    let mut samples = lock(&CPU);
     let map = samples.get_or_insert_with(HashMap::new);
     let pct = match map.get(name) {
         // several clients poll vm_list: very close calls reuse the last value instead of a noisy short interval
@@ -166,19 +224,6 @@ pub fn process_stats(name: &str, cpus: u32) -> Option<(u64, u64, Option<f64>)> {
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// An inheritable duplicate of `w`, for OpenVMM to inherit.
-// shortcut: other processes spawned at the same moment inherit it too (harmless: one more write end); use a
-// PROC_THREAD_ATTRIBUTE_HANDLE_LIST spawn if that ever matters.
-fn inheritable(w: &std::io::PipeWriter) -> Result<std::os::windows::io::OwnedHandle, String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
-    let h = std::os::windows::io::OwnedHandle::from(w.try_clone().map_err(|e| e.to_string())?);
-    if unsafe { SetHandleInformation(h.as_raw_handle() as _, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    Ok(h)
-}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[derive(Default)]
@@ -415,17 +460,21 @@ impl Store {
     pub fn save(&self, vm: &VmConfig) -> Result<(), String> {
         fs::create_dir_all(self.dir(&vm.name)).map_err(|e| e.to_string())?;
         // write then rename: a crash mid-write must not leave a truncated vm.json
-        let (p, tmp) = (self.cfg_path(&vm.name), self.dir(&vm.name).join("vm.json.tmp"));
-        fs::write(&tmp, serde_json::to_string_pretty(vm).unwrap()).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &p).map_err(|e| e.to_string())
+        // a temp name per call: concurrent saves (a halt watcher and a client) must not share one
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (p, tmp) = (self.cfg_path(&vm.name), self.dir(&vm.name).join(format!("vm.json.{}-{n}.tmp", std::process::id())));
+        fs::write(&tmp, serde_json::to_string_pretty(vm).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &p).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })
     }
 
     pub fn list(&self) -> Vec<(VmConfig, bool)> {
         let names: std::collections::BTreeSet<String> = self.roots().iter().filter_map(|r| fs::read_dir(r).ok())
             .flat_map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned())).collect();
+        let run = running_set();
         let mut out: Vec<_> = names.iter()
             .filter_map(|n| self.load(n).ok())
-            .map(|vm| { let r = running(&vm.name); (vm, r) })
+            .map(|vm| { let r = run.contains(&vm.name); (vm, r) })
             .collect();
         out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         out
@@ -573,7 +622,7 @@ impl Store {
     /// The guest's IPv4 addresses: through the agent when it is connected, else from DHCP leases.
     /// Cached guest IPs, refreshed in the background so listing VMs never waits on guest agents.
     pub fn guest_ips(&self, vm: &VmConfig) -> Vec<String> {
-        let mut g = IPS.lock().unwrap();
+        let mut g = lock(&IPS);
         let map = g.get_or_insert_with(HashMap::new);
         let e = map.entry(vm.name.clone()).or_insert((None, Vec::new(), false));
         if !e.2 && e.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
@@ -581,14 +630,14 @@ impl Store {
             let (store, vm) = (Store { root: self.root.clone(), openvmm: self.openvmm.clone() }, vm.clone());
             std::thread::spawn(move || {
                 let ips = store.guest_ips_now(&vm);
-                IPS.lock().unwrap().get_or_insert_with(HashMap::new).insert(vm.name.clone(), (Some(std::time::Instant::now()), ips, false));
+                lock(&IPS).get_or_insert_with(HashMap::new).insert(vm.name.clone(), (Some(std::time::Instant::now()), ips, false));
             });
         }
         e.1.clone()
     }
 
     fn guest_ips_now(&self, vm: &VmConfig) -> Vec<String> {
-        let connected = vm.agent && AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).get(&vm.name).is_some_and(|e| e.1.is_some());
+        let connected = vm.agent && lock(&AGENTS).get_or_insert_with(HashMap::new).get(&vm.name).is_some_and(|e| e.1.is_some());
         if connected {
             // Windows guests: the agent's info op; Linux agents refuse it at once
             if let Ok((0, out, _)) = self.agent_call(&vm.name, "info", "", "", std::time::Duration::from_secs(10)) {
@@ -628,7 +677,7 @@ impl Store {
 
     /// Disk files under the VM store that no VM refers to (checkpoints are left out).
     pub fn orphan_disks(&self) -> Vec<String> {
-        let refs: Vec<PathBuf> = self.disk_refs().into_iter().map(|(p, _, _)| p).collect();
+        let refs: std::collections::HashSet<PathBuf> = self.disk_refs().into_iter().map(|(p, _, _)| p).collect();
         let mut out = Vec::new();
         let mut todo = vec![self.root.clone()];
         while let Some(d) = todo.pop() {
@@ -672,13 +721,17 @@ impl Store {
             match vm.run.as_ref().and_then(|r| Proc::adopt(r, pid)) {
                 Some(p) => {
                     if let Some(port) = vm.run.as_ref().and_then(|r| r.agent_port) {
-                        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(vm.name.clone(), (port, None));
+                        lock(&AGENTS).get_or_insert_with(HashMap::new).insert(vm.name.clone(), (port, None));
                     }
-                    watch_for_halt(vm.name.clone(), self.dir(&vm.name).join("openvmm.log"), pid);
-                    VMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(vm.name.clone(), p);
+                    watch_for_halt(self, vm.name.clone(), self.dir(&vm.name).join("openvmm.log"), pid);
+                    lock(&VMS).get_or_insert_with(HashMap::new).insert(vm.name.clone(), p);
                     out.push(vm.name);
                 }
-                None => { vm.pid = None; vm.run = None; let _ = self.save(&vm); }
+                None => {
+                    vm.pid = None;
+                    vm.run = None;
+                    if let Err(e) = self.save(&vm) { crate::host::event(true, &format!("VM {}: clearing its pid: {e}", vm.name)); }
+                }
             }
         }
         out
@@ -686,14 +739,21 @@ impl Store {
 
     /// Stops every VM this daemon runs (daemon shutdown).
     pub fn stop_all(&self) {
-        let names: Vec<String> = VMS.lock().unwrap().get_or_insert_with(HashMap::new).keys().cloned().collect();
+        let names: Vec<String> = lock(&VMS).get_or_insert_with(HashMap::new).keys().cloned().collect();
         std::thread::scope(|sc| for n in names {
             sc.spawn(move || {
                 let clean = self.load(&n).is_ok_and(|vm| vm.settings.auto_stop_action == "shut_down")
                     && self.shutdown(&n, std::time::Duration::from_secs(30)).is_ok();
-                if !clean { let _ = self.stop(&n); }
+                if !clean { if let Err(e) = self.stop(&n) { crate::host::event(true, &format!("VM {n}: stop at daemon shutdown: {e}")); } }
             });
         });
+    }
+
+    /// start() under the VM's operation lock (callers outside a tool call: auto start).
+    pub fn start_locked(&self, name: &str, force: bool) -> Result<u32, String> {
+        let l = op_lock(name);
+        let _g = lock(&l);
+        self.start(name, force)
     }
 
     /// `force`: start even when the VM's memory plus the host reserve exceeds the free host RAM.
@@ -722,6 +782,10 @@ impl Store {
             }
         }
         vm.settings.ports_free()?;
+        if let Some(p) = vm.settings.vnc_port {
+            // the screen tools connect to this port: it must be OpenVMM's, not something else's
+            if std::net::TcpListener::bind(("127.0.0.1", p)).is_err() { return Err(format!("vnc_port {p} is already in use on 127.0.0.1")); }
+        }
         let mut args: Vec<String> = vec!["-p".into(), vm.cpus.to_string(), "-m".into(), format!("{}M", vm.memory_mb)];
         let mut agent_port = None;
         if let Some(k) = &vm.kernel {
@@ -747,7 +811,6 @@ impl Store {
         crate::host::rotate(&self.dir(name).join("openvmm.log"));
         args.extend(["--com1".into(), format!("file={}", self.serial_log(name).display())]);
         let (stdin_r, stdin_w) = std::io::pipe().map_err(|e| e.to_string())?;
-        let keep = inheritable(&stdin_w)?;
         let child = Command::new(&self.openvmm)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
@@ -756,9 +819,18 @@ impl Store {
             .stderr(fs::File::create(self.dir(name).join("openvmm.log")).map_err(|e| e.to_string())?)
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.openvmm.display()));
-        let stdin_handle = { use std::os::windows::io::AsRawHandle; keep.as_raw_handle() as u64 };
-        drop(keep); // OpenVMM has its own copy now (same handle value)
         let mut child = child?;
+        // OpenVMM gets its own write end of its stdin, duplicated straight into it after the spawn (not inherited,
+        // so no other process spawned at the same moment picks it up); its handle value is kept for adopt()
+        let stdin_handle = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+            let mut remote = std::ptr::null_mut();
+            // SAFETY: both process handles and the pipe handle are valid for the call; the duplicate lives in OpenVMM
+            let ok = unsafe { DuplicateHandle(windows_sys::Win32::System::Threading::GetCurrentProcess(), stdin_w.as_raw_handle() as _, child.as_raw_handle() as _, &mut remote, 0, 0, DUPLICATE_SAME_ACCESS) };
+            if ok == 0 { let e = std::io::Error::last_os_error(); let _ = child.kill(); return Err(format!("giving OpenVMM its console handle: {e}")); }
+            remote as u64
+        };
         // a bad configuration makes OpenVMM exit at once: report its reason instead of "started"
         for _ in 0..10 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -771,10 +843,10 @@ impl Store {
         let pid = child.id();
         let proc = { use std::os::windows::io::{FromRawHandle, IntoRawHandle}; Proc { h: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(child.into_raw_handle()) }, pid, stdin: Some(fs::File::from(std::os::windows::io::OwnedHandle::from(stdin_w))) } };
         vm.run = Some(RunState { created: proc.created(), stdin_handle, agent_port });
-        watch_for_halt(name.to_string(), self.dir(name).join("openvmm.log"), pid);
-        VMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), proc);
+        watch_for_halt(self, name.to_string(), self.dir(name).join("openvmm.log"), pid);
+        lock(&VMS).get_or_insert_with(HashMap::new).insert(name.to_string(), proc);
         if let Some(port) = agent_port {
-            AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), (port, None));
+            lock(&AGENTS).get_or_insert_with(HashMap::new).insert(name.to_string(), (port, None));
         }
         vm.pid = Some(pid);
         self.save(&vm)?;
@@ -783,16 +855,37 @@ impl Store {
 
     pub fn stop(&self, name: &str) -> Result<(), String> {
         let mut vm = self.load(name)?;
-        let child = VMS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
+        let child = lock(&VMS).get_or_insert_with(HashMap::new).remove(name);
         let Some(child) = child else { return Err(format!("{name} is not running")) };
         if !child.alive() { return Err(format!("{name} is not running")); }
-        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
-        PAUSED.lock().unwrap().retain(|n| n != name);
         child.kill();
         vm.pid = None;
         vm.run = None;
-        self.save(&vm)
+        self.save(&vm)?;
+        self.stopped(name);
+        Ok(())
     }
+
+    /// Bookkeeping once a VM's OpenVMM is gone (stop, shutdown, guest power-off): forget its agent channel and
+    /// pause state, clear its pid in vm.json, and delete vm_install_windows answer media once setup finished.
+    pub(crate) fn stopped(&self, name: &str) {
+        lock(&AGENTS).get_or_insert_with(HashMap::new).remove(name);
+        lock(&PAUSED).retain(|n| n != name);
+        if let Ok(mut vm) = self.load(name) {
+            let media = self.dir(name).join("install");
+            let done = media.exists() && fs::read(self.serial_log(name)).is_ok_and(|b| b.windows(17).any(|w| w == b"RHYPER-SETUP-DONE"));
+            let before = vm.settings.drives.len();
+            if done { vm.settings.drives.retain(|d| !Path::new(&d.path).starts_with(&media)); }
+            if vm.pid.is_some() || vm.run.is_some() || vm.settings.drives.len() != before {
+                vm.pid = None;
+                vm.run = None;
+                if let Err(e) = self.save(&vm) { crate::host::event(true, &format!("VM {name}: saving its state after it stopped: {e}")); }
+            }
+            // the media holds the setup passwords
+            if done && fs::remove_dir_all(&media).is_ok() { crate::host::event(false, &format!("VM {name}: deleted the install answer media")); }
+        }
+    }
+
 
 /// Clean guest shutdown through the agent (Hyper-V "Shut down"), waiting for the VM to power off.
     pub fn shutdown(&self, name: &str, timeout: std::time::Duration) -> Result<(), String> {
@@ -806,11 +899,8 @@ impl Store {
             if std::time::Instant::now() > end { return Err(format!("{name} did not power off; use vm_stop to turn it off")); }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).remove(name);
-        let mut vm = self.load(name)?;
-        vm.pid = None;
-        vm.run = None;
-        self.save(&vm)
+        self.stopped(name);
+        Ok(())
     }
 
 /// Checkpoints of a VM's disk (Hyper-V's standard checkpoints, without memory state).
@@ -890,10 +980,10 @@ impl Store {
         self.load(name)?;
         if !running(name) { return Err(format!("{name} is not running")); }
         if paused(name) == pause { return Err(format!("{name} is {}", if pause { "already paused" } else { "not paused" })); }
-        let mut g = VMS.lock().unwrap();
+        let mut g = lock(&VMS);
         let stdin = g.as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()).ok_or("VM console not available")?;
         writeln!(stdin, "{}", if pause { "pause" } else { "resume" }).and_then(|_| stdin.flush()).map_err(|e| e.to_string())?;
-        let mut p = PAUSED.lock().unwrap();
+        let mut p = lock(&PAUSED);
         if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
         Ok(())
     }
@@ -933,6 +1023,9 @@ impl Store {
                 }
             }
             if vm.settings.vnc_port.is_some() { vm.settings.vnc_port = Some(crate::agent::free_port()?); }
+            // the clone's guest holds the source's agent public key: without the key pair its agent would refuse us
+            let key = self.dir(name).join("agent.key");
+            if key.exists() { fs::copy(&key, dir.join("agent.key")).map_err(|e| format!("copying the agent key: {e}"))?; }
             self.create(vm)
         })();
         if r.is_err() { let _ = fs::remove_dir_all(&dir); }
@@ -942,7 +1035,14 @@ impl Store {
     pub fn delete(&self, name: &str) -> Result<(), String> {
         let vm = self.load(name)?;
         if running(&vm.name) { return Err(format!("{name} is running; stop it first")); }
-        fs::remove_dir_all(self.dir(name)).map_err(|e| e.to_string())
+        fs::remove_dir_all(self.dir(name)).map_err(|e| e.to_string())?;
+        // per-VM state kept in memory goes with it
+        lock(&IPS).get_or_insert_with(HashMap::new).remove(name);
+        lock(&CPU).get_or_insert_with(HashMap::new).remove(name);
+        lock(&PAUSED).retain(|n| n != name);
+        lock(&AGENT_OPS).get_or_insert_with(HashMap::new).remove(name);
+        crate::linux::forget_job(name);
+        Ok(())
     }
 
     /// Runs a shell command in the guest through the agent. Returns (exit code, stdout, stderr).
@@ -955,9 +1055,11 @@ impl Store {
         let vm = self.load(name)?;
         if !vm.agent { return Err(format!("{name} has no guest agent (create it with agent: true)")); }
         if !running(name) { return Err(format!("{name} is not running")); }
+        let ch = lock(&AGENT_OPS).get_or_insert_with(HashMap::new).entry(name.to_string()).or_default().clone();
+        let _turn = lock(&ch);
         // take the connection out so a long command does not block other VMs' calls
         let (port, conn) = {
-            let mut g = AGENTS.lock().unwrap();
+            let mut g = lock(&AGENTS);
             let e = g.get_or_insert_with(HashMap::new).get_mut(name).ok_or(format!("{name}: agent port unknown"))?;
             (e.0, e.1.take())
         };
@@ -972,33 +1074,60 @@ impl Store {
         let r = conn.call(op, sh, shell, timeout);
         // a refused op still leaves a working connection
         if r.as_ref().is_ok() || r.as_ref().is_err_and(|e| e.starts_with("guest agent: ")) {
-            if let Some(e) = AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(name) { e.1 = Some(conn); }
+            if let Some(e) = lock(&AGENTS).get_or_insert_with(HashMap::new).get_mut(name) { e.1 = Some(conn); }
         } // on error the connection is dropped and re-established next time
         r
     }
 
     /// Whether the VM's agent has answered on its current connection.
     pub fn agent_connected(name: &str) -> bool {
-        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).get(name).is_some_and(|e| e.1.is_some())
+        lock(&AGENTS).get_or_insert_with(HashMap::new).get(name).is_some_and(|e| e.1.is_some())
     }
 
     /// Whether the running instance has the agent channel wired (it was started with agent: true).
     pub fn agent_wired(name: &str) -> bool {
-        AGENTS.lock().unwrap().get_or_insert_with(HashMap::new).contains_key(name)
+        lock(&AGENTS).get_or_insert_with(HashMap::new).contains_key(name)
     }
 
     /// Last `lines` lines of the VM's serial console.
     pub fn serial(&self, name: &str, lines: usize) -> Result<String, String> {
         self.load(name)?;
-        let s = fs::read(self.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        Ok(tail_lines(&self.serial_log(name), lines))
+    }
+}
+
+/// The last `lines` lines of a file, reading only its end (serial logs grow to 10 MB).
+pub(crate) fn tail_lines(path: &Path, lines: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut want = (lines as u64 + 1) * 256;
+    loop {
+        let from = len.saturating_sub(want);
+        let mut b = Vec::new();
+        if f.seek(SeekFrom::Start(from)).is_err() || (&mut f).take(len - from).read_to_end(&mut b).is_err() { return String::new(); }
+        let s = String::from_utf8_lossy(&b);
         let all: Vec<&str> = s.lines().collect();
-        Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+        // the first line read may be cut: only use it when the read started at the beginning
+        if from == 0 || all.len() > lines { return all[all.len().saturating_sub(lines)..].join("\n"); }
+        want *= 4;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tail_reads_the_end() {
+        let f = std::env::temp_dir().join(format!("rhyper-tail-{}", std::process::id()));
+        let text: String = (0..5000).map(|i| format!("line {i}\n")).collect();
+        fs::write(&f, &text).unwrap();
+        assert_eq!(tail_lines(&f, 2), "line 4998\nline 4999");
+        assert_eq!(tail_lines(&f, 10_000).lines().count(), 5000);
+        assert_eq!(tail_lines(&f, 0), "");
+        let _ = fs::remove_file(f);
+        assert_eq!(tail_lines(Path::new("does-not-exist"), 3), "");
+    }
     #[test]
     fn reboot_is_not_halt() {
         let reboot = "INFO openvmm_entry::vm_controller:  guest halted reason=Reset\nINFO openvmm_entry::vm_controller:  resetting VM on guest power event\n";

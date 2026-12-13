@@ -18,9 +18,20 @@ pub mod vm;
 pub mod windows;
 pub mod winrole;
 pub mod service;
+pub mod ssh;
 pub mod wsl;
 
 use std::path::PathBuf;
+
+/// A Windows system program or DLL by full path (System32), never one found first on PATH or in the current folder.
+pub fn system32(file: &str) -> PathBuf {
+    windows_dir().join("System32").join(file)
+}
+
+/// %SystemRoot% (explorer.exe lives there).
+pub fn windows_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()))
+}
 
 /// `name` beside the running exe, where the installer puts rhyperd.exe, openvmm.exe and the guest agent.
 pub fn beside_exe(name: &str) -> Option<PathBuf> {

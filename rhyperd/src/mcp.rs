@@ -30,8 +30,9 @@ fn tools() -> Value {
         { "name": "node_list", "description": "List added nodes and whether each is reachable.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "node_remove", "description": "Forget a node.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "host_health", "description": "Daemon version and uptime, host CPU busy % since the previous host_health call, physical memory (total and available bytes; memory: total_mb, available_mb, commit_limit_mb, committed_mb), VMs running and stopped, Windows Hypervisor Platform availability, OpenVMM path, and whether the Hyper-V role is enabled.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "host_settings", "description": "Get the host settings, or change those given: reserve_mb (RAM kept for the host when starting VMs, default 2048), vm_dir (folder for new VMs; empty: RHYPER_HOME) and disk_dir (folder for relative disk_create paths). Returns the settings.",
-          "inputSchema": { "type": "object", "properties": { "reserve_mb": { "type": "integer", "minimum": 0 }, "vm_dir": { "type": "string", "description": "absolute path, or empty" }, "disk_dir": { "type": "string", "description": "absolute path, or empty" } } } },
+        { "name": "host_settings", "description": "Get the host settings, or change those given: reserve_mb (RAM kept for the host when starting VMs, default 2048), vm_dir (folder for new VMs; empty: RHYPER_HOME), disk_dir (folder for relative disk_create paths) and remote_roots (more folders whose files clients of remote nodes may use, e.g. an ISO library). Returns the settings.",
+          "inputSchema": { "type": "object", "properties": { "reserve_mb": { "type": "integer", "minimum": 0 }, "vm_dir": { "type": "string", "description": "absolute path, or empty" }, "disk_dir": { "type": "string", "description": "absolute path, or empty" },
+            "remote_roots": { "type": "array", "items": { "type": "string" }, "description": "Existing local folders; remote clients' file paths (disks, drives, ISOs, images, keys) must be in the VM store, vm_dir, disk_dir or one of these" } } } },
         { "name": "host_diagnostics", "description": "Write a support zip (daemon log, VM configs, switches, nodes; secrets left out or redacted) to the runtime dir and return its path.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "host_storage", "description": "Total and free bytes of the drives holding RHYPER_HOME and the vm_dir and disk_dir host settings.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "wsl_list", "description": "WSL distros on this machine: name, state, version and whether it is the default.", "inputSchema": { "type": "object", "properties": {} } },
@@ -190,7 +191,8 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 let p = d.join("disk.vhd").display().to_string();
                 if let Err(e) = crate::disk::convert(&from, &p, "vhd") { let _ = std::fs::remove_dir_all(&d); return Err(e); }
                 // the clone's guest holds the template's agent public key: keep the key pair
-                let _ = std::fs::copy(store.vm_dir(&src).join("agent.key"), d.join("agent.key"));
+                let key = store.vm_dir(&src).join("agent.key");
+                if key.exists() { if let Err(e) = std::fs::copy(&key, d.join("agent.key")) { let _ = std::fs::remove_dir_all(&d); return Err(format!("copying {src}'s agent key: {e}")); } }
                 vm.disk = Some(p);
                 return store.create(vm).map(|_| format!("created {n} from {src}")).inspect_err(|_| { let _ = std::fs::remove_dir_all(&d); });
             }
@@ -289,7 +291,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             let dir = store.vm_dir(&n);
             if a.get("open").and_then(Value::as_bool).unwrap_or(true) {
                 // a folder, never a file path (Explorer would run a file)
-                std::process::Command::new("explorer.exe").arg(&dir).spawn().map_err(|e| e.to_string())?;
+                std::process::Command::new(crate::windows_dir().join("explorer.exe")).arg(&dir).spawn().map_err(|e| e.to_string())?;
             }
             Ok(dir.display().to_string())
         }
@@ -347,7 +349,7 @@ pub fn as_user(tool: &str, args: &Value, daemon: impl FnOnce(&Value) -> Result<S
         return Some(daemon(&a).and_then(|dir| {
             // a folder, never a file path (Explorer would run a file)
             if !std::path::Path::new(&dir).is_dir() { return Err(format!("not a folder: {dir}")); }
-            std::process::Command::new("explorer.exe").arg(&dir).spawn().map_err(|e| e.to_string())?;
+            std::process::Command::new(crate::windows_dir().join("explorer.exe")).arg(&dir).spawn().map_err(|e| e.to_string())?;
             Ok(dir)
         }));
     }
@@ -371,19 +373,102 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             // node and WSL tools act on this machine only and are never forwarded or served remotely
             let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_") || tool == "vm_open_folder";
-            let result = match (local, args.get("node").and_then(Value::as_str)) {
+            let forwarded = local && args.get("node").is_some();
+            // per-VM operation locks, taken by the daemon that owns the VM
+            let locks: Vec<_> = if forwarded { vec![] } else { vm_locks(tool, &args).iter().map(|n| crate::vm::op_lock(n)).collect() };
+            let _held: Vec<_> = locks.iter().map(|l| crate::vm::lock(l)).collect();
+            let checked = check_keys(tool, &args).and_then(|_| if local { Ok(()) } else { remote_check(store, tool, &args) });
+            let result = if let Err(e) = checked { Err(e) } else { match (local, args.get("node").and_then(Value::as_str)) {
                 (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
                 (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
                 (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).or_else(|| crate::windows::call(store, tool, &args)).or_else(|| crate::winrole::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
                 (false, None) if local_only => Err(format!("{tool} is only available locally")),
                 (false, None) => crate::windows::call(store, tool, &args).or_else(|| crate::winrole::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
-            };
+            } };
             tool_result(result)
         }
         m => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {m}") } })),
     };
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// VM names a tool changes, sorted (locks are taken in this order): see vm::op_lock. vm_shutdown is left out,
+/// so vm_stop can always turn off a VM whose shutdown hangs; tools that only act inside the guest are left out too.
+fn vm_locks(tool: &str, a: &Value) -> Vec<String> {
+    const LOCKED: [&str; 12] = ["vm_create", "vm_start", "vm_stop", "vm_configure", "vm_checkpoint", "vm_delete", "vm_clone", "vm_pause", "vm_resume", "vm_agent_install", "vm_install_linux", "vm_install_windows"];
+    if !LOCKED.contains(&tool) { return vec![]; }
+    let mut v: Vec<String> = ["name", "new_name", "template"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str)).filter(|n| crate::vm::valid_name(n).is_ok()).map(str::to_string).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Argument names a tool takes, from its schema (built once).
+fn schema_keys(tool: &str) -> Option<&'static std::collections::HashSet<String>> {
+    static KEYS: std::sync::OnceLock<std::collections::HashMap<String, std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| tools().as_array().into_iter().flatten().map(|t| {
+        (t["name"].as_str().unwrap_or("").to_string(), t["inputSchema"]["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default())
+    }).collect()).get(tool)
+}
+
+/// Settings tools refuse argument names they do not know: a typo like "netwrok" must not report success.
+fn check_keys(tool: &str, a: &Value) -> Result<(), String> {
+    if !matches!(tool, "vm_create" | "vm_configure" | "host_settings") { return Ok(()); }
+    let (Some(known), Some(o)) = (schema_keys(tool), a.as_object()) else { return Ok(()) };
+    match o.keys().find(|k| !known.contains(*k)) {
+        Some(k) => Err(format!("{tool}: unknown argument {k:?}")),
+        None => Ok(()),
+    }
+}
+
+/// Path arguments a remote client may give.
+const PATH_KEYS: [&str; 11] = ["disk", "kernel", "initrd", "iso", "image", "path", "source", "dest", "parent", "crash_dump_path", "ssh_key"];
+
+/// Folders a remote client's file paths must be in: the VM store, the vm_dir and disk_dir host settings and the
+/// remote_roots host setting, as canonical paths.
+fn remote_roots(store: &Store) -> Vec<std::path::PathBuf> {
+    let s = crate::host::settings();
+    std::iter::once(store.root.display().to_string()).chain([s.vm_dir, s.disk_dir]).chain(s.remote_roots)
+        .filter(|r| !r.is_empty()).filter_map(|r| std::fs::canonicalize(r).ok()).collect()
+}
+
+/// A remote client's path: absolute, local (no UNC), and, with links resolved, inside an allowed root.
+pub(crate) fn remote_path_ok(p: &str, roots: &[std::path::PathBuf]) -> Result<(), String> {
+    let path = std::path::Path::new(p);
+    let unc = p.starts_with("\\\\") || p.starts_with("//");
+    if unc || !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err(format!("{p}: remote clients give absolute local paths (no UNC, no ..)"));
+    }
+    // a file that does not exist yet (disk_create, disk_convert dest): its folder must be inside a root
+    let canon = std::fs::canonicalize(path).or_else(|_| {
+        let parent = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+        std::fs::canonicalize(parent).map(|d| d.join(path.file_name().unwrap_or_default()))
+    }).map_err(|e| format!("{p}: {e}"))?;
+    if roots.iter().any(|r| canon.starts_with(r)) { Ok(()) } else {
+        Err(format!("{p} is outside the folders remote clients may use (the VM store, vm_dir, disk_dir and the host setting remote_roots on that node)"))
+    }
+}
+
+/// Limits for remote (TLS) clients: file paths stay inside the allowed folders, and SSH goes only to the VM's own
+/// port forwards. Everything else a remote client may do to VMs is unchanged.
+fn remote_check(store: &Store, tool: &str, a: &Value) -> Result<(), String> {
+    let roots = remote_roots(store);
+    let mut paths: Vec<String> = PATH_KEYS.iter().filter_map(|k| a.get(*k).and_then(Value::as_str)).filter(|p| !p.is_empty()).map(str::to_string).collect();
+    if tool == "disk_create" {
+        // relative disk_create paths go under disk_dir (see call)
+        let dd = crate::host::settings().disk_dir;
+        for p in paths.iter_mut() { if std::path::Path::new(p).is_relative() && !dd.is_empty() { *p = std::path::Path::new(&dd).join(&*p).display().to_string(); } }
+    }
+    paths.extend(a.get("drives").and_then(Value::as_array).into_iter().flatten().filter_map(|d| d["path"].as_str()).map(str::to_string));
+    for p in &paths { remote_path_ok(p, &roots)?; }
+    if let Some(port) = a.get("ssh_port").and_then(Value::as_u64) {
+        let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
+        let fwd = store.load(name)?.settings.port_forwards;
+        let ok = fwd.iter().any(|f| f.split('-').next().and_then(|h| h.rsplit(':').next()).and_then(|x| x.parse::<u64>().ok()) == Some(port));
+        if !ok { return Err(format!("ssh_port {port}: remote clients may only use a host port of {name}'s port_forwards")); }
+    }
+    Ok(())
 }
 
 /// `rhyperd mcp`: relays MCP stdio to the daemon, starting it if needed, so VMs outlive this process.

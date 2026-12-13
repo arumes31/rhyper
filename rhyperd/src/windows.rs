@@ -435,7 +435,7 @@ try {
 "#;
 
 fn ps(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
-    let mut c = std::process::Command::new("powershell.exe");
+    let mut c = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe"));
     c.args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000);
     for (k, v) in env { c.env(k, v); }
     let o = c.output().map_err(|e| format!("powershell: {e}"))?;
@@ -534,35 +534,11 @@ fn media_dir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("in
 
 /// Builds `<vm>\install\answers.iso` from the files; the folder gets an ACL for the current user only first.
 fn build_media(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<PathBuf, String> {
-    let src = dir.join("src");
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // a fresh DACL: this user only, nothing inherited or explicit from elsewhere
-    ps("$u = [Security.Principal.WindowsIdentity]::GetCurrent().User; $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetAccessRuleProtection($true, $false); \
-        $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))); \
-        $a.SetOwner($u); Set-Acl -LiteralPath $env:RHYPER_DIR -AclObject $a", &[("RHYPER_DIR", dir)])?;
-    std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
-    for (n, body) in files {
-        let p = src.join(n);
-        if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-        std::fs::write(p, body).map_err(|e| e.to_string())?;
-    }
+    crate::agent_media::private(dir)?;
     let iso = dir.join("answers.iso");
-    let r = ps(r#"
-$fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
-$fsi.FileSystemsToCreate = 3
-$fsi.VolumeName = 'RHYPER'
-$fsi.Root.AddTree($env:RHYPER_SRC, $false)
-Add-Type -TypeDefinition @'
-using System; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
-public static class RhyperIso { public static void Save(object o, string p) {
-  var s = (IStream)o; var b = new byte[65536]; IntPtr n = Marshal.AllocHGlobal(4);
-  try { using (var f = System.IO.File.Create(p)) { while (true) { s.Read(b, b.Length, n); int k = Marshal.ReadInt32(n); if (k <= 0) break; f.Write(b, 0, k); } } }
-  finally { Marshal.FreeHGlobal(n); } } }
-'@
-[RhyperIso]::Save($fsi.CreateResultImage().ImageStream, $env:RHYPER_OUT)
-"#, &[("RHYPER_SRC", &src), ("RHYPER_OUT", &iso)]);
-    let _ = std::fs::remove_dir_all(&src);
-    r.map(|_| iso)
+    crate::agent_media::build_iso(files, &iso, "RHYPER").map(|_| iso)
 }
 
 fn install(store: &Store, a: &Value) -> Result<String, String> {
@@ -617,30 +593,24 @@ fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
     if !crate::vm::running(name) { return Err(format!("{name} is not running")); }
     let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string).ok_or(format!("missing argument: {k}"));
     let (user, pw) = (s("user")?, s("password")?);
-    if !user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return Err("invalid user name".into()); }
-    let port = a.get("ssh_port").and_then(Value::as_u64).map(|p| p as u16)
-        .or_else(|| vm.settings.port_forwards.iter().find_map(|f| f.strip_prefix("tcp::")?.strip_suffix("-:22")?.parse().ok()))
+    if user.starts_with('-') || !user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return Err("invalid user name".into()); }
+    let port = match a.get("ssh_port").and_then(Value::as_u64) { Some(p) => Some(crate::ssh::port_arg(p)?), None => crate::ssh::forward_port(&vm.settings.port_forwards) }
         .ok_or("no ssh_port given and the VM has no tcp::<port>-:22 port forward")?;
     let mut o = opts(&json!({ "admin_user": user, "admin_password": "-", "apps": a.get("apps"), "features": a.get("features") }), "x")?;
     o.windows_updates = false;
     if o.apps.is_empty() && o.features.is_empty() { return Err("give apps or features".into()); }
     let script = setup_ps1(&o, "apps");
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = store.vm_dir(name).join("install-apps.log");
     let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     // a script on ssh's stdin stalls past a few KB on Server 2022's inbox OpenSSH: copy it over with scp, then run the file
     let local = store.vm_dir(name).join("install-apps.ps1");
     std::fs::write(&local, &script).map_err(|e| e.to_string())?;
-    let common = |c: &mut std::process::Command| { c.args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "ConnectTimeout=15"])
-        // ssh asks rhyperd itself for the password (see main): it is only in this child's environment
-        .env("SSH_ASKPASS", &exe).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", &pw).stdin(std::process::Stdio::null()).creation_flags(0x0800_0000); };
-    let mut scp = std::process::Command::new("scp");
-    common(&mut scp);
-    scp.args(["-P", &port.to_string()]).arg(&local).arg(format!("{user}@127.0.0.1:C:/rhyper/install-apps.ps1"))
+    let kh = crate::ssh::known_hosts(&store.vm_dir(name));
+    let mut scp = crate::ssh::command("scp", port, &kh, Some(&pw));
+    scp.stdin(std::process::Stdio::null()).arg("--").arg(&local).arg(format!("{user}@127.0.0.1:C:/rhyper/install-apps.ps1"))
         .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out.try_clone().map_err(|e| e.to_string())?);
-    let mut ssh = std::process::Command::new("ssh");
-    common(&mut ssh);
-    ssh.args(["-p", &port.to_string(), &format!("{user}@127.0.0.1"),
+    let mut ssh = crate::ssh::command("ssh", port, &kh, Some(&pw));
+    ssh.stdin(std::process::Stdio::null()).args(["--", &format!("{user}@127.0.0.1"),
         "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\rhyper\\install-apps.ps1"])
         .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
     std::thread::spawn(move || {

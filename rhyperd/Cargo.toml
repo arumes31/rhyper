@@ -15,3 +15,5 @@ rcgen = "0.13"
 ring = "0.17"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_HostComputeNetwork", "Win32_System_Com", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_EventLog", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Hypervisor", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
 sha-crypt = "0.5"
+subtle = "2.6"
+zeroize = "1"

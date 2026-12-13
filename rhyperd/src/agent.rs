@@ -11,13 +11,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub fn host_key() -> Result<SigningKey, String> {
     let path = crate::daemon::runtime_dir().join("host_key");
     if let Ok(b) = crate::secret::read(&path) {
-        let seed: [u8; 32] = b.try_into().map_err(|_| format!("{} is corrupt", path.display()))?;
+        let seed = zeroize::Zeroizing::new(<[u8; 32]>::try_from(b.as_slice()).map_err(|_| format!("{} is corrupt", path.display()))?);
         return Ok(SigningKey::from_bytes(&seed));
     }
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(crate::daemon::runtime_dir()).map_err(|e| e.to_string())?;
-    crate::secret::write(&path, &seed)?;
+    crate::secret::write(&path, &*seed)?;
     Ok(SigningKey::from_bytes(&seed))
 }
 
@@ -26,14 +26,14 @@ pub fn host_key() -> Result<SigningKey, String> {
 pub fn vm_key(vm_dir: &Path, create: bool) -> Result<SigningKey, String> {
     let path = vm_dir.join("agent.key");
     if let Ok(b) = crate::secret::read(&path) {
-        let seed: [u8; 32] = b.try_into().map_err(|_| format!("{} is corrupt", path.display()))?;
+        let seed = zeroize::Zeroizing::new(<[u8; 32]>::try_from(b.as_slice()).map_err(|_| format!("{} is corrupt", path.display()))?);
         return Ok(SigningKey::from_bytes(&seed));
     }
     if !create { return host_key(); }
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| e.to_string())?;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(vm_dir).map_err(|e| e.to_string())?;
-    crate::secret::write(&path, &seed)?;
+    crate::secret::write(&path, &*seed)?;
     Ok(SigningKey::from_bytes(&seed))
 }
 

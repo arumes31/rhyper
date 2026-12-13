@@ -11,10 +11,13 @@ use std::time::Duration;
 static JOBS: Mutex<Option<HashMap<String, (bool, String)>>> = Mutex::new(None);
 
 /// Whether a background install of `name` is running.
-pub(crate) fn busy(name: &str) -> bool { JOBS.lock().unwrap().as_ref().and_then(|j| j.get(name)).is_some_and(|(done, _)| !done) }
+pub(crate) fn busy(name: &str) -> bool { crate::vm::lock(&JOBS).as_ref().and_then(|j| j.get(name)).is_some_and(|(done, _)| !done) }
+
+/// Drops a VM's install job (vm_delete).
+pub(crate) fn forget_job(name: &str) { crate::vm::lock(&JOBS).get_or_insert_with(HashMap::new).remove(name); }
 
 pub(crate) fn job(name: &str, done: bool, msg: impl Into<String>) {
-    JOBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), (done, msg.into()));
+    crate::vm::lock(&JOBS).get_or_insert_with(HashMap::new).insert(name.to_string(), (done, msg.into()));
 }
 
 /// "a.b.c.d/len" -> (address, prefix length).
@@ -94,7 +97,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let image = s("image").ok_or("missing argument: image (a cloud image, e.g. noble-server-cloudimg-amd64.img)")?.to_string();
     if !std::path::Path::new(&image).is_file() { return Err(format!("file not found: {image}")); }
     if store.exists(&name) { return Err(format!("VM {name} already exists")); }
-    if JOBS.lock().unwrap().as_ref().and_then(|j| j.get(&name)).is_some_and(|(done, _)| !done) { return Err(format!("{name} is being installed")); }
+    if crate::vm::lock(&JOBS).as_ref().and_then(|j| j.get(&name)).is_some_and(|(done, _)| !done) { return Err(format!("{name} is being installed")); }
     let gb = a.get("disk_gb").and_then(Value::as_u64).unwrap_or(20);
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
     if settings.mac.is_empty() && !settings.switch.is_empty() { settings.mac = random_mac(); }
@@ -116,8 +119,17 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let (store, mut a) = (Store { root: store.root.clone(), openvmm: store.openvmm.clone() }, a.clone());
     if let Some(o) = a.as_object_mut() { o.remove("password"); }
     let vm_name = name.clone();
-    job(&name, false, "copying the image");
+    {
+        // check and claim in one step: two calls for one name must not both start copying
+        let mut j = crate::vm::lock(&JOBS);
+        let j = j.get_or_insert_with(HashMap::new);
+        if j.get(&name).is_some_and(|(done, _)| !done) { return Err(format!("{name} is being installed")); }
+        j.insert(name.clone(), (false, "copying the image".into()));
+    }
+    // the VM's operation lock is held until the VM exists: the caller holds it now, this thread takes it next
+    let op = crate::vm::op_lock(&name);
     std::thread::spawn(move || {
+        let _op = crate::vm::lock(&op);
         let r = (|| -> Result<String, String> {
             let dir = store.vm_dir(&name);
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -133,6 +145,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
             let files = seed(&a, &name, &vm.settings.mac, pw_hash, crate::agent_media::files(&store, &name, "linux")?)?;
             let iso = dir.join("seed.iso");
             crate::agent_media::build_iso(&files, &iso, "cidata")?;
+            crate::agent_media::private(&iso)?; // the password hash
             let mut vm = store.load(&name)?;
             vm.settings.drives.push(Drive { path: iso.display().to_string(), dvd: true, read_only: true, ..Default::default() });
             store.save(&vm)?;
@@ -155,14 +168,14 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
 
 /// A vm_install_linux VM: a job for it in this daemon, or its cloud-init seed.
 pub fn is_install(store: &Store, name: &str) -> bool {
-    JOBS.lock().unwrap().as_ref().is_some_and(|j| j.contains_key(name)) || store.vm_dir(name).join("seed.iso").exists()
+    crate::vm::lock(&JOBS).as_ref().is_some_and(|j| j.contains_key(name)) || store.vm_dir(name).join("seed.iso").exists()
         // an ISO install keeps no seed afterwards: its notes say where it came from
         || store.load(name).is_ok_and(|vm| vm.settings.notes.ends_with("(vm_install_linux)"))
 }
 
 /// vm_install_status (Linux side): the background step, then whether the agent answers and what cloud-init says.
 pub fn status(store: &Store, name: &str) -> Result<String, String> {
-    let j = JOBS.lock().unwrap().as_ref().and_then(|j| j.get(name).cloned());
+    let j = crate::vm::lock(&JOBS).as_ref().and_then(|j| j.get(name).cloned());
     if let Some((false, m)) = &j { return Ok(json!({ "phase": "installing", "detail": m }).to_string()); }
     // an ISO install that failed leaves the installer running: say so, not "booting"
     if let Some((true, m)) = &j { if m.starts_with("failed") && store.vm_dir(name).join("seed.iso").exists() { return Ok(json!({ "phase": "failed", "detail": m }).to_string()); } }

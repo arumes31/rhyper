@@ -1,14 +1,10 @@
 fn main() {
-    // OpenSSH asks for the vm_agent_install SSH password through SSH_ASKPASS = this program
-    if let (Ok(p), Some(a)) = (std::env::var("RHYPER_ASKPASS"), std::env::args().nth(1)) {
-        if a != "serve" && a != "mcp" { println!("{p}"); return; }
-    }
     match std::env::args().nth(1).as_deref() {
         Some("serve") => {
             // --listen ADDR (or RHYPER_LISTEN): accept other rhyper nodes' clients over TLS
             let a: Vec<String> = std::env::args().collect();
             let listen = a.iter().position(|x| x == "--listen").and_then(|i| a.get(i + 1).cloned()).or_else(|| std::env::var("RHYPER_LISTEN").ok());
-            if let Some(l) = &listen { std::env::set_var("RHYPER_LISTEN", l); }
+            if a.iter().any(|x| x == "--listen") && listen.as_deref().is_none_or(|l| l.starts_with('-')) { eprintln!("usage: rhyperd serve [--listen ADDR]"); std::process::exit(2) }
             rhyperd::daemon::serve(rhyperd::store_from_env(), listen)
         }
         Some("mcp") => rhyperd::mcp::relay(),
@@ -22,7 +18,8 @@ fn main() {
                 _ => { eprintln!("usage: rhyperd migrate-runtime FROM TO"); std::process::exit(2) }
             }
         }
-        // ssh runs rhyperd as SSH_ASKPASS for vm_exec over SSH: print the password it was given
+        // ssh runs rhyperd as SSH_ASKPASS (its argument is the prompt): print the password it was given. Only
+        // when no subcommand matched, so an inherited RHYPER_ASKPASS never shadows serve, service or migrate-runtime
         _ if std::env::var_os("RHYPER_ASKPASS").is_some() => println!("{}", std::env::var("RHYPER_ASKPASS").unwrap_or_default()),
         _ => {
             eprintln!("usage: rhyperd serve [--listen ADDR] | rhyperd mcp | rhyperd service | rhyperd migrate-runtime FROM TO");

@@ -32,12 +32,21 @@ pub fn files(store: &Store, name: &str, os: &str) -> Result<Vec<(String, Vec<u8>
 
 fn ps(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
-    let mut c = Command::new("powershell.exe");
+    let mut c = Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe"));
     c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]).creation_flags(CREATE_NO_WINDOW);
     for (k, v) in env { c.env(k, v); }
     let o = c.output().map_err(|e| format!("powershell: {e}"))?;
     if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().to_string()); }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Gives a file or folder an ACL for the current user (the daemon's) only: nothing inherited, owner this user.
+/// For install media that holds password hashes, keys or passwords.
+pub fn private(path: &Path) -> Result<(), String> {
+    ps("$u = [Security.Principal.WindowsIdentity]::GetCurrent().User; $p = $env:RHYPER_PRIVATE; $dir = (Get-Item -LiteralPath $p).PSIsContainer; \
+        $a = if ($dir) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }; $a.SetAccessRuleProtection($true, $false); \
+        $r = if ($dir) { New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow') } else { New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'Allow') }; \
+        $a.AddAccessRule($r); $a.SetOwner($u); Set-Acl -LiteralPath $p -AclObject $a", &[("RHYPER_PRIVATE", path)]).map(|_| ())
 }
 
 /// An ISO 9660 + Joliet image of the files with volume name `label`, built with Windows' IMAPI2FS.
@@ -46,7 +55,11 @@ pub fn build_iso(files: &[(String, Vec<u8>)], out: &Path, label: &str) -> Result
     let src = out.with_extension("src");
     let _ = std::fs::remove_dir_all(&src);
     std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
-    for (n, b) in files { std::fs::write(src.join(n), b).map_err(|e| e.to_string())?; }
+    for (n, b) in files {
+        let p = src.join(n);
+        if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+        std::fs::write(p, b).map_err(|e| e.to_string())?;
+    }
     let _ = std::fs::remove_file(out);
     let r = ps(r#"
 $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
@@ -96,10 +109,10 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
             if !running { return Err(format!("{name} is not running: start it, then install over SSH")); }
             let user = s("ssh_user").ok_or("ssh needs ssh_user")?;
             let port = match a.get("ssh_port").and_then(Value::as_u64) {
-                Some(p) => p as u16,
-                None => ssh_forward(&vm.settings.port_forwards).ok_or("give ssh_port, or add a port forward to guest port 22 (port_forwards tcp::2222-:22)")?,
+                Some(p) => crate::ssh::port_arg(p)?,
+                None => crate::ssh::forward_port(&vm.settings.port_forwards).ok_or("give ssh_port, or add a port forward to guest port 22 (port_forwards tcp::2222-:22)")?,
             };
-            ssh_install(os, user, port, s("ssh_password"), s("ssh_key"), &files)?;
+            ssh_install(os, user, port, s("ssh_password"), s("ssh_key"), &files, &crate::ssh::known_hosts(&store.vm_dir(name)))?;
             if !vm.agent { vm.agent = true; store.save(&vm)?; }
             if !Store::agent_wired(name) {
                 format!("installed the agent over SSH and set agent: true. Restart {name} (vm_shutdown or vm_stop, then vm_start) so COM2 carries the agent channel")
@@ -115,31 +128,11 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     Ok(msg)
 }
 
-/// The host port of a forward to guest port 22, as in "tcp::2222-:22".
-fn ssh_forward(forwards: &[String]) -> Option<u16> {
-    forwards.iter().find_map(|f| {
-        let (host, guest) = f.strip_prefix("tcp:")?.split_once('-')?;
-        if guest.rsplit(':').next()? != "22" { return None; }
-        host.rsplit(':').next()?.parse().ok()
-    })
-}
-
-/// ssh/scp to 127.0.0.1:port. A password goes to OpenSSH through SSH_ASKPASS (rhyperd answers it, see main.rs),
-/// never on a command line.
+/// ssh/scp to 127.0.0.1:port with a password or a key file.
 fn ssh(prog: &str, port: u16, password: Option<&str>, key: Option<&str>, known_hosts: &Path) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut c = Command::new(prog);
-    c.args([if prog == "scp" { "-P" } else { "-p" }, &port.to_string()]);
-    // shortcut: the host key is not checked; the connection is to this machine's NAT forward. Pin it to harden.
-    c.args(["-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR"]);
-    // a throwaway known_hosts (not NUL: some OpenSSH builds on Windows create a file by that name)
-    c.arg("-o").arg(format!("UserKnownHostsFile={}", known_hosts.display()));
+    let mut c = crate::ssh::command(prog, port, known_hosts, password);
     if let Some(k) = key { c.args(["-i", k, "-o", "IdentitiesOnly=yes"]); }
-    match password {
-        Some(p) => { c.env("SSH_ASKPASS", std::env::current_exe().unwrap_or_default()).env("SSH_ASKPASS_REQUIRE", "force").env("RHYPER_ASKPASS", p); }
-        None => { c.args(["-o", "BatchMode=yes"]); }
-    }
-    c.creation_flags(CREATE_NO_WINDOW).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
     c
 }
 
@@ -154,26 +147,26 @@ fn run(mut c: Command, stdin: Option<&str>) -> Result<String, String> {
     Ok(out)
 }
 
-fn ssh_install(os: &str, user: &str, port: u16, password: Option<&str>, key: Option<&str>, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+fn ssh_install(os: &str, user: &str, port: u16, password: Option<&str>, key: Option<&str>, files: &[(String, Vec<u8>)], kh: &Path) -> Result<(), String> {
     if password.is_none() && key.is_none() { return Err("ssh needs ssh_password or ssh_key".into()); }
-    if user.starts_with('-') || user.contains(['@', ' ', '"', '\'']) { return Err("bad ssh_user".into()); }
+    crate::ssh::check_user(user)?;
+    if user.contains('@') { return Err("bad ssh_user".into()); }
     let dir = std::env::temp_dir().join(format!("rhyper-agent-{}-{port}", std::process::id())).join("rhyper-agent");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = (|| {
         for (n, b) in files { std::fs::write(dir.join(n), b).map_err(|e| e.to_string())?; }
         let target = format!("{user}@127.0.0.1");
-        let kh = dir.parent().unwrap().join("known_hosts");
-        let mut c = ssh("scp", port, password, key, &kh);
-        c.arg("-r").arg(&dir).arg(format!("{target}:"));
+        let mut c = ssh("scp", port, password, key, kh);
+        c.arg("-r").arg("--").arg(&dir).arg(format!("{target}:"));
         run(c, None).map_err(|e| format!("copying the agent: {e}"))?;
-        let mut c = ssh("ssh", port, password, key, &kh);
-        c.arg(&target);
+        let mut c = ssh("ssh", port, password, key, kh);
+        c.arg("--").arg(&target);
         if os == "windows" {
             // OpenSSH on Windows runs an administrator's session elevated
             c.arg("powershell -NoProfile -ExecutionPolicy Bypass -File rhyper-agent/install.ps1");
             let r = run(c, None).map_err(|e| format!("install.ps1: {e}"));
-            let mut c = ssh("ssh", port, password, key, &kh);
-            c.arg(&target).arg("powershell -NoProfile -Command Remove-Item -Recurse -Force rhyper-agent");
+            let mut c = ssh("ssh", port, password, key, kh);
+            c.arg("--").arg(&target).arg("powershell -NoProfile -Command Remove-Item -Recurse -Force rhyper-agent");
             let _ = run(c, None);
             r.map(|_| ())
         } else {
@@ -194,8 +187,6 @@ mod tests {
 
     #[test]
     fn media_files_and_forward() {
-        assert_eq!(ssh_forward(&["udp::53-:53".into(), "tcp:127.0.0.1:2222-:22".into()]), Some(2222));
-        assert_eq!(ssh_forward(&["tcp::8080-:80".into()]), None);
         assert!(INSTALL_PS1.contains("New-Service -Name rhyper-agent -DisplayName 'rhyper Guest Agent'") && INSTALL_PS1.contains("-StartupType Automatic"));
         assert!(INSTALL_SH.contains("/etc/rhyper/agent.pub") && UNIT.contains("/etc/rhyper/agent.pub") && !INSTALL_SH.contains('\r'));
     }

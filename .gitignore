@@ -4,3 +4,4 @@ ui/src-tauri/gen/schemas/
 .claude/worktrees/
 target-int/
 __pycache__/
+target-*/

@@ -372,6 +372,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         store.create(vm)?;
         let files = seed_files(d, &o, crate::agent_media::files(store, &name, "linux")?);
         crate::agent_media::build_iso(&files, &seed, match d { Distro::Ubuntu => "cidata", Distro::Fedora | Distro::Rocky => "OEMDRV", _ => "RHYPERSEED" })?;
+        crate::agent_media::private(&seed)?; // the password hash
         if !start { return Ok(format!("created {name}; it installs when vm_install_linux starts it (start: true)")); }
         store.start(&name, force)?;
         Ok(String::new())
