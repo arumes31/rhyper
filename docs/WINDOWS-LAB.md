@@ -85,6 +85,16 @@ Measured on this lab (Server 2022 unless noted), from the `catalog` and `check` 
 Rough timings on this host: an unattended Server install to the agent about 12 min, AD forest 6 min,
 second DC 8 min, the whole lab about 3 h. The OpenSSH capability and the winget bootstrap dominate app installs.
 
+## Windows 11 (`win11-test`)
+
+Windows 11 Enterprise Evaluation 26H2 (build 26300.10251 after updates), 8192 MB, 4 vCPUs, TPM and Secure Boot,
+`rhadmin` (admin) and `user1` (not admin). Installed and checked from the registry: Tailscale, FortiClient VPN,
+7-Zip, Docker Desktop, Adobe Acrobat Reader, Notepad++, VS Code, the VC++ 2005-2022 redistributables, Claude Code
+and the Codex CLI; TelnetClient, Hyper-V, WSL and VirtualMachinePlatform enabled; all Windows updates. Hyper-V's
+services run and `Get-VMHost` answers, but `Start-VM` fails ("one of the Hyper-V components is not running": no
+virtualization extensions in the guest), and Docker Desktop starts and stops at "WSL not installed" for the same
+reason (WSL 2 needs the hypervisor).
+
 ## Pitfalls met on the way
 
 - `vm_install_windows` used to turn on `nested_virt` for Hyper-V, WSL and Docker Desktop. OpenVMM on WHP refuses
@@ -94,6 +104,12 @@ second DC 8 min, the whole lab about 3 h. The OpenSSH capability and the winget 
   then Microsoft's Win32-OpenSSH MSI (signature checked) is installed. `Repair-WinGetPackageManager` spun for over
   an hour on Server 2022; the winget bootstrap is bounded to 10 minutes, then apps install from their winget-pkgs
   manifest. When winget itself fails an app (Tailscale on Windows 11 26H2: `-1978335138`), the manifest is tried.
+- First-boot winget installs on Windows 11 26H2 failed with `-1978335138` while the same installs over SSH
+  later worked; the manifest fallback covers it. FortiClient's online installer starts its payload without
+  `/quiet` and waits on a dialog: setup now runs the downloaded payload quietly. The Codex installer asks y/N on a
+  console unless `CODEX_NON_INTERACTIVE` is set.
+- A script piped to ssh's stdin stalls past a few KB on Server 2022's inbox OpenSSH: `vm_install_apps` copies it
+  with `scp` and runs it with `-File`.
 - `vm_install_apps` fed its script to `powershell -Command -`, which runs stdin line by line and breaks multi-line
   `try`/`catch`; it now reads stdin whole. It also skipped apps already marked done by the first-boot setup.
 - MCP tools run in the daemon: a new build needs a daemon restart (VMs are adopted).
