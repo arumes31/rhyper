@@ -7,3 +7,11 @@ __pycache__/
 target-*/
 target-audit/
 target-linux/
+# local logs, secrets and editor files
+*.log
+.env
+*.pem
+*.pfx
+.vscode/
+.idea/
+Thumbs.db
