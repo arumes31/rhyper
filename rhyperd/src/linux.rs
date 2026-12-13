@@ -170,7 +170,7 @@ pub fn status(store: &Store, name: &str) -> Result<String, String> {
         store.load(name)?;
         return Ok(json!({ "phase": "stopped", "detail": j.map(|x| x.1) }).to_string());
     }
-    match store.exec(name, "cloud-init status 2>/dev/null | sed -n 's/^status: //p'; hostname; hostname -I", Duration::from_secs(10)) {
+    match store.exec(name, "echo \"$(cloud-init status 2>/dev/null | sed -n 's/^status: //p')\"; hostname; hostname -I 2>/dev/null || hostname -i", Duration::from_secs(10)) {
         Err(e) => Ok(json!({ "phase": "booting", "detail": format!("the agent does not answer yet ({e})") }).to_string()),
         Ok((_, out, _)) => {
             let l: Vec<&str> = out.lines().collect();
