@@ -531,8 +531,11 @@ impl Store {
         let st = &vm.settings;
         let linux = vm.kernel.is_some();
         let bios = st.firmware == "bios";
+        let nested = st.nested_virt;
+        if nested && (bios || linux) { return Err("nested_virt needs UEFI firmware: OpenVMM on WHP has no VMBus with it, so disks go on PCIe NVMe".into()); }
         let mut a: Vec<String> = Vec::new();
         let mut push = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
+        if nested { push(&["--no-vmbus", "--pcie-root-complex", "rc0"]); }
         // every SCSI/IDE drive: (path, dvd, read_only); the boot disk first. NVMe drives go separately.
         let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, false))
             .chain(st.drives.iter().filter(|d| d.bus != "nvme").map(|d| (d.path.clone(), d.dvd, d.read_only))).collect();
@@ -566,11 +569,18 @@ impl Store {
                 if !st.secure_boot_template.is_empty() { push(&["--secure-boot-template", &st.secure_boot_template]); }
                 if st.tpm { push(&["--tpm"]); }
             }
-            if !drives.is_empty() {
+            if nested {
+                // OpenVMM on WHP has no VMBus with nested virtualization (the hypervisor refuses the hypercall exit that
+                // HvPostMessage needs), so every drive goes on emulated PCIe NVMe, one root port each, and the NIC is virtio-net
+                for (i, (p, dvd, ro)) in drives.iter().map(|(p, d, r)| (p.clone(), *d, *r)).chain(st.drives.iter().filter(|d| d.bus == "nvme").map(|d| (d.path.clone(), false, d.read_only))).enumerate() {
+                    push(&["--pcie-root-port", &format!("rc0:rp{i}")]);
+                    push(&["--nvme", &format!("file:{p}{},pcie_port=rp{i}", if dvd || ro { ",ro" } else { "" })]);
+                }
+            } else if !drives.is_empty() {
                 push(&["--vmbus-scsi", "id=scsi0"]);
                 for (p, dvd, ro) in &drives { push(&["--disk", &format!("file:{p}{},on=scsi0", flags(*dvd, *ro))]); }
             }
-            for n in &nvme { push(&["--nvme", n]); }
+            if !nested { for n in &nvme { push(&["--nvme", n]); } }
         }
         let smbios: Vec<String> = [("manufacturer", &st.smbios_manufacturer), ("product", &st.smbios_product), ("serial", &st.smbios_serial), ("uuid", &st.smbios_uuid)]
             .iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!(",{k}={v}")).collect();
@@ -581,7 +591,8 @@ impl Store {
         if !st.switch.is_empty() {
             let sw = crate::switch::get(&st.switch)?;
             let mac = if st.mac.is_empty() { String::new() } else { format!("mac={}:", st.mac) };
-            push(&["--net", &format!("{mac}dio:{}", sw.id)]);
+            if nested { push(&["--pcie-root-port", "rc0:rpsw", "--virtio-net", &format!("pcie_port=rpsw:{mac}dio:{}", sw.id)]); }
+            else { push(&["--net", &format!("{mac}dio:{}", sw.id)]); }
         }
         if st.network {
             let mut net = String::new();
@@ -591,11 +602,12 @@ impl Store {
                 net.push(':');
                 net.push_str(&st.port_forwards.iter().map(|f| format!("hostfwd={f}")).collect::<Vec<_>>().join(","));
             }
-            push(&["--net", &net]);
+            if nested { push(&["--pcie-root-port", "rc0:rpnat", "--virtio-net", &format!("pcie_port=rpnat:{net}")]); } else { push(&["--net", &net]); }
         }
         // VMBus devices on a Linux direct-boot VM need the Hyper-V enlightenments
         if linux && (!drives.is_empty() || !nvme.is_empty() || st.network || !st.switch.is_empty()) { push(&["--hv"]); }
-        if let Some(port) = st.vnc_port { push(&["--gfx", "--vnc-port", &port.to_string()]); }
+        // the synthetic video and input devices are VMBus devices
+        if let Some(port) = st.vnc_port.filter(|_| !nested) { push(&["--gfx", "--vnc-port", &port.to_string()]); }
         if st.nested_virt { push(&["--nested-virt"]); }
         if st.on_guest_reset == "halt" { push(&["--guest-reset-action", "halt"]); }
         if !st.smt.is_empty() { push(&["--smt", &st.smt]); }
@@ -1128,6 +1140,21 @@ fn no_comma(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_uses_pcie_not_vmbus() {
+        let store = Store { root: std::env::temp_dir(), openvmm: PathBuf::from(r"C:\x\target\debug\openvmm.exe") };
+        let mut st = Settings { nested_virt: true, network: true, ..Default::default() };
+        st.drives.push(Drive { path: "seed.iso".into(), dvd: true, read_only: true, ..Default::default() });
+        let vm = VmConfig { name: "n".into(), cpus: 1, memory_mb: 512, kernel: None, initrd: None, cmdline: String::new(),
+            disk: Some("disk.img".into()), pid: None, run: None, agent: true, settings: st };
+        let a = store.settings_args(&vm).unwrap().join(" ");
+        assert!(a.contains("--no-vmbus --pcie-root-complex rc0") && !a.contains("vmbus-scsi") && !a.contains("--gfx"), "{a}");
+        assert!(a.contains("--nvme file:disk.img,pcie_port=rp0") && a.contains("--nvme file:seed.iso,ro,pcie_port=rp1"), "{a}");
+        assert!(a.contains("--virtio-net pcie_port=rpnat:consomme") && !a.contains("--net "), "{a}");
+        let mut bios = vm.clone();
+        bios.settings.firmware = "bios".into();
+        assert!(store.settings_args(&bios).is_err());
+    }
     #[test]
     fn tail_reads_the_end() {
         let f = std::env::temp_dir().join(format!("rhyper-tail-{}", std::process::id()));

@@ -43,8 +43,9 @@ fn seed(a: &Value, name: &str, mac: &str, pw_hash: Option<String>, agent: Vec<(S
         if k.contains(['\n', '\r']) || !k.starts_with("ssh-") && !k.starts_with("ecdsa-") { return Err("ssh_key: one OpenSSH public key line".into()); }
         u["ssh_authorized_keys"] = json!([k]);
     }
-    // the seed DVD holds install.sh, the agent and the VM's public key; find it among the CD drives
-    let install = "mkdir -p /run/rhyper-seed; for d in /dev/sr*; do mount -o ro $d /run/rhyper-seed 2>/dev/null || continue; \
+    // the seed DVD holds install.sh, the agent and the VM's public key; find it among the CD drives, or by its label
+    // when it is an NVMe namespace (nested_virt VMs have no VMBus SCSI DVD)
+    let install = "mkdir -p /run/rhyper-seed; for d in /dev/sr* /dev/disk/by-label/cidata; do mount -o ro $d /run/rhyper-seed 2>/dev/null || continue; \
         if [ -f /run/rhyper-seed/install.sh ]; then sh /run/rhyper-seed/install.sh; umount /run/rhyper-seed; break; fi; umount /run/rhyper-seed; done";
     let user_data = json!({ "hostname": host, "users": [u], "ssh_pwauth": pw_hash.is_some(), "runcmd": [["sh", "-c", install]] });
     let nic = mac.replace('-', ":").to_lowercase();

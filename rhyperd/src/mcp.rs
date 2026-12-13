@@ -51,7 +51,7 @@ fn settings_schema(name: &Value) -> Value {
         "cpus": { "type": "integer", "minimum": 1, "maximum": 64 }, "memory_mb": { "type": "integer", "minimum": 128 },
         "firmware": { "type": "string", "enum": ["uefi", "bios"], "description": "uefi = Generation 2, bios = Generation 1 (disk-booted VMs)" },
         "secure_boot": b, "secure_boot_template": { "type": "string", "enum": ["windows", "uefi-ca"] }, "tpm": b,
-        "nested_virt": { "type": "boolean", "description": "Expose virtualization extensions to the guest" },
+        "nested_virt": { "type": "boolean", "description": "Expose virtualization extensions to the guest (KVM, Docker-in-VM tooling). OpenVMM on WHP has no VMBus then, so the VM gets PCIe NVMe disks and a virtio-net NIC instead, and no VNC; UEFI firmware only (not bios or direct kernel boot)" },
         "drives": { "type": "array", "description": "More drives: hard disks or DVD drives (ISO files)", "items": { "type": "object", "required": ["path"], "properties": { "path": s, "dvd": b, "read_only": b, "bus": { "type": "string", "enum": ["scsi", "nvme"], "description": "nvme: an NVMe disk (UEFI and Linux VMs, not DVDs)" } } } },
         "network": { "type": "boolean", "description": "Network adapter on rhyper's per-VM NAT (with port_forwards)" },
         "switch": { "type": "string", "description": "Network adapter on this virtual switch (switch_create); empty = none" },

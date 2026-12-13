@@ -80,7 +80,9 @@ Measured on this lab (Server 2022 unless noted), from the `catalog` and `check` 
 | WSUS | works | WSUS 10.0.20348.143 on 8530 (no sync run: it downloads tens of GB) |
 | Failover Clustering | works, no storage | `lab-clu` (.111), both nodes Up; no shared disks (rhyper has no shared VHDX / iSCSI target in the lab) |
 | Windows Admin Center | works | service running, gateway answers HTTPS (403 to an unauthenticated curl) |
-| Nested Hyper-V, WSL 2, Docker Desktop, Sandbox | does not run | the features install, but OpenVMM on WHP cannot give a VMBus guest virtualization extensions (`synic ports are not supported with nested virtualization on Windows`) |
+| Nested Hyper-V, WSL 2, Docker Desktop, Sandbox | does not run | WHP refuses the hypercall exit OpenVMM needs for VMBus messages on a nested partition (`set up partition`: invalid parameter), so `nested_virt` VMs run without VMBus (PCIe NVMe, virtio-net, no VNC) and Windows has no inbox driver for that NIC |
+| Docker Engine, Windows containers (Server 2022) | works | `docker-ce` app + `containers` feature; `docker run --rm --isolation=process mcr.microsoft.com/windows/nanoserver:ltsc2022 cmd /c ver`: `Microsoft Windows [Version 10.0.20348.6019]` |
+| Linux containers from a Windows guest | works | `DOCKER_HOST=ssh://` to a Linux Docker VM (its SSH port forwarded, reached at the host's LAN address): `docker run --rm alpine uname -sm`: `Linux x86_64` |
 
 Rough timings on this host: an unattended Server install to the agent about 12 min, AD forest 6 min,
 second DC 8 min, the whole lab about 3 h. The OpenSSH capability and the winget bootstrap dominate app installs.

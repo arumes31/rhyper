@@ -26,7 +26,7 @@ pub fn tools() -> Value {
             "domain": { "type": "object", "description": "optional unattended domain join (needs a reachable domain controller)", "required": ["name", "join_user", "join_password"], "properties": { "name": s, "join_user": s, "join_password": s, "ou": s } },
             "domain_users": { "type": "array", "items": s, "description": "DOMAIN\\user accounts added to local Administrators" },
             "apps": { "type": "array", "items": s, "description": "catalog names (windows_catalog) or winget package ids" },
-            "nested_virt": { "type": "boolean", "default": false, "description": "expose virtualization extensions. OpenVMM on WHP cannot combine it with VMBus (synic), which the network and disks need, so such a VM does not start; Hyper-V, WSL 2, Sandbox and Docker Desktop install but do not run without it" },
+            "nested_virt": { "type": "boolean", "default": false, "description": "expose virtualization extensions. OpenVMM on WHP has no VMBus with it, so disks go on PCIe NVMe, the NIC is virtio-net (Windows has no inbox driver: no network until virtio-win is installed) and there is no VNC; untested for Windows installs. For Docker without it: the docker-ce app (Windows containers, process isolation) and DOCKER_HOST=ssh:// to a Linux Docker VM" },
             "features": { "type": "array", "items": s, "description": "Windows features before the apps: friendly names (windows_catalog) or raw optional-feature / server-feature names" },
             "windows_updates": { "type": "boolean", "default": true },
             "tailscale_authkey": { "type": "string", "description": "tailscale up --authkey after the apps (install Tailscale.Tailscale in apps)" },
@@ -70,6 +70,8 @@ pub const APPS: &[(&str, &[&str])] = &[
     // FortiClient VPN is not in winget: Fortinet's official installer (links.fortinet.com/forticlient/win/vpnagent)
     // Anthropic's native installer (code.claude.com/docs/en/setup) and OpenAI's standalone installer (github.com/openai/codex)
     ("claude-cli", &["script:claude-cli"]), ("codex-cli", &["script:codex-cli"]),
+    // Docker Engine for Windows containers (process isolation, no nested virtualization); needs the containers feature
+    ("docker-ce", &["script:docker-ce"]),
 ];
 /// Friendly feature names: (name, client optional feature(s), server feature); empty: none on that family.
 pub const FEATURES: &[(&str, &str, &str)] = &[
@@ -349,6 +351,21 @@ try {
             if ($p.ExitCode -notin 0, 3010) { throw "FortiClientVPN.exe exited $($p.ExitCode)" }
             if (-not (Test-Path "$env:ProgramFiles\Fortinet\FortiClient\FortiClient.exe")) { throw 'FortiClient.exe not found after install' }
         }
+        # Docker Engine (Moby static build from download.docker.com) for Windows containers in process isolation: no
+        # Hyper-V, so it runs without nested virtualization. Needs the containers feature (listed before it in features).
+        'docker-ce' = {
+            if (Get-Service docker -ErrorAction SilentlyContinue) { Start-Service docker; & "$env:ProgramFiles\Docker\docker.exe" version; return }
+            $base = 'https://download.docker.com/win/static/stable/x86_64/'
+            $zip = (Invoke-WebRequest $base -UseBasicParsing).Links.href | Where-Object { $_ -match '^docker-(\d+\.\d+\.\d+)\.zip$' } |
+                Sort-Object { [version]($_ -replace '^docker-|\.zip$') } | Select-Object -Last 1
+            if (-not $zip) { throw "no docker-*.zip at $base" }
+            $f = "$env:TEMP\$zip"; Invoke-WebRequest "$base$zip" -OutFile $f -UseBasicParsing
+            Expand-Archive $f -DestinationPath $env:ProgramFiles -Force
+            # the static binaries are not Authenticode-signed and no checksum is published: trust rests on HTTPS to download.docker.com
+            $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$env:ProgramFiles\Docker*") { [Environment]::SetEnvironmentVariable('Path', "$mp;$env:ProgramFiles\Docker", 'Machine') }
+            & "$env:ProgramFiles\Docker\dockerd.exe" --register-service; if ($LASTEXITCODE) { throw "dockerd --register-service exited $LASTEXITCODE" }
+            Start-Service docker; & "$env:ProgramFiles\Docker\docker.exe" version
+        }
         # the installer asks y/N questions on a console (seen hanging the first-boot setup) unless CODEX_NON_INTERACTIVE is set
         'codex-cli' = { $env:CODEX_NON_INTERACTIVE = '1'; & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1')))
             if (-not (Test-Path "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe")) { throw 'codex.exe not found after install' } }
@@ -573,7 +590,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
             drives: vec![dvd(&iso), dvd(&media)],
             port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
             notes: "unattended Windows install (vm_install_windows)".into(),
-            // not derived from the apps: OpenVMM on WHP refuses VMBus with nested virtualization, so the VM would not start
+            // not derived from the apps: with it OpenVMM on WHP has no VMBus, so the VM would lose its synthetic NIC and video
             nested_virt: a.get("nested_virt").and_then(Value::as_bool).unwrap_or(false),
             ..Default::default()
         };
@@ -694,6 +711,13 @@ mod tests {
         assert!(o2.apps.contains(&"Microsoft.VCRedist.2015+.x86".into()) && o2.apps.contains(&"script:claude-cli".into()));
         let s = setup_ps1(&o2, "setup");
         assert!(s.contains("$Features = @('TelnetClient|Telnet-Client','Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform|Microsoft-Windows-Subsystem-Linux','Foo-Bar|Foo-Bar')"), "{}", &s[..600]);
+    }
+    #[test]
+    fn every_script_app_has_a_script() {
+        let s = setup_ps1(&o(), "apps");
+        for id in APPS.iter().flat_map(|(_, ids)| ids.iter()).filter_map(|i| i.strip_prefix("script:")) {
+            assert!(s.contains(&format!("'{id}' = {{")), "no script block for {id}");
+        }
     }
     #[test]
     fn script_parses() {

@@ -38,7 +38,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
-| `nested_virt` | boolean |  | Expose virtualization extensions to the guest |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, Docker-in-VM tooling). OpenVMM on WHP has no VMBus then, so the VM gets PCIe NVMe disks and a virtio-net NIC instead, and no VNC; UEFI firmware only (not bios or direct kernel boot) |
 | `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `notes` | string |  |  |
@@ -235,7 +235,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
-| `nested_virt` | boolean |  | Expose virtualization extensions to the guest |
+| `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, Docker-in-VM tooling). OpenVMM on WHP has no VMBus then, so the VM gets PCIe NVMe disks and a virtio-net NIC instead, and no VNC; UEFI firmware only (not bios or direct kernel boot) |
 | `network` | boolean |  | Network adapter on rhyper's per-VM NAT (with port_forwards) |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `notes` | string |  |  |
@@ -378,7 +378,7 @@ Create and start a Windows VM (UEFI, Secure Boot with the windows template, TPM,
 | `locale` | string |  |  |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
-| `nested_virt` | boolean |  | expose virtualization extensions. OpenVMM on WHP cannot combine it with VMBus (synic), which the network and disks need, so such a VM does not start; Hyper-V, WSL 2, Sandbox and Docker Desktop install but do not run without it |
+| `nested_virt` | boolean |  | expose virtualization extensions. OpenVMM on WHP has no VMBus with it, so disks go on PCIe NVMe, the NIC is virtio-net (Windows has no inbox driver: no network until virtio-win is installed) and there is no VNC; untested for Windows installs. For Docker without it: the docker-ce app (Windows containers, process isolation) and DOCKER_HOST=ssh:// to a Linux Docker VM |
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `ssh_port_forward` | integer |  | host port forwarded to the guest's SSH port 22 (tcp::<port>-:22) |
 | `start` | boolean |  | false: create only |
