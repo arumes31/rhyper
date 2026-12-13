@@ -165,8 +165,12 @@ pub fn kickstart(d: Distro, o: &Opts) -> String {
 pub fn grub_lines(d: Distro) -> Vec<&'static str> {
     match d {
         Distro::Ubuntu => vec!["linux /casper/vmlinuz autoinstall ---", "initrd /casper/initrd", "boot"],
-        Distro::Debian | Distro::Kali => vec!["search --no-floppy --set=s --file /rhyper.cpio",
+        Distro::Debian => vec!["search --no-floppy --set=s --file /rhyper.cpio",
             "linux /install.amd/vmlinuz priority=critical ---", "initrd /install.amd/initrd.gz ($s)/rhyper.cpio", "boot"],
+        // Kali's own simple-cdd preseed and profiles install the desktop from the disc; ours answers the rest
+        Distro::Kali => vec!["search --no-floppy --set=s --file /rhyper.cpio",
+            "linux /install.amd/vmlinuz net.ifnames=0 preseed/file=/cdrom/simple-cdd/default.preseed simple-cdd/profiles=kali,offline desktop=xfce priority=critical ---",
+            "initrd /install.amd/initrd.gz ($s)/rhyper.cpio", "boot"],
         Distro::Alpine | Distro::Fedora | Distro::Rocky => vec![],
     }
 }
