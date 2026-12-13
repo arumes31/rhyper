@@ -7,7 +7,8 @@ rport() { p=$(ss -Hltnp 2>/dev/null | grep '"redis-server"' | awk '{print $4}' |
 setconf() { sed -i "/^$1 /d" "$CONF"; echo "$1 $2" >> "$CONF"; }
 # R runs redis-cli as rhyper; RU/RA pick a login that works (rhyper, the caller's, requirepass, or none)
 R() { REDISCLI_AUTH="$RA" redis-cli --no-auth-warning -p "$(rport)" ${RU:+--user "$RU"} "$@"; }
-ok() { [ "$(R PING 2>/dev/null)" = PONG ]; }
+# redis-cli goes on as the default user when AUTH fails: check who we are
+ok() { [ "$(R ACL WHOAMI 2>/dev/null)" = "${RU:-default}" ]; }
 login() {
   RU=rhyper RA=$RHP; ok && return 0
   if [ -n "$AP" ]; then RU=${AU:-default} RA=$AP; ok && return 0; fi
