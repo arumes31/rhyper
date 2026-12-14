@@ -1599,6 +1599,13 @@ fn databases() {
     println!("PROOF redis rdb import: {} {}", r["format"], r["verify"]);
     assert!(r["verify"].to_string().contains("DBSIZE"), "{r}");
     assert_eq!(db(&mut m, "db1", "redis", "query", json!({ "sql": "GET k2" }))["output"], "v2");
+    // and an AOF (RESP commands): refused over db0's keys, replayed with replace
+    let aof = dir.join("k3.aof");
+    std::fs::write(&aof, "*3\r\n$3\r\nSET\r\n$2\r\nk3\r\n$2\r\nv3\r\n").unwrap();
+    let (t, err) = m.tool("vm_database", json!({ "name": "db1", "engine": "redis", "action": "import", "database": "db0", "host_path": aof, "wait": true }));
+    assert!(err && t.contains("replace"), "an AOF over keys needs replace: {t}");
+    db(&mut m, "db1", "redis", "import", json!({ "database": "db0", "file": "k3.aof", "replace": true, "confirm": true, "wait": true }));
+    assert_eq!(db(&mut m, "db1", "redis", "query", json!({ "sql": "GET k3" }))["output"], "v3");
     // SQL Server: a .bak of a database here, into a new SQL Server in db2 (installed first), with MOVE
     db(&mut m, "db1", "mssql", "create_database", json!({ "database": "parts" }));
     db(&mut m, "db1", "mssql", "query", json!({ "database": "parts", "write": true, "sql": "CREATE TABLE parts (id int, name nvarchar(20)); INSERT INTO parts VALUES (1, N'bolt'), (2, N'nut'), (3, N'gear'), (4, N'cog'), (5, N'pin');" }));

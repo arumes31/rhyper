@@ -121,7 +121,10 @@ e_import() {
       R INFO keyspace | grep -q '^# Keyspace' || die "cannot read Redis's keyspace (INFO keyspace failed)"
       [ "$REPLACE" = 1 ] || ! R INFO keyspace | grep -q '^db' || die "an RDB snapshot replaces every Redis database and some hold keys: give replace: true and confirm: true"
       e_restore || return 1; sleep 1 ;;
-    aof|aof.gz) [ "$REPLACE" = 1 ] && R -n "$(n=${DB#db}; echo ${n:-0})" FLUSHDB >/dev/null
+    aof|aof.gz) k=$(R -n "$(n=${DB#db}; echo ${n:-0})" DBSIZE | tr -d '\r')
+      case "$k" in ''|*[!0-9]*) die "cannot read the target database's size (DBSIZE failed)" ;; esac
+      [ "$REPLACE" = 1 ] || [ "$k" = 0 ] || die "the target database holds $k keys: give replace: true and confirm: true"
+      [ "$REPLACE" = 1 ] && R -n "$(n=${DB#db}; echo ${n:-0})" FLUSHDB >/dev/null
       # an AOF is Redis commands in RESP: replay it
       cat_src | R --pipe || return 1 ;;
     *) die "Redis imports an RDB snapshot or an AOF, not $FMT" ;;
