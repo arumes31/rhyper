@@ -854,7 +854,7 @@ function renderDetails() {
     const act = (label, fn, off) => { const b = el("button", { type: "button", textContent: label, disabled: !!off || busy }); b.onclick = () => fn(); return b; };
     body = el("div", {}, [
       !c.disk ? el("p", { className: "hint", textContent: "This VM has no disk, so it has no checkpoints." })
-      : !list.length ? el("p", { className: "hint", textContent: det.cps ? "No checkpoints yet. Create one with Checkpoint in the ribbon while the VM is stopped." : "Loading…" })
+      : !list.length ? el("p", { className: "hint", textContent: det.cps ? "No checkpoints yet. Create one with Checkpoint in the ribbon." : "Loading…" })
       : el("table", { className: "timeline" }, [el("thead", {}, [el("tr", {}, ["NAME", "CREATED", "NOTES", ""].map((h) => el("th", { textContent: h })))]),
         el("tbody", {}, list.map((cp) => el("tr", {}, [
           el("td", { textContent: cp.name }), el("td", { textContent: cp.created ? new Date(cp.created * 1000).toLocaleString() : "" }),
@@ -866,7 +866,7 @@ function renderDetails() {
             act("Delete", () => confirm(`Delete checkpoint ${cp.name}?`) && detCp(r, { op: "delete", checkpoint: cp.name })),
           ]),
         ]))), el("tfoot", {}, [el("tr", {}, [el("td", { colSpan: 4, textContent: r.running ? "Now (running)" : "Now" })])])]),
-      c.disk ? el("p", { className: "hint", textContent: "Checkpoints are full copies of the disk, without a parent chain. Apply and Delete need the VM stopped." }) : "",
+      c.disk ? el("p", { className: "hint", textContent: "Checkpoints are full copies of the disk, without a parent chain. A running VM pauses while one is taken, and restarts to apply one." }) : "",
     ]);
   }
   $("det-body").replaceChildren(body);
