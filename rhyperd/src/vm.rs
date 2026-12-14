@@ -989,17 +989,25 @@ impl Store {
     pub fn shutdown(&self, name: &str, timeout: std::time::Duration) -> Result<(), String> {
         // the reply may never come: the guest powers off underneath the agent
         // a Windows guest's PowerShell answers the Linux command with an error: shut it down its way
+        let end = std::time::Instant::now() + timeout;
+        // reached: some request got an answer from the guest. A lost reply after that means it is going down
+        let reached = std::cell::Cell::new(false);
         let ask = || if let Ok((code, _, _)) = self.exec(name, "sync; poweroff -f >/dev/null 2>&1 || poweroff", std::time::Duration::from_secs(5)) {
+            reached.set(true);
             if code != 0 { let _ = self.exec(name, "Stop-Computer -Force", std::time::Duration::from_secs(5)); }
         };
         ask();
-        let end = std::time::Instant::now() + timeout;
         let mut again = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while running(name) {
             if std::time::Instant::now() > end { return Err(format!("{name} did not power off; use vm_stop to turn it off")); }
-            // a guest still starting up refuses the request (Windows: not ready), and a lost reply loses it: ask again
-            // reconnecting may wait up to 90 s for the agent: only when the timeout leaves room for it
-            if std::time::Instant::now() > again { if Self::agent_connected(name) || end.saturating_duration_since(std::time::Instant::now()) > std::time::Duration::from_secs(95) { ask(); } again = std::time::Instant::now() + std::time::Duration::from_secs(20); }
+            // a guest still starting up refuses the request (Windows: not ready): ask again over the open connection.
+            // Reconnecting (it may wait 90 s for the agent) only while no request has reached the guest, and only
+            // when the timeout leaves room for it
+            if std::time::Instant::now() > again {
+                let room = end.saturating_duration_since(std::time::Instant::now()) > std::time::Duration::from_secs(105);
+                if Self::agent_connected(name) || (!reached.get() && room) { ask(); }
+                again = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         self.stopped(name);
