@@ -81,6 +81,7 @@ main() {
 # import source as a stream: decompressed .gz/.zip, else the file as is
 cat_src() { case "$FMT" in *.gz) gunzip -c "$BK/$FILE" ;; *.zip) unzip -p "$BK/$FILE" ;; *) cat "$BK/$FILE" ;; esac; }
 import_guard() {
+  [ "$ENGINE" = redis ] && return 0 # Redis has numbered databases, no name: e_import guards a non-empty keyspace itself
   [ -n "$DB" ] || die "import needs database"
   if e_db_exists; then [ "$REPLACE" = 1 ] || die "database $DB exists: give replace: true (and confirm: true) to overwrite it"; fi
   return 0

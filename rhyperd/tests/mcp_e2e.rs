@@ -1590,6 +1590,15 @@ fn databases() {
     let r = db(&mut m, "db1", "mariadb", "import", json!({ "database": "crm", "host_path": gz, "wait": true }));
     println!("PROOF mariadb .sql.gz import: {} {}", r["format"], r["verify"]);
     assert_eq!((r["format"].as_str(), r["verify"][0].as_str()), (Some("sql.gz"), Some("1 tables, 4 rows")));
+    // Redis: an RDB snapshot (no database name); refused while keys exist, then replaced
+    db(&mut m, "db1", "redis", "query", json!({ "write": true, "sql": "SET k1 v1\nSET k2 v2" }));
+    db(&mut m, "db1", "redis", "backup", json!({ "file": "snap.rdb" }));
+    let (t, err) = m.tool("vm_database", json!({ "name": "db1", "engine": "redis", "action": "import", "file": "snap.rdb", "wait": true }));
+    assert!(err && t.contains("replace"), "an RDB over keys needs replace: {t}");
+    let r = db(&mut m, "db1", "redis", "import", json!({ "file": "snap.rdb", "replace": true, "confirm": true, "wait": true }));
+    println!("PROOF redis rdb import: {} {}", r["format"], r["verify"]);
+    assert!(r["verify"].to_string().contains("DBSIZE"), "{r}");
+    assert_eq!(db(&mut m, "db1", "redis", "query", json!({ "sql": "GET k2" }))["output"], "v2");
     // SQL Server: a .bak of a database here, into a new SQL Server in db2 (installed first), with MOVE
     db(&mut m, "db1", "mssql", "create_database", json!({ "database": "parts" }));
     db(&mut m, "db1", "mssql", "query", json!({ "database": "parts", "write": true, "sql": "CREATE TABLE parts (id int, name nvarchar(20)); INSERT INTO parts VALUES (1, N'bolt'), (2, N'nut'), (3, N'gear'), (4, N'cog'), (5, N'pin');" }));
