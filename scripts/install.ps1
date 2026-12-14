@@ -71,7 +71,10 @@ $env:CARGO_TARGET_DIR = $target
 $agent = Join-Path $repo 'agent\target\release\rhyper-agent'   # built in Docker (CONTRIBUTING.md)
 if (-not (Test-Path $agent)) { $agent = 'D:\BUILD\rhyper\agent\target\release\rhyper-agent' }
 # Windows guest agent (vm_install_windows, vm_agent_install): built on the host, shipped beside rhyperd.exe
-Invoke-Step 'rhyper-agent.exe (release)' { cargo build --release --manifest-path "$repo\agent\Cargo.toml" --target x86_64-pc-windows-msvc }
+# from agent\: cargo reads .cargo\config.toml (static CRT) from the working directory, not from --manifest-path
+Push-Location "$repo\agent"
+try { Invoke-Step 'rhyper-agent.exe (release)' { cargo build --release --target x86_64-pc-windows-msvc } } finally { Pop-Location }
+if (Select-String -LiteralPath "$target\x86_64-pc-windows-msvc\release\rhyper-agent.exe" -Pattern 'VCRUNTIME140.dll' -SimpleMatch -Quiet) { throw 'rhyper-agent.exe needs the VC++ runtime, which Windows Server lacks: build it with the static CRT (agent\.cargo\config.toml)' }
 # Microsoft firmware is not in git: bundled from the local openvmm .packages at build time
 $fd = '.packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd'
 $res = [ordered]@{
