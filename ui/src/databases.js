@@ -7,14 +7,16 @@
   const ENGINES = { postgresql: "PostgreSQL", mariadb: "MariaDB", redis: "Redis", mssql: "SQL Server" };
   const PORTS = { postgresql: 5432, mariadb: 3306, redis: 6379, mssql: 1433 };
   const fmtB = (b) => (b == null || b === "" ? "" : b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1048576))} MB`);
-  const st = { rows: [], t: 0, sel: null, busy: false, out: "", sub: null, rescan: false };
+  const st = { rows: [], fails: [], t: 0, sel: null, busy: false, out: "", sub: null, rescan: false };
   const at = (r) => (r.node ? { name: r.vm, node: r.node } : { name: r.vm });
   const db = (r, action, args = {}) => rhyper("vm_database", { ...at(r), engine: r.engine, port: r.port, action, ...args });
 
   async function scan(rescan) {
+    const fails = []; // { node, error } per host whose scan was refused: its servers are unknown, not none
     const nl = await rhyper("node_list").then(JSON.parse).catch(() => []);
-    const one = (node) => rhyper("vm_databases", node ? { node, rescan } : { rescan }).then(JSON.parse).then((l) => l.map((d) => ({ ...d, node }))).catch(() => []);
+    const one = (node) => rhyper("vm_databases", node ? { node, rescan } : { rescan }).then(JSON.parse).then((l) => l.map((d) => ({ ...d, node }))).catch((e) => { fails.push({ node, error: String(e) }); return []; });
     const all = (await Promise.all([one(undefined), ...nl.filter((n) => n.online).map((n) => one(n.name))])).flat();
+    st.fails = fails;
     return all.map((d) => ({ ...d, id: `${d.node || ""}/${d.vm}/${d.engine}/${d.port}`, name: `${d.vm} ${d.engine}` }));
   }
 
@@ -32,7 +34,7 @@
     },
     panel: draw,
     enabled: () => false,
-    status: (rows) => `${rows.length} database servers, ${rows.filter((r) => r.healthy).length} running`,
+    status: (rows) => `${rows.length} database servers, ${rows.filter((r) => r.healthy).length} running${st.fails.length ? "; scan failed, list incomplete" : ""}`,
   };
 
   // ---------- a small form dialog: fields -> values (null when cancelled) ----------
@@ -212,6 +214,7 @@
   // ---------- the view ----------
   function draw(root, rows) {
     const list = rows.filter((r) => !currentNode()?.filter || currentNode().filter(r));
+    const fails = st.fails.filter((f) => !currentNode()?.filter || currentNode().filter(f));
     const sel = rows.find((r) => r.id === st.sel);
     const head = h("tr", {}, ["SERVER", "NODE", "VM", "VERSION", "PORT", "STATE", "SIZE", "HOST FORWARD"].map((t) => h("th", { textContent: t, scope: "col" })));
     const body = list.map((r) => {
@@ -225,11 +228,12 @@
       tr.onkeydown = (e) => { if (e.key === "Enter") tr.onclick(); };
       return tr;
     });
-    const table = h("table", { className: "grid dbs" }, [h("thead", {}, [head]), h("tbody", {}, body.length ? body : [h("tr", { className: "empty" }, [h("td", { colSpan: 8, textContent: "No database servers found in running VMs with the guest agent." })])])]);
+    const table = h("table", { className: "grid dbs" }, [h("thead", {}, [head]), h("tbody", {}, body.length ? body : [h("tr", { className: "empty" }, [h("td", { colSpan: 8, textContent: fails.length ? "Unknown: the scan failed." : "No database servers found in running VMs with the guest agent." })])])]);
     const b = (text, fn) => { const x = h("button", { className: "btn", textContent: text, disabled: st.busy }); x.onclick = fn; return x; };
     const bar = h("div", { className: "bar" }, [h("h2", { textContent: "Database servers" }), h("div", { className: "acts" }, [
       b("New database…", () => newDatabase()), b("Import…", () => importDialog()), b("Rescan", () => { st.rescan = true; st.t = 0; refresh(); })])]);
     const kids = [bar, table];
+    if (fails.length) kids.splice(1, 0, h("p", { className: "error", textContent: `Scan failed, database servers unknown. ${fails.map((f) => `${f.node ? "Node " + f.node : "This computer"}: ${f.error}`).join("; ")}` }));
     if (sel) kids.push(detail(sel));
     else if (st.out) kids.push(h("pre", { className: "dbout", textContent: st.out }));
     root.replaceChildren(h("div", { className: "stor dbview" }, kids));
