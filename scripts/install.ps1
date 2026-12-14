@@ -22,7 +22,8 @@ $target = Join-Path $repo 'target-int'   # separate target dir: a running dev bu
 $installDir = Join-Path $env:ProgramFiles 'rhyper'
 Set-Location $repo   # rust-toolchain.toml applies by working directory
 
-function Invoke-Step([string]$what, [scriptblock]$cmd) { Write-Host "== $what"; & $cmd; if ($LASTEXITCODE) { throw "$what failed ($LASTEXITCODE)" } }
+# native tools (cargo, git) write progress to stderr: under 'Stop' with redirected output Windows PowerShell 5.1 turns it into a terminating error
+function Invoke-Step([string]$what, [scriptblock]$cmd) { Write-Host "== $what"; $ErrorActionPreference = 'Continue'; & $cmd; if ($LASTEXITCODE) { throw "$what failed ($LASTEXITCODE)" } }
 
 # 0. the patched openvmm tree: a worktree of -OpenVmm with the nested patch, never -OpenVmm itself
 $patch = Join-Path $repo 'scripts\openvmm-nested.patch'
