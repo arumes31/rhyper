@@ -998,7 +998,8 @@ impl Store {
         while running(name) {
             if std::time::Instant::now() > end { return Err(format!("{name} did not power off; use vm_stop to turn it off")); }
             // a guest still starting up refuses the request (Windows: not ready), and a lost reply loses it: ask again
-            if std::time::Instant::now() > again { if Self::agent_connected(name) { ask(); } again = std::time::Instant::now() + std::time::Duration::from_secs(20); }
+            // reconnecting may wait up to 90 s for the agent: only when the timeout leaves room for it
+            if std::time::Instant::now() > again { if Self::agent_connected(name) || end.saturating_duration_since(std::time::Instant::now()) > std::time::Duration::from_secs(95) { ask(); } again = std::time::Instant::now() + std::time::Duration::from_secs(20); }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         self.stopped(name);
