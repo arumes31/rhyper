@@ -989,12 +989,16 @@ impl Store {
     pub fn shutdown(&self, name: &str, timeout: std::time::Duration) -> Result<(), String> {
         // the reply may never come: the guest powers off underneath the agent
         // a Windows guest's PowerShell answers the Linux command with an error: shut it down its way
-        if let Ok((code, _, _)) = self.exec(name, "sync; poweroff -f >/dev/null 2>&1 || poweroff", std::time::Duration::from_secs(5)) {
+        let ask = || if let Ok((code, _, _)) = self.exec(name, "sync; poweroff -f >/dev/null 2>&1 || poweroff", std::time::Duration::from_secs(5)) {
             if code != 0 { let _ = self.exec(name, "Stop-Computer -Force", std::time::Duration::from_secs(5)); }
-        }
+        };
+        ask();
         let end = std::time::Instant::now() + timeout;
+        let mut again = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while running(name) {
             if std::time::Instant::now() > end { return Err(format!("{name} did not power off; use vm_stop to turn it off")); }
+            // a guest still starting up refuses the request (Windows: not ready), and a lost reply loses it: ask again
+            if std::time::Instant::now() > again { if Self::agent_connected(name) { ask(); } again = std::time::Instant::now() + std::time::Duration::from_secs(20); }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         self.stopped(name);
