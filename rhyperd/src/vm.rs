@@ -1044,24 +1044,28 @@ impl Store {
             return Ok(format!("renamed checkpoint {cp} to {new}"));
         }
         let disk = vm.disk.as_ref().ok_or(format!("{name} has no disk to checkpoint"))?;
-        if running(name) { return Err(format!("{name} is running; stop it first")); }
+        let live = running(name);
         match op {
             "create" => {
                 if file.exists() { return Err(format!("checkpoint {cp} already exists")); }
                 fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                fs::copy(disk, &file).map_err(|e| e.to_string())?;
+                if live { self.live_copy(&vm, disk, &file)?; } else { fs::copy(disk, &file).map_err(|e| e.to_string())?; }
                 // the copy keeps the disk's mtime, so the time is stored explicitly
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                write_meta(cp, &serde_json::json!({ "created": now, "notes": notes.unwrap_or("") }))?;
-                Ok(format!("checkpoint {cp} created"))
+                write_meta(cp, &serde_json::json!({ "created": now, "notes": notes.unwrap_or(""), "live": live }))?;
+                Ok(format!("checkpoint {cp} created{}", if live { " while running (the VM paused while its disk was copied)" } else { "" }))
             }
             "restore" => {
                 if !file.exists() { return Err(format!("no checkpoint {cp}")); }
+                // a running VM is turned off first: what it holds in memory belongs to the disk being replaced
+                if live { self.stop(name)?; }
                 // copy to a temp file first, so a failed copy never leaves a half-written disk
                 let tmp = PathBuf::from(format!("{disk}.restoring"));
                 fs::copy(&file, &tmp).map_err(|e| e.to_string())?;
                 fs::rename(&tmp, disk).map_err(|e| e.to_string())?;
-                Ok(format!("restored {cp}"))
+                if !live { return Ok(format!("restored {cp}")); }
+                self.start(name, false).map_err(|e| format!("restored {cp}, but {name} did not start again: {e}"))?;
+                Ok(format!("restored {cp} and started {name} again"))
             }
             "delete" => {
                 fs::remove_file(&file).map_err(|_| format!("no checkpoint {cp}"))?;
@@ -1072,7 +1076,28 @@ impl Store {
         }
     }
 
-/// Pause (`true`) or resume a running VM through OpenVMM's REPL on its stdin.
+/// Copies a running VM's disk: the guest flushes its write caches (agent, best effort), the VM pauses for the
+    /// copy and resumes after it. Crash-consistent, like pulling the power at that moment, minus the guest's cache.
+    fn live_copy(&self, vm: &VmConfig, disk: &str, to: &Path) -> Result<(), String> {
+        let t = std::time::Duration::from_secs(30);
+        if vm.agent && Self::agent_connected(&vm.name) {
+            // a Windows guest's PowerShell has no sync: it flushes each volume its way
+            if let Ok((code, _, _)) = self.exec(&vm.name, "sync", t) {
+                if code != 0 { let _ = self.exec(&vm.name, "Get-Volume | Where-Object DriveLetter | ForEach-Object { Write-VolumeCache $_.DriveLetter }", t); }
+            }
+        }
+        let was = paused(&vm.name);
+        if !was {
+            self.pause(&vm.name, true)?;
+            std::thread::sleep(std::time::Duration::from_millis(500)); // the REPL acts asynchronously; let in-flight writes land
+        }
+        let r = fs::copy(disk, to).map(|_| ()).map_err(|e| e.to_string());
+        if r.is_err() { let _ = fs::remove_file(to); }
+        if !was { self.pause(&vm.name, false).map_err(|e| format!("checkpoint copied, but {} did not resume: {e}", vm.name))?; }
+        r
+    }
+
+    /// Pause (`true`) or resume a running VM through OpenVMM's REPL on its stdin.
     pub fn pause(&self, name: &str, pause: bool) -> Result<(), String> {
         use std::io::Write;
         self.load(name)?;

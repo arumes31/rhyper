@@ -489,19 +489,24 @@ fn foreign_disk_formats() {
     assert!(m.tool("disk_merge", json!({ "path": vchild })).0.contains("running"), "parent in use");
     let (t, err) = m.tool("vm_exec", json!({ "name": "dv", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; head -c 16 /dev/sda" }));
     assert!(!err && t.contains("RHYPERDISK-12345"), "{t}\n{}", m.tool("vm_serial", json!({ "name": "dv", "lines": 30 })).0);
-    // checkpoint: refused while running; then save, change the disk in the guest, restore, see the old bytes
+    // checkpoint, live: taken while running (the VM pauses for the copy and runs on), change the disk in the guest,
+    // restore while running (the VM restarts), see the old bytes
     let cp = |m: &mut Mcp, op: &str, c: &str| m.tool("vm_checkpoint", json!({ "name": "dv", "op": op, "checkpoint": c }));
-    assert!(cp(&mut m, "create", "before").0.contains("running"));
-    assert!(!m.tool("vm_stop", json!({ "name": "dv" })).1);
-    assert!(!cp(&mut m, "create", "before").1);
+    let (t, err) = cp(&mut m, "create", "before");
+    assert!(!err && t.contains("while running"), "{t}");
     assert!(cp(&mut m, "create", "before").0.contains("already exists"));
-    assert!(!m.tool("vm_start", json!({ "name": "dv" })).1);
-    let (t, _) = m.tool("vm_exec", json!({ "name": "dv", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; printf CHANGED-AFTER-CP > /dev/sda; sync; head -c 16 /dev/sda" }));
-    assert!(t.contains("CHANGED-AFTER-CP"), "{t}");
-    assert!(!m.tool("vm_stop", json!({ "name": "dv" })).1);
+    let (t, _) = m.tool("vm_exec", json!({ "name": "dv", "command": "printf CHANGED-AFTER-CP > /dev/sda; sync; head -c 16 /dev/sda" }));
+    assert!(t.contains("CHANGED-AFTER-CP"), "the VM runs on after a live checkpoint: {t}");
     let (t, err) = cp(&mut m, "restore", "before");
-    assert!(!err, "{t}");
+    assert!(!err && t.contains("started"), "{t}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "dv", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; head -c 16 /dev/sda" }));
+    assert!(!err && t.contains("RHYPERDISK-12345"), "restarted on the checkpoint's disk: {t}");
+    assert!(!m.tool("vm_stop", json!({ "name": "dv" })).1);
     assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"RHYPERDISK-12345", "restored disk has the checkpoint's bytes");
+    // a stopped VM's checkpoint is a plain copy
+    let (t, err) = cp(&mut m, "create", "cold");
+    assert!(!err && !t.contains("while running"), "{t}");
+    assert!(!cp(&mut m, "delete", "cold").1);
     let list = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0).unwrap();
     let l = list(&mut m);
     assert_eq!(l[0]["name"], "before");

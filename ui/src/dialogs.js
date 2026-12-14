@@ -474,8 +474,8 @@
     $("vmset-disk").textContent = c.disk || "none";
     $("vmset-name").value = v.name;
     $("vmset-agent").textContent = c.agent ? "Guest agent: installed. MCP can run commands, shut down cleanly and read guest information." : "Guest agent: not installed (only Linux VMs created with the agent option have it).";
-    $("vmset-cp-hint").textContent = !c.disk ? "Checkpoints need a disk." : v.running ? "Stop the VM to manage checkpoints." : "Checkpoints save and restore the VM's disk.";
-    $("vmset-cp").disabled = !c.disk || v.running || typeof openCheckpoints !== "function";
+    $("vmset-cp-hint").textContent = !c.disk ? "Checkpoints need a disk." : v.running ? "Checkpoints save and restore the VM's disk. A running VM pauses while one is taken, and restarts to apply one." : "Checkpoints save and restore the VM's disk.";
+    $("vmset-cp").disabled = !c.disk || typeof openCheckpoints !== "function";
     orig = values();
     show(sec);
   }

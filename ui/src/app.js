@@ -42,7 +42,7 @@ const VIEWS = {
       ];
     },
     enabled(v, act) {
-      if (v.kind === "rhyper") return { console: v.running && !v.node && v.cfg.vnc_port != null, settings: true, start: !v.running, stop: v.running, restart: v.running, pause: v.running && !v.paused, resume: !!v.paused, shutdown: v.running && v.agent && !v.paused, checkpoint: !v.running && !!v.disk, delete: !v.running, logs: true }[act] ?? false;
+      if (v.kind === "rhyper") return { console: v.running && !v.node && v.cfg.vnc_port != null, settings: true, start: !v.running, stop: v.running, restart: v.running, pause: v.running && !v.paused, resume: !!v.paused, shutdown: v.running && v.agent && !v.paused, checkpoint: !!v.disk, delete: !v.running, logs: true }[act] ?? false;
       return { start: !v.running, stop: v.running, restart: v.running, terminal: true, default: !v.default, delete: !v.protected }[act] ?? false;
     },
     confirm: {
@@ -711,7 +711,7 @@ $("addnode-form").addEventListener("submit", async (e) => {
   }
 });
 
-// Checkpoints dialog (stopped rhyper VMs with a disk)
+// Checkpoints dialog (rhyper VMs with a disk; running ones pause for a checkpoint and restart to apply one)
 let cpVm = null;
 async function openCheckpoints(v) {
   cpVm = v;
@@ -736,7 +736,7 @@ async function loadCheckpoints() {
   try { list = JSON.parse(await rhyper("vm_checkpoint", { ...vmArgs(cpVm), op: "list" })); } catch (err) { $("cp-error").textContent = String(err); $("cp-error").hidden = false; }
   $("cp-list").replaceChildren(...(list.length ? list.map((c) => {
     const apply = el("button", { type: "button", textContent: "Apply" });
-    apply.onclick = () => confirm(`Apply checkpoint ${c.name} to ${cpVm.name}? The disk's current contents are replaced.`) && cpRun("restore", c.name);
+    apply.onclick = () => confirm(`Apply checkpoint ${c.name} to ${cpVm.name}? The disk's current contents are replaced${cpVm.running ? "; the running VM is turned off and started again" : ""}.`) && cpRun("restore", c.name);
     const del = el("button", { type: "button", textContent: "Delete" });
     del.onclick = () => confirm(`Delete checkpoint ${c.name}?`) && cpRun("delete", c.name);
     return el("li", {}, [el("span", { textContent: c.name }), apply, del]);
@@ -860,10 +860,10 @@ function renderDetails() {
           el("td", { textContent: cp.name }), el("td", { textContent: cp.created ? new Date(cp.created * 1000).toLocaleString() : "" }),
           el("td", { className: "notes", textContent: cp.notes }),
           el("td", {}, [
-            act("Apply", () => confirm(`Apply checkpoint ${cp.name} to ${r.name}? The disk's current contents are replaced.`) && detCp(r, { op: "restore", checkpoint: cp.name }), r.running),
+            act("Apply", () => confirm(`Apply checkpoint ${cp.name} to ${r.name}? The disk's current contents are replaced${r.running ? "; the running VM is turned off and started again" : ""}.`) && detCp(r, { op: "restore", checkpoint: cp.name })),
             act("Rename", () => { const n = prompt(`New name for checkpoint ${cp.name}:`, cp.name); if (n && n.trim() !== cp.name) detCp(r, { op: "rename", checkpoint: cp.name, new_name: n.trim() }); }),
             act("Notes", () => { const n = prompt(`Notes for checkpoint ${cp.name}:`, cp.notes); if (n !== null) detCp(r, { op: "notes", checkpoint: cp.name, notes: n }); }),
-            act("Delete", () => confirm(`Delete checkpoint ${cp.name}?`) && detCp(r, { op: "delete", checkpoint: cp.name }), r.running),
+            act("Delete", () => confirm(`Delete checkpoint ${cp.name}?`) && detCp(r, { op: "delete", checkpoint: cp.name })),
           ]),
         ]))), el("tfoot", {}, [el("tr", {}, [el("td", { colSpan: 4, textContent: r.running ? "Now (running)" : "Now" })])])]),
       c.disk ? el("p", { className: "hint", textContent: "Checkpoints are full copies of the disk, without a parent chain. Apply and Delete need the VM stopped." }) : "",
