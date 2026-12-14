@@ -327,7 +327,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_el
 struct Daemon(std::sync::Arc<Mutex<Option<rhyperd::daemon::Client>>>);
 
 /// The rhyper_tool allowlist: what the webview may ask the daemon for.
-const TOOLS: [&str; 32] = ["vm_list", "vm_guest_info", "vm_clone", "vm_open_folder", "vm_create", "vm_configure", "vm_start", "vm_stop", "vm_pause", "vm_resume", "vm_shutdown", "vm_checkpoint", "vm_delete", "vm_serial", "disk_create", "disk_convert", "disk_info", "node_list", "node_add", "node_remove", "node_info", "switch_create", "switch_list", "switch_delete", "host_health", "host_settings", "host_storage", "wsl_list", "disk_compact", "disk_resize", "disk_check", "disk_orphans"];
+const TOOLS: [&str; 36] = ["vm_database", "vm_databases", "vm_install_linux", "vm_install_status", "vm_list", "vm_guest_info", "vm_clone", "vm_open_folder", "vm_create", "vm_configure", "vm_start", "vm_stop", "vm_pause", "vm_resume", "vm_shutdown", "vm_checkpoint", "vm_delete", "vm_serial", "disk_create", "disk_convert", "disk_info", "node_list", "node_add", "node_remove", "node_info", "switch_create", "switch_list", "switch_delete", "host_health", "host_settings", "host_storage", "wsl_list", "disk_compact", "disk_resize", "disk_check", "disk_orphans"];
 
 impl Daemon {
     /// Calls a tool; reconnects (starting the daemon) once if the connection dropped.

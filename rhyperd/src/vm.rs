@@ -447,7 +447,7 @@ pub fn valid_name(name: &str) -> Result<(), String> {
 
 impl Store {
     /// RHYPER_HOME, then the host setting vm_dir (where new VMs go) when set.
-    fn roots(&self) -> Vec<PathBuf> {
+    pub(crate) fn roots(&self) -> Vec<PathBuf> {
         let mut r = vec![self.root.clone()];
         let d = crate::host::settings().vm_dir;
         if !d.is_empty() && Path::new(&d) != self.root { r.push(d.into()); }

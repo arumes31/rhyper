@@ -567,6 +567,57 @@ Install apps in a running Linux VM through the guest agent, in the order given; 
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `timeout_s` | integer |  | Per app |
 
+## `vm_database`
+
+Install, detect and manage a database engine in a running VM through the guest agent: PostgreSQL (PGDG repo), MariaDB (distro or MariaDB's repo), Redis (packages.redis.io) and SQL Server (packages.microsoft.com on Ubuntu 22.04/24.04; Microsoft's signed installer on Windows guests, which support SQL Server only). Linux guests: Ubuntu or Debian. Every action is idempotent where it can be. rhyper gets admin access by itself (peer auth as postgres, MariaDB root or rhyper@localhost over unix_socket, an ACL user / SQL login rhyper whose random password is sealed on the host, SYSTEM on Windows) and reports how in `access`; action access with op revoke removes it. Passwords go only into the signed agent request, are never stored or logged and are masked in results. install: packages, config (service at boot, listen address, port, firewall port when ufw/firewalld/Windows Firewall is on), the admin user, an optional database, and a health check over TCP with the password (plus a refused no-password login). SQL Server needs accept_eula: true. Port forwards to the host are VM settings that apply at start: config with forward add/remove changes them while the VM is stopped. drop_database, drop_user, restore and uninstall need confirm: true. query is read-only unless write: true (a guard against mistakes, not a security boundary). import loads a file from the guest backup folder (file), the host (host_path, uploaded) or a URL into database: PostgreSQL .sql and pg_dump custom/tar, MariaDB .sql, Redis RDB/AOF, SQL Server .bak (RESTORE WITH MOVE) or .sql; .gz and .zip unpacked; format detected from name and content; then verified (tables/rows, DBSIZE). copy backs a database up and imports it into target_vm on the same host. import and copy run in the background: poll import_status. A new server: vm_install_linux (Ubuntu 24.04 cloud image, with network and port_forwards) and then install here.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `accept_eula` | boolean |  | SQL Server install: you accept Microsoft's licence terms (also for mssql-tools18). Refused without it |
+| `action` | `"import"`, `"import_status"`, `"copy"`, `"verify"`, `"install"`, `"detect"`, `"access"`, `"config"`, `"service"`, `"health"`, `"databases"`, `"create_database"`, `"drop_database"`, `"users"`, `"create_user"`, `"set_password"`, `"drop_user"`, `"grant"`, `"revoke"`, `"backup"`, `"backups"`, `"restore"`, `"download"`, `"upload"`, `"query"`, `"logs"`, `"upgrade"`, `"uninstall"` | yes |  |
+| `admin_password` | string |  | Its password; used for this call only |
+| `admin_user` | string |  | An existing admin login, once, when rhyper cannot get access by itself (Redis without readable requirepass, SQL Server on Linux) |
+| `confirm` | boolean |  | Needed by drop_database, drop_user, restore, uninstall and replace |
+| `database` | string |  | Database name (Redis: db0-db15). install: an initial database |
+| `edition` | `"developer"`, `"express"`, `"evaluation"`, `"standard_developer"`, `"enterprise_developer"` |  | SQL Server edition. Developer is free for development and test only; Express is free with limits (10 GB per database, limited memory and cores) |
+| `engine` | `"postgresql"`, `"mariadb"`, `"redis"`, `"mssql"` |  | Needed by every action but detect |
+| `file` | string |  | Backup file name in the guest's backup folder (backup: default <database>-<time>; restore, download, upload) |
+| `forward` | `"add"`, `"remove"` |  | config: change the VM's port forward (VM stopped) |
+| `host_path` | string |  | download/upload: a file on the host running the VM |
+| `host_port` | integer |  | install: report the forward to this host port; config with forward: add or remove tcp::<host_port>-:<port> |
+| `lines` | integer |  | logs: lines |
+| `listen` | `"all"`, `"localhost"` |  | install default: all (needed for port forwards); config: change it |
+| `max_rows` | integer |  | query: rows returned (max 10000) |
+| `memory_mb` | integer |  | Memory hint: PostgreSQL shared_buffers 1/4, MariaDB buffer pool 1/2, Redis maxmemory, SQL Server memory limit |
+| `name` | string | yes | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `op` | `"start"`, `"stop"`, `"restart"`, `"status"`, `"grant"`, `"revoke"` |  | service: start, stop, restart or status; access: grant (default) or revoke |
+| `password` | string |  | Password of user (install, create_user, set_password): 8-128 printable ASCII characters without spaces, quotes, \, ` or $. Never stored |
+| `port` | integer |  | Engine port; default 5432, 3306, 6379 or 1433 |
+| `privileges` | `"read"`, `"write"`, `"all"` |  | grant |
+| `product_key` | string |  | SQL Server product key (Standard/Enterprise) instead of a free edition: XXXXX-XXXXX-XXXXX-XXXXX-XXXXX |
+| `replace` | boolean |  | import: overwrite an existing database (with confirm: true); otherwise import refuses one |
+| `reset_sa` | boolean |  | SQL Server on Linux, access: reset the sa password (mssql-conf set-sa-password, service restart) to rhyper's sealed secret when no login is known |
+| `sql` | string |  | query: SQL (Redis: commands, one per line) |
+| `target_database` | string |  | copy: the database name there (default: database) |
+| `target_vm` | string |  | copy: the VM (on the same host) that gets the database; the same engine must run there |
+| `timeout_s` | integer |  |  |
+| `url` | string |  | import: an http(s) URL the guest downloads into its backup folder |
+| `user` | string |  | install: admin user (default postgres-style: rhyper_admin; SQL Server: sa). create_user, set_password, drop_user, grant, revoke: the user |
+| `version` | string |  | install: PostgreSQL major (default: newest PGDG), MariaDB series like 11.4 (default: the distro's), SQL Server 2022 or 2025 (default: what Microsoft ships for the Ubuntu release); Redis: newest only |
+| `wait` | boolean |  | import, copy: wait for the end instead of running in the background (then poll import_status) |
+| `write` | boolean |  | query: allow writes |
+
+## `vm_databases`
+
+Databases found in running VMs with a guest agent (installed by rhyper or not): engine, version, port, service state, data folder, unit, size and the host port forward. Results are cached and refreshed in the background (so listing never waits on guests); rescan: true scans now. name: one VM.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string |  | VM name: letters, digits, '-' or '_' |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `rescan` | boolean |  |  |
+
 ## `vm_open_folder`
 
 Open a VM's folder (its vm.json, logs and copied disks) in Explorer on this machine, and return the folder's path. Local only.

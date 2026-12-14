@@ -2,7 +2,9 @@
 //! Transport: a serial port (default /dev/ttyS1 on Linux, COM2 on Windows), one JSON object per line.
 //! `tcp:HOST:PORT` instead of a port connects out over TCP (for tests on the host).
 //! Request:  {"msg": "<json text>", "sig": "<hex ed25519 signature of msg>"}
-//!   msg:    {"n": <counter, strictly increasing>, "op": "ping" | "exec" | "info", "sh": "<command>",
+//!   msg:    {"n": <counter, strictly increasing>, "op": "ping" | "exec" | "exec_stdin" | "info", "sh": "<command>",
+//!            exec_stdin passes `sh` on the shell's stdin instead of its command line, so secrets in it do not show
+//!            in the guest's process list (/proc/<pid>/cmdline, Win32_Process.CommandLine);
 //!            "shell": "cmd" (Windows only, optional; default PowerShell)}
 //!   msg also carries "s": the session id from this agent's ping reply; every op but ping needs it, so a request
 //!   recorded before the agent (re)started is refused. The counter only has to increase within a session.
@@ -91,6 +93,17 @@ fn command(msg: &Msg) -> std::process::Command {
 #[cfg(windows)]
 use windows::command;
 
+/// A shell that reads its whole script from stdin, then runs it with stdin at /dev/null (so commands in the script
+/// cannot swallow the rest of it). The command line holds only this fixed text.
+#[cfg(unix)]
+fn stdin_command() -> std::process::Command {
+    let mut c = std::process::Command::new("/bin/sh");
+    c.args(["-c", r#"s=$(cat); exec </dev/null; eval "$s""#]);
+    c
+}
+#[cfg(windows)]
+use windows::stdin_command;
+
 /// Output kept per stream; the rest is read and dropped, so a chatty command cannot exhaust the guest's memory.
 const MAX_OUT: usize = 32 << 20;
 
@@ -126,12 +139,18 @@ fn kill_tree(ch: &mut std::process::Child) {
 
 /// Runs a command with capped output; after `t` seconds (0: never) it and its children are killed, so one hung
 /// command cannot stop the agent from serving the next request.
-fn run_capped(mut c: std::process::Command, t: u64) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+fn run_capped(c: std::process::Command, t: u64) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> { run_input(c, t, None) }
+
+/// run_capped, with `input` written to the command's stdin (then closed).
+fn run_input(mut c: std::process::Command, t: u64, input: Option<String>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut c, 0);
-    let mut ch = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut ch = c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let (Some(text), Some(mut w)) = (input, ch.stdin.take()) {
+        std::thread::spawn(move || { let _ = w.write_all(text.as_bytes()); }); // dropping w closes stdin
+    }
     let (out, err): (Buf, Buf) = Default::default();
     let mut readers = Vec::new();
     if let Some(p) = ch.stdout.take() { let b = out.clone(); readers.push(std::thread::spawn(move || capped(p, b))); }
@@ -167,6 +186,7 @@ fn run(msg: &Msg, session: &str) -> Value {
     match msg.op.as_str() {
         "ping" => json!({ "n": msg.n, "ok": true, "code": 0, "out": format!("rhyper-agent {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS), "err": "", "session": session }),
         "exec" => output(msg.n, run_capped(command(msg), msg.t)),
+        "exec_stdin" => output(msg.n, run_input(stdin_command(), msg.t, Some(msg.sh.clone()))),
         #[cfg(windows)]
         "info" => output(msg.n, run_capped(windows::info(), if msg.t > 0 { msg.t } else { 120 })),
         op => json!({ "n": msg.n, "ok": false, "code": -1, "out": "", "err": format!("unknown op {op}") }),
@@ -360,6 +380,16 @@ mod tests {
         assert!(sh.starts_with("#!/bin/sh") && sh.contains("set -e") && sh.contains("systemctl enable --now rhyper-agent.service"));
         assert!(unit.contains("ExecStart=/usr/local/bin/rhyper-agent /dev/ttyS1 /etc/rhyper/agent.pub") && unit.contains("WantedBy=multi-user.target"));
         for f in [ps, sh] { assert!(f.contains("agent.pub") && !f.to_lowercase().contains("private")); }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_stdin_keeps_the_script_off_the_command_line() {
+        let sh = "SECRET='Pw-not-in-argv'\nf() {\n  echo \"$1\"\n}\nf 'multi-line ok'\ncat; tr '\\0' ' ' < /proc/$$/cmdline; echo; exit 4";
+        let r = run(&Msg { n: 1, op: "exec_stdin".into(), sh: sh.into(), shell: String::new(), s: String::new(), t: 10 }, "S");
+        let out = r["out"].as_str().unwrap();
+        assert!(r["code"] == 4 && out.starts_with("multi-line ok\n"), "{r}");
+        assert!(!out.contains("Pw-not-in-argv") && out.contains("eval"), "the shell's command line holds only the fixed reader: {out}");
     }
 
     #[cfg(unix)]

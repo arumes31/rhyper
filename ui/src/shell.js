@@ -136,7 +136,7 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeFavMenu(); closeNc(); } });
 
   // ---------- icon rail (built from the section buttons, so views added later appear) ----------
-  const SECTION_ICON = { machines: "vm", networks: "net", switches: "switch", docker: "container", host: "host", storage: "disk", dashboard: "host" };
+  const SECTION_ICON = { machines: "vm", networks: "net", switches: "switch", docker: "container", host: "host", storage: "disk", databases: "disk", dashboard: "host" };
   const rail = el("nav", { className: "rail", id: "rail" });
   rail.setAttribute("aria-label", "Sections");
   for (const s of document.querySelectorAll(".section[data-view]")) {
