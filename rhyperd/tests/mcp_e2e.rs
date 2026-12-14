@@ -1457,7 +1457,9 @@ fn linux_iso_install_alpine() {
     assert!(!cfg.contains("Iso-test-pw1") && !cfg.contains("seed.iso") && !cfg.contains(".iso\""), "password not stored, media detached: {cfg}");
     let (t, err) = m.tool("vm_exec", json!({ "name": "alp", "command": "cat /etc/alpine-release; rc-service rhyper-agent status; cat /etc/apk/repositories" }));
     assert!(!err && t.contains("started"), "{t}");
-    assert!(t.contains("dl-cdn.alpinelinux.org/alpine/v") && t.contains("/main") && t.contains("/community"), "main and community repositories: {t}");
+    let out = serde_json::from_str::<Value>(&t).unwrap()["stdout"].as_str().unwrap_or("").to_string();
+    let repo = |end: &str| out.lines().any(|l| l.starts_with("http://dl-cdn.alpinelinux.org/alpine/v") && l.ends_with(end));
+    assert!(repo("/main") && repo("/community"), "main and community repositories enabled: {out}");
     assert!(!m.tool("vm_stop", json!({ "name": "alp" })).1);
 }
 
