@@ -183,34 +183,48 @@ pub fn running(name: &str) -> bool {
 /// Last CPU-time sample of each running VM's OpenVMM process: (pid, CPU time in 100 ns, when, last percentage).
 static CPU: Mutex<Option<HashMap<String, (u32, u64, std::time::Instant, Option<f64>)>>> = Mutex::new(None);
 
-/// Working set (bytes), uptime (seconds) and CPU % of a running VM's OpenVMM process.
-/// CPU % is the process's CPU time since the previous call, per virtual processor (100 = all `cpus` busy);
+/// Working set (bytes), uptime (seconds) and CPU % of a running VM: its OpenVMM process and that process's
+/// children (the `vm` worker holds the guest's RAM and runs its processors; `vnc` and `tpm` are small).
+/// CPU % is their CPU time since the previous call, per virtual processor (100 = all `cpus` busy);
 /// None on the first sample of a VM start.
 pub fn process_stats(name: &str, cpus: u32) -> Option<(u64, u64, Option<f64>)> {
-    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    // (working set, kernel + user time, creation time) of one process
+    let one = |h| -> Option<(u64, u64, u64)> {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: h is a live process handle
+        if unsafe { K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } == 0 { return None; }
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut a, mut kernel, mut user) = (z, z, z, z);
+        if unsafe { GetProcessTimes(h, &mut created, &mut a, &mut kernel, &mut user) } == 0 { return Some((pmc.WorkingSetSize as u64, 0, 0)); }
+        Some((pmc.WorkingSetSize as u64, ft(kernel) + ft(user), ft(created)))
+    };
     let g = lock(&VMS);
     let child = g.as_ref()?.get(name)?;
-    let (h, pid) = (child.raw(), child.pid);
-    let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
-    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    // SAFETY: h is the live process handle owned by the Proc, held under the lock
-    if unsafe { K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } == 0 { return None; }
-    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let (mut created, mut a, mut kernel, mut user) = (z, z, z, z);
-    let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-    if unsafe { GetProcessTimes(h, &mut created, &mut a, &mut kernel, &mut user) } == 0 { return Some((pmc.WorkingSetSize as u64, 0, None)); }
+    let pid = child.pid;
+    let (mut ws, mut cpu, created) = one(child.raw())?;
     drop(g);
+    for c in child_pids(pid) {
+        // SAFETY: plain query handle, closed below
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, c) };
+        if h.is_null() { continue; }
+        // a reused pid of a process older than ours is not our child
+        if let Some((w, t, born)) = one(h) { if born >= created { ws += w; cpu += t; } }
+        unsafe { CloseHandle(h) };
+    }
     // FILETIME: 100 ns ticks since 1601
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let up = now.saturating_sub((ft(created) / 10_000_000).saturating_sub(11_644_473_600));
-    let (cpu, t) = (ft(kernel) + ft(user), std::time::Instant::now());
+    let up = if created == 0 { 0 } else { now.saturating_sub((created / 10_000_000).saturating_sub(11_644_473_600)) };
+    let t = std::time::Instant::now();
     let mut samples = lock(&CPU);
     let map = samples.get_or_insert_with(HashMap::new);
     let pct = match map.get(name) {
         // several clients poll vm_list: very close calls reuse the last value instead of a noisy short interval
-        Some(&(p, _, at, last)) if p == pid && t.duration_since(at).as_millis() < 500 => return Some((pmc.WorkingSetSize as u64, up, last)),
+        Some(&(p, _, at, last)) if p == pid && t.duration_since(at).as_millis() < 500 => return Some((ws, up, last)),
         Some(&(p, c, at, _)) if p == pid => {
             let wall = t.duration_since(at).as_nanos() as f64 / 100.0 * cpus.max(1) as f64;
             Some((cpu.saturating_sub(c) as f64 / wall * 100.0).clamp(0.0, 100.0))
@@ -218,7 +232,28 @@ pub fn process_stats(name: &str, cpus: u32) -> Option<(u64, u64, Option<f64>)> {
         _ => None,
     };
     map.insert(name.to_string(), (pid, cpu, t, pct));
-    Some((pmc.WorkingSetSize as u64, up, pct.map(|p| (p * 10.0).round() / 10.0)))
+    Some((ws, up, pct.map(|p| (p * 10.0).round() / 10.0)))
+}
+
+/// Process ids whose parent is `pid`.
+fn child_pids(pid: u32) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    // SAFETY: snapshot handle checked and closed; the entry is sized as the API requires
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE { return vec![]; }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut v = vec![];
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            if e.th32ParentProcessID == pid && e.th32ProcessID != pid { v.push(e.th32ProcessID); }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        v
+    }
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
