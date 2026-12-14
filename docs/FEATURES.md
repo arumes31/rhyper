@@ -226,7 +226,7 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
 - **VM details pane:** below the grid, for the selected rhyper VM: **Summary** (state, firmware, CPUs,
   memory, memory usage, uptime, notes, and guest OS, kernel, host name and uptime when the agent runs),
   **Networking** (switch, NAT, MAC, port forwards) and **Checkpoints** (apply, rename, notes, delete,
-  with creation time). The grid has a **MEMORY USAGE** column: the OpenVMM process working set, also
+  with creation time). The grid has a **MEMORY USAGE** column: the working set of the OpenVMM process and its workers (the guest RAM), also
   in `vm_list` as `memory_bytes` with `uptime_s`. VM **Settings** edit port forwards row by row and
   each drive's read-only flag. No subtree delete: checkpoints have no parents.
 - **App:** logo #547 as app, title-bar and tray icon; the tray menu has Show and Quit.
