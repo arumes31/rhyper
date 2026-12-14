@@ -13,7 +13,7 @@ them. The store (RHYPER_HOME, e.g. D:\rhyper) and settings are never touched, al
   -NestedOpenVmm openvmm tree with scripts\openvmm-nested.patch applied (default D:\BUILD\openvmm-nested), built and
                  shipped as openvmm.exe: nested_virt VMs need it (no VMBus, VGA, virtio input). Made as a git worktree
                  of -OpenVmm's HEAD when missing; -OpenVmm itself is never changed
-  -DebugOpenVmm  ship the patched tree's existing debug build instead of building it in release mode
+  -DebugOpenVmm  build and ship the patched tree's debug build instead of its release build
 #>
 param([string]$OpenVmm = 'D:\BUILD\openvmm', [string]$NestedOpenVmm = 'D:\BUILD\openvmm-nested', [switch]$DebugOpenVmm)
 $ErrorActionPreference = 'Stop'
@@ -27,6 +27,11 @@ function Invoke-Step([string]$what, [scriptblock]$cmd) { Write-Host "== $what"; 
 
 # not Get-FileHash: an elevated Windows PowerShell started from pwsh 7 inherits its PSModulePath and loads pwsh 7's Utility module, which lacks it
 function Get-Sha256([string]$path) { $s = [IO.File]::OpenRead($path); try { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($s)) } finally { $s.Dispose() } }
+
+# the top folder of its own git work tree. In a plain folder inside another repository git apply skips every path and
+# still exits 0 (the patch would count as applied), and cargo builds the enclosing tree
+function Test-WorkTreeRoot([string]$dir) { $ErrorActionPreference = 'Continue'; ((git -C $dir rev-parse --is-inside-work-tree --show-prefix 2>$null) -join '') -eq 'true' }
+
 # 0. the patched openvmm tree: a worktree of -OpenVmm with the nested patch, never -OpenVmm itself
 $patch = Join-Path $repo 'scripts\openvmm-nested.patch'
 # absolute: git -C resolves a relative path from -OpenVmm, not from here
@@ -34,6 +39,7 @@ $NestedOpenVmm = [IO.Path]::GetFullPath($NestedOpenVmm)
 if (-not (Test-Path $NestedOpenVmm)) {
   Invoke-Step 'openvmm-nested worktree' { git -C $OpenVmm worktree add --detach $NestedOpenVmm HEAD }
 }
+if (-not (Test-WorkTreeRoot $NestedOpenVmm)) { throw "$NestedOpenVmm is not the top folder of a git work tree: remove it (it is made again), or give another -NestedOpenVmm" }
 # an expected failure (patch not applied yet): Windows PowerShell 5.1 would stop on its stderr under 'Stop'
 $ErrorActionPreference = 'Continue'
 git -C $NestedOpenVmm apply --reverse --check $patch 2>$null
@@ -48,20 +54,20 @@ if (-not (Test-Path "$NestedOpenVmm\.packages")) { New-Item -ItemType Junction -
 # 1. build: daemon, openvmm, then the UI and its NSIS installer
 $env:CARGO_TARGET_DIR = $target
 Invoke-Step 'rhyperd (release)' { cargo build --release --manifest-path "$repo\rhyperd\Cargo.toml" }
+# the debug profile is built too: an existing target\debug\openvmm.exe may be older than the patch or the sources
 $vmmProfile = if ($DebugOpenVmm) { 'debug' } else { 'release' }
-if (-not $DebugOpenVmm) {
-  Remove-Item Env:CARGO_TARGET_DIR
-  if (-not $env:PROTOC) { $env:PROTOC = "$OpenVmm\.packages\Google.Protobuf.Tools\tools\protoc.exe" }
-  # OpenSSL (TPM) builds need Perl and NASM (CONTRIBUTING.md); add the usual install folders when not on PATH
-  foreach ($d in 'C:\Strawberry\perl\bin', "$env:ProgramFiles\NASM", "$env:ProgramFiles\LLVM\bin") { if ((Test-Path $d) -and $env:PATH -notlike "*$d*") { $env:PATH += ";$d" } }
-  # from the OpenVMM tree: its .cargo\config.toml and toolchain apply by working directory
-  Push-Location $NestedOpenVmm
-  # OpenVMM has no rust-toolchain.toml: without this, rustup's global default (possibly windows-gnu) builds it, and
-  # OpenSSL then fails to configure for mingw64. The global rustup default is left alone
-  # a +toolchain argument: the environment (and any RUSTUP_TOOLCHAIN the caller set) stays as it is
-  try { Invoke-Step 'openvmm, nested patch (release)' { cargo +stable-x86_64-pc-windows-msvc build --release -p openvmm --features tpm } } finally { Pop-Location }
-  $env:CARGO_TARGET_DIR = $target
-}
+$vmmRelease = @(if (-not $DebugOpenVmm) { '--release' })   # an array: splatted below
+Remove-Item Env:CARGO_TARGET_DIR
+if (-not $env:PROTOC) { $env:PROTOC = "$OpenVmm\.packages\Google.Protobuf.Tools\tools\protoc.exe" }
+# OpenSSL (TPM) builds need Perl and NASM (CONTRIBUTING.md); add the usual install folders when not on PATH
+foreach ($d in 'C:\Strawberry\perl\bin', "$env:ProgramFiles\NASM", "$env:ProgramFiles\LLVM\bin") { if ((Test-Path $d) -and $env:PATH -notlike "*$d*") { $env:PATH += ";$d" } }
+# from the OpenVMM tree: its .cargo\config.toml and toolchain apply by working directory
+Push-Location $NestedOpenVmm
+# OpenVMM has no rust-toolchain.toml: without this, rustup's global default (possibly windows-gnu) builds it, and
+# OpenSSL then fails to configure for mingw64. The global rustup default is left alone
+# a +toolchain argument: the environment (and any RUSTUP_TOOLCHAIN the caller set) stays as it is
+try { Invoke-Step "openvmm, nested patch ($vmmProfile)" { cargo +stable-x86_64-pc-windows-msvc build @vmmRelease -p openvmm --features tpm } } finally { Pop-Location }
+$env:CARGO_TARGET_DIR = $target
 $agent = Join-Path $repo 'agent\target\release\rhyper-agent'   # built in Docker (CONTRIBUTING.md)
 if (-not (Test-Path $agent)) { $agent = 'D:\BUILD\rhyper\agent\target\release\rhyper-agent' }
 # Windows guest agent (vm_install_windows, vm_agent_install): built on the host, shipped beside rhyperd.exe

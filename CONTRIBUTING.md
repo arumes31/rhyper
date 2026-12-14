@@ -30,8 +30,8 @@ After building a new version, run `scripts/install.ps1` (elevated PowerShell). I
 into `target-int\` (a separate target dir: a running dev build locks `target\debug`) and installs it silently over
 the existing install in `C:\Program Files\rhyper`:
 
-- **What it bundles**: `rhyperd.exe` (release), `openvmm.exe` (release build of `D:\BUILD\openvmm`, or the existing
-  debug build with `-DebugOpenVmm`), the guest agent and `scripts/service.ps1`, plus the UEFI firmware from the
+- **What it bundles**: `rhyperd.exe` (release), `openvmm.exe` (release build of the patched OpenVMM tree, or its debug
+  build with `-DebugOpenVmm`; built on every run), the guest agent and `scripts/service.ps1`, plus the UEFI firmware from the
   local OpenVMM `.packages` folder (`hyperv.uefi.mscoreuefi.x64.RELEASE` and, when present, `mu_msvm-legacy`).
   Microsoft firmware is never committed: it is picked up from `.packages` at build time only.
 - **Paths**: the env overrides first (`RHYPERD_EXE`, `RHYPER_OPENVMM`, `RHYPER_AGENT`), then beside the running exe
@@ -60,6 +60,7 @@ cd rhyperd; cargo test          # plus the MCP end-to-end suite (tests/mcp_e2e.r
 cd agent; cargo test            # in rust:1-alpine
 cd agent; cargo test --target x86_64-pc-windows-msvc   # Windows agent, on the host
 cd ui/src-tauri; cargo test
+scripts\install.tests.ps1      # install.ps1 logic on throwaway git repositories; builds and installs nothing
 ```
 
 UI suites drive the real app against a throwaway store and daemon: see `ui/tests/README.md`.
