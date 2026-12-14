@@ -1455,8 +1455,11 @@ fn linux_iso_install_alpine() {
     assert_eq!(st["phase"], "ready", "{st}\n{}", m.tool("vm_serial", json!({ "name": "alp", "lines": 40 })).0);
     let cfg = std::fs::read_to_string(home.join("vms").join("alp").join("vm.json")).unwrap();
     assert!(!cfg.contains("Iso-test-pw1") && !cfg.contains("seed.iso") && !cfg.contains(".iso\""), "password not stored, media detached: {cfg}");
-    let (t, err) = m.tool("vm_exec", json!({ "name": "alp", "command": "cat /etc/alpine-release; rc-service rhyper-agent status" }));
+    let (t, err) = m.tool("vm_exec", json!({ "name": "alp", "command": "cat /etc/alpine-release; rc-service rhyper-agent status; cat /etc/apk/repositories" }));
     assert!(!err && t.contains("started"), "{t}");
+    let out = serde_json::from_str::<Value>(&t).unwrap()["stdout"].as_str().unwrap_or("").to_string();
+    let repo = |end: &str| out.lines().any(|l| l.starts_with("http://dl-cdn.alpinelinux.org/alpine/v") && l.ends_with(end));
+    assert!(repo("/main") && repo("/community"), "main and community repositories enabled: {out}");
     assert!(!m.tool("vm_stop", json!({ "name": "alp" })).1);
 }
 

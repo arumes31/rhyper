@@ -121,14 +121,19 @@ pub fn preseed(d: Distro, o: &Opts) -> String {
 }
 
 /// Alpine: the answer file and the script typed at the live root prompt runs (from the seed, mounted on /s).
+/// The answer file is sourced by setup-alpine: its repository is the CDN for the live system's release, named directly
+/// (edge for an _alpha or _git release, as setup-apkrepos maps them; the script adds the community repository,
+/// which -c only adds to a picked mirror),
+/// because `-1` (first mirror) needs mirrors.alpinelinux.org, which fails the install whenever that list is down.
 pub fn alpine(o: &Opts) -> (String, String) {
     let answers = format!("KEYMAPOPTS=\"us us\"\nHOSTNAMEOPTS={}\nDEVDOPTS=mdev\nINTERFACESOPTS=\"auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n\"\n\
-        DNSOPTS=none\nTIMEZONEOPTS=UTC\nPROXYOPTS=none\nAPKREPOSOPTS=\"-1 -c\"\nUSEROPTS=none\nSSHDOPTS=openssh\nNTPOPTS=none\nDISKOPTS=\"-m sys {}\"\nLBUOPTS=none\nAPKCACHEOPTS=none\n", o.host, o.disk);
+        DNSOPTS=none\nTIMEZONEOPTS=UTC\nPROXYOPTS=none\nAPKREPOSOPTS=\"http://dl-cdn.alpinelinux.org/alpine/$(case $(cat /etc/alpine-release) in (*_alpha*|*_git*) echo edge;; (*) echo v$(cut -d. -f1,2 /etc/alpine-release);; esac)/main\"\nUSEROPTS=none\nSSHDOPTS=openssh\nNTPOPTS=none\nDISKOPTS=\"-m sys {}\"\nLBUOPTS=none\nAPKCACHEOPTS=none\n", o.host, o.disk);
     let key = o.ssh_key.as_ref().map(|k| format!("mkdir -p /mnt/home/{u}/.ssh; echo '{k}' > /mnt/home/{u}/.ssh/authorized_keys; chroot /mnt chown -R {u}:{u} /home/{u}/.ssh\n", u = o.user)).unwrap_or_default();
     let script = format!("#!/bin/sh\n# rhyper: unattended Alpine install, run from the seed on /s\nset -e\n{}\n\
         trap \"echo 'RHYPER-SETUP-FAILED: setup-alpine failed' > /dev/ttyS0\" EXIT\n\
         ERASE_DISKS={d} setup-alpine -e -f /s/answers\n\
         root=$(ls {d}[0-9]* | sort | tail -1)\nmount $root /mnt\n\
+        r=$(head -n1 /etc/apk/repositories); printf '%s\\n' \"$r\" \"${{r%/main}}/community\" > /mnt/etc/apk/repositories\n\
         mkdir -p /mnt/tmp/rhyper; cp /s/install.sh /s/agent.pub /s/rhyper-agent /s/rhyper-agent.service /s/rhyper-agent.openrc /mnt/tmp/rhyper/\n\
         chroot /mnt sh /tmp/rhyper/install.sh; rm -rf /mnt/tmp/rhyper\n\
         apk --root /mnt add curl sudo || true\n\
@@ -441,6 +446,7 @@ mod tests {
         assert!(preseed(Distro::Kali, &o()).contains("http.kali.org") && preseed(Distro::Kali, &o()).contains("desktop-xfce"));
         let (a, s) = alpine(&o());
         assert!(a.contains("DISKOPTS=\"-m sys /dev/sda\"") && s.contains("ERASE_DISKS=/dev/sda setup-alpine -e -f /s/answers") && s.contains("'ann:$6$salt$hash'"));
+        assert!(a.contains("APKREPOSOPTS=\"http://dl-cdn.alpinelinux.org/alpine/$(case $(cat /etc/alpine-release) in (*_alpha*|*_git*) echo edge;; (*) echo v$(cut -d. -f1,2 /etc/alpine-release);; esac)/main\""), "no mirror list needed: {a}");
         assert!(grub_lines(Distro::Kali)[2].ends_with("($s)/rhyper.cpio"));
         let k = kickstart(Distro::Fedora, &Opts { desktop: Some(true), ..o() });
         assert!(k.contains("user --name=ann --groups=wheel --iscrypted --password=$6$salt$hash\n") && k.contains("@^workstation-product-environment") && k.contains("\npoweroff\n"));
