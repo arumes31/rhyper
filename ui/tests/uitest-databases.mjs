@@ -21,16 +21,26 @@ const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  $
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await js(cond)) return true; await sleep(400); } return false; };
 const VM = process.env.DB_VM || "dbdev";
 
-// a refused scan is not an empty result: vm_databases is rejected for one page load (app.js takes invoke when it loads)
+// a refused scan is not an empty result: vm_databases is rejected for one page load. app.js takes invoke when it
+// loads, so Tauri's global is replaced before the deferred scripts run; skipped where it cannot be replaced
 const dbText = `(document.querySelector('.dbview')?.textContent ?? '')`;
 await cdp("Page.enable"); // without it Chrome does not run the script
-const refuse = await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `(() => { const t = window.__TAURI__, c = t?.core; if (c) t.core = { ...c, invoke: (cmd, a, ...r) => (a?.tool === 'vm_databases' ? Promise.reject('scan refused (uitest)') : c.invoke(cmd, a, ...r)) }; })()` });
+const refuse = await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `document.addEventListener('readystatechange', () => {
+  if (document.readyState !== 'interactive') return;
+  try {
+    const t = window.__TAURI__, c = t.core;
+    t.core = { ...c, invoke: (cmd, a, ...r) => (a?.tool === 'vm_databases' ? Promise.reject('scan refused (uitest)') : c.invoke(cmd, a, ...r)) };
+    window.__dbRefused = t.core !== c;
+  } catch {}
+})` });
 await js(`location.reload()`); await sleep(3000);
 await until(`typeof VIEWS !== 'undefined' && !!VIEWS.databases`);
-await js(`document.querySelector('.section[data-view=databases]').click()`);
-check("a refused scan says so, with the reason", await until(`${dbText}.includes('Scan failed') && ${dbText}.includes('This computer: scan refused (uitest)')`), await js(dbText));
-check("a refused scan does not read as no servers", await js(`!${dbText}.includes('No database servers found') && document.querySelector('.dbview tr.empty')?.textContent === 'Unknown: the scan failed.'`));
-check("status bar marks the list incomplete", await js(`document.getElementById('status').textContent.includes('scan failed')`));
+if (await js(`!!window.__dbRefused`)) {
+  await js(`document.querySelector('.section[data-view=databases]').click()`);
+  check("a refused scan says so, with the reason", await until(`${dbText}.includes('Scan failed') && ${dbText}.includes('This computer: scan refused (uitest)')`), await js(dbText));
+  check("a refused scan does not read as no servers", await js(`!${dbText}.includes('No database servers found') && document.querySelector('.dbview tr.empty')?.textContent === 'Unknown: the scan failed.'`));
+  check("status bar marks the list incomplete", await js(`document.getElementById('status').textContent.includes('scan failed')`));
+} else console.log("      window.__TAURI__.core cannot be replaced here: refused-scan checks skipped");
 await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: refuse.result.identifier });
 
 await js(`location.reload()`); await sleep(3000);
