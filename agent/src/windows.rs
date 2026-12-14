@@ -29,9 +29,11 @@ pub fn command(msg: &super::Msg) -> std::process::Command {
 /// PowerShell reading its whole script from stdin (exec_stdin): `-Command -` would run it line by line and break
 /// multi-line statements, so read it all and dot-source it as one script block (dot-sourced, `$script:` names the
 /// same scope as the script's own top level, as with -Command). The command line holds only this text.
+/// Its own output goes out as UTF-8 through a new stdout writer; [Console]::OutputEncoding (the console code page that
+/// native programs write and PowerShell decodes them in) stays as it is.
 pub fn stdin_command() -> std::process::Command {
     let mut c = std::process::Command::new("powershell.exe");
-    c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $s = [Console]::In.ReadToEnd(); . ([scriptblock]::Create($s))"]);
+    c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); $w = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)); $w.AutoFlush = $true; [Console]::SetOut($w); $s = [Console]::In.ReadToEnd(); . ([scriptblock]::Create($s))"]);
     c.creation_flags(CREATE_NO_WINDOW);
     c
 }
