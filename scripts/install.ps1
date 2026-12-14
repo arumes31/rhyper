@@ -25,6 +25,8 @@ Set-Location $repo   # rust-toolchain.toml applies by working directory
 # native tools (cargo, git) write progress to stderr: under 'Stop' with redirected output Windows PowerShell 5.1 turns it into a terminating error; a command that never ran (not found) leaves LASTEXITCODE at -1
 function Invoke-Step([string]$what, [scriptblock]$cmd) { Write-Host "== $what"; $ErrorActionPreference = 'Continue'; $global:LASTEXITCODE = -1; & $cmd; if ($LASTEXITCODE) { throw "$what failed ($LASTEXITCODE)" } }
 
+# not Get-FileHash: an elevated Windows PowerShell started from pwsh 7 inherits its PSModulePath and loads pwsh 7's Utility module, which lacks it
+function Get-Sha256([string]$path) { $s = [IO.File]::OpenRead($path); try { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($s)) } finally { $s.Dispose() } }
 # 0. the patched openvmm tree: a worktree of -OpenVmm with the nested patch, never -OpenVmm itself
 $patch = Join-Path $repo 'scripts\openvmm-nested.patch'
 # absolute: git -C resolves a relative path from -OpenVmm, not from here
@@ -97,7 +99,7 @@ $p = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
 if ($p.ExitCode) { throw "installer failed ($($p.ExitCode))" }
 foreach ($f in $res.GetEnumerator()) {
   $dest = Join-Path $installDir $f.Value
-  if ((Get-FileHash $f.Key).Hash -ne (Get-FileHash $dest).Hash) { throw "$dest was not updated" }
+  if ((Get-Sha256 $f.Key) -ne (Get-Sha256 $dest)) { throw "$dest was not updated" }
 }
 $svc = Get-Service rhyper -ErrorAction SilentlyContinue
 if (-not $svc) { throw 'the installer did not register the rhyper service (see scripts/service.ps1)' }
