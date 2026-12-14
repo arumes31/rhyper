@@ -31,7 +31,7 @@ pub fn command(msg: &super::Msg) -> std::process::Command {
 /// same scope as the script's own top level, as with -Command). The command line holds only this text.
 pub fn stdin_command() -> std::process::Command {
     let mut c = std::process::Command::new("powershell.exe");
-    c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); $s = [Console]::In.ReadToEnd(); . ([scriptblock]::Create($s))"]);
+    c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $s = [Console]::In.ReadToEnd(); . ([scriptblock]::Create($s))"]);
     c.creation_flags(CREATE_NO_WINDOW);
     c
 }
@@ -164,12 +164,12 @@ mod tests {
 
     #[test]
     fn exec_stdin_keeps_the_script_off_the_command_line() {
-        let sh = "$Secret = 'Pw-not-in-argv'\n$v = $null\nfunction S { $script:v = 'set' }\nfunction F($a) {\n  \"got $a $v\"\n}\nS\nF multi\n\"utf8=\" + ([int][char]'é' -eq 233)\n(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").CommandLine\nexit 4";
+        let sh = "$Secret = 'Pw-not-in-argv'\n$v = $null\nfunction S { $script:v = 'set' }\nfunction F($a) {\n  \"got $a $v\"\n}\nS\nF multi\n\"utf8=\" + ([int][char]'é' -eq 233) + ' échoé'\n(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").CommandLine\nexit 4";
         let mut m = msg(sh, "");
         m.op = "exec_stdin".into();
         let r = run(&m, "S");
         let out = r["out"].as_str().unwrap();
-        assert!(r["code"] == 4 && out.starts_with("got multi set") && out.contains("utf8=True"), "{r}");
+        assert!(r["code"] == 4 && out.starts_with("got multi set") && out.contains("utf8=True échoé"), "{r}");
         assert!(!out.contains("Pw-not-in-argv") && out.contains("ReadToEnd"), "the command line holds only the fixed reader: {out}");
     }
 
