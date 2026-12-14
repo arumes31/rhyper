@@ -15,8 +15,20 @@ $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32
 Set-Acl $data $acl
 Get-ChildItem $data -Force | ForEach-Object { icacls $_.FullName /setowner '*S-1-5-32-544' /T /C | Out-Null; icacls $_.FullName /reset /T /C | Out-Null }
 $svc = Get-Service rhyper-agent -ErrorAction SilentlyContinue
-if ($svc) { Stop-Service rhyper-agent -Force }
+$exe = Join-Path $bin 'rhyper-agent.exe'
+# a running exe can be renamed but not overwritten: put the new one in place first, so a refused stop cannot leave the guest without an agent
+if (Test-Path $exe) { Remove-Item "$exe.old" -Force -ErrorAction SilentlyContinue; Move-Item $exe "$exe.old" -Force }
 Copy-Item (Join-Path $PSScriptRoot 'rhyper-agent.exe') $bin -Force
+if ($svc) {
+    try { Stop-Service rhyper-agent -Force -ErrorAction Stop }
+    catch {
+        # the service refused the stop control (seen on Server 2022 during an update): end its process instead
+        $id = (Get-CimInstance Win32_Service -Filter "Name='rhyper-agent'").ProcessId
+        if ($id) { Stop-Process -Id $id -Force }
+        # its failure action may already have restarted it with the new exe: then Start-Service below has nothing to do
+        try { (Get-Service rhyper-agent).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { }
+    }
+}
 Copy-Item (Join-Path $PSScriptRoot 'agent.pub') $data -Force
 if (-not $svc) {
     New-Service -Name rhyper-agent -DisplayName 'rhyper Guest Agent' -Description 'Runs commands signed by the rhyper host (vm_exec).' `
@@ -24,4 +36,5 @@ if (-not $svc) {
 }
 sc.exe failure rhyper-agent reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
 Start-Service rhyper-agent
+Remove-Item "$exe.old" -Force -ErrorAction SilentlyContinue
 Write-Output 'rhyper Guest Agent installed and running'
