@@ -20,6 +20,10 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   nsExec::ExecToLog '$WINDIR\sysnative\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\service.ps1" -InstallDir "$INSTDIR"'
+  ; the status as a string: nsExec pushes "error" or "timeout" too. Without this a failed service setup ended as a successful install
+  Pop $R0
+  StrCmp $R0 "0" +2
+  Abort "rhyper service setup failed ($R0): see the log above (service.ps1)"
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
