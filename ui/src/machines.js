@@ -315,7 +315,7 @@
           return list.slice().reverse().map((c) => ({
             label: `${c.name}${c.created ? " · " + new Date(c.created * 1000).toLocaleDateString() : ""}`,
             run: async () => {
-              if (!confirm(`Apply checkpoint ${c.name} to ${r.name}? The disk's current contents are replaced${r.running ? "; the running VM is turned off and started again" : ""}.`)) return;
+              if (!confirm(`Apply checkpoint ${c.name} to ${r.name}? The disk's current contents are replaced; a running VM is turned off and started again.`)) return;
               try { await rhyper("vm_checkpoint", { ...vmArgs(r), op: "restore", checkpoint: c.name }); say(`Reverted ${r.name} to ${c.name}`, "success"); } catch (e) { fail(e); }
               await refresh();
             },

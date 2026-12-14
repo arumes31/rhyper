@@ -1110,14 +1110,15 @@ impl Store {
             }
         }
         if !was {
-            self.pause(&vm.name, true)?;
-            std::thread::sleep(std::time::Duration::from_millis(500)); // the REPL acts asynchronously; let in-flight writes land
+            // returns once OpenVMM confirms: processors and in-flight disk I/O stopped
+            if let Err(e) = self.pause(&vm.name, true) { let _ = self.pause(&vm.name, false); return Err(e); }
         }
         let stamp = || fs::metadata(disk).ok().map(|m| (m.len(), m.modified().ok()));
         let before = stamp();
         let r = fs::copy(disk, to).map_err(|e| e.to_string())
             // a write during the copy would make it neither the old disk nor the new one
-            .and_then(|_| if stamp() == before { Ok(()) } else { Err("the disk changed during the copy (the VM was not paused yet); try again".into()) })
+            // a cheap second guard (NTFS may update the time lazily): a disk that visibly changed is no checkpoint
+            .and_then(|_| if stamp() == before { Ok(()) } else { Err("the disk changed during the copy; try again".into()) })
             .and_then(|_| saved());
         if r.is_err() { let _ = fs::remove_file(to); }
         if was { return r.map(|_| String::new()); }
@@ -1134,12 +1135,27 @@ impl Store {
         self.load(name)?;
         if !running(name) { return Err(format!("{name} is not running")); }
         if paused(name) == pause { return Err(format!("{name} is {}", if pause { "already paused" } else { "not paused" })); }
-        let mut g = lock(&VMS);
-        let stdin = g.as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()).ok_or("VM console not available")?;
-        writeln!(stdin, "{}", if pause { "pause" } else { "resume" }).and_then(|_| stdin.flush()).map_err(|e| e.to_string())?;
-        let mut p = lock(&PAUSED);
-        if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
-        Ok(())
+        let log = self.dir(name).join("openvmm.log");
+        let from = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        {
+            let mut g = lock(&VMS);
+            let stdin = g.as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()).ok_or("VM console not available")?;
+            writeln!(stdin, "{}", if pause { "pause" } else { "resume" }).and_then(|_| stdin.flush()).map_err(|e| e.to_string())?;
+        }
+        {
+            let mut p = lock(&PAUSED);
+            if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
+        }
+        if !pause { return Ok(()); }
+        // the REPL answers at once and pauses in the background: OpenVMM logs when its processors and devices
+        // (in-flight disk I/O included) have stopped, and only then is the VM paused
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let tail = fs::read(&log).ok().and_then(|b| b.get(from as usize..).map(|t| String::from_utf8_lossy(t).into_owned())).unwrap_or_default();
+            if tail.contains("pause complete") || tail.contains("already paused") { return Ok(()); }
+            if std::time::Instant::now() > end || !running(name) { return Err(format!("{name}: OpenVMM did not confirm the pause within 30 s")); }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     /// Number of checkpoints of a VM (vm_list).

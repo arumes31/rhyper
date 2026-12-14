@@ -91,7 +91,7 @@ nested VM, with WSL and Docker Desktop running.
   or `RHYPER_QEMU_IMG`). OpenVMM reads raw and fixed VHD; `vm_create` converts any other disk into the
   VM's folder. A Linux direct-boot VM can also get a disk (VMBus SCSI, with `--hv`).
 - **Shutdown and checkpoints**: `vm_shutdown` powers the guest off through the agent; rhyperd ends
-  OpenVMM when a guest halts. `vm_checkpoint` saves and applies the disk of a VM, stopped or running (a live checkpoint flushes the guest through the agent and pauses the VM for the copy; applying one to a running VM restarts it), and
+  OpenVMM when a guest halts. `vm_checkpoint` saves and applies the disk of a VM, stopped or running (a live checkpoint pauses the VM for the copy, after a best-effort flush of the guest's caches when its agent answers; applying one to a running VM restarts it), and
   renames checkpoints and keeps notes and the creation time with each.
 - **Nodes**: `rhyperd serve --listen 0.0.0.0:7443` also accepts other rhyper hosts over TLS (self-signed
   certificate, pinned by SHA-256 fingerprint, plus a remote token; both from MCP `node_info` on that
