@@ -30,11 +30,12 @@ pub fn command(msg: &super::Msg) -> std::process::Command {
 /// multi-line statements, so read it all and dot-source it as one script block (dot-sourced, `$script:` names the
 /// same scope as the script's own top level, as with -Command). The command line holds only this text.
 /// Its own output and errors go out as UTF-8 through new writers (no variable the script sees); [Console]::OutputEncoding (the console code page that
-/// native programs write and PowerShell decodes them in) stays as it is. CategoryView: an error message would otherwise
-/// quote the script line it came from, and the script carries passwords in its prelude.
+/// native programs write and PowerShell decodes them in) stays as it is. Errors go to stderr as their message only (a
+/// terminating one through trap, exit 1): the default view would quote the script line, and the prelude holds passwords.
+/// A parse error's own message quotes its source line, so only its errors' messages go out.
 pub fn stdin_command() -> std::process::Command {
     let mut c = std::process::Command::new("powershell.exe");
-    c.args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorView = 'CategoryView'; [Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::SetOut((New-Object IO.StreamWriter([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)) -Property @{ AutoFlush = $true })); [Console]::SetError((New-Object IO.StreamWriter([Console]::OpenStandardError(), [Text.UTF8Encoding]::new($false)) -Property @{ AutoFlush = $true })); $s = [Console]::In.ReadToEnd(); . ([scriptblock]::Create($s))"]);
+    c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::SetOut((New-Object IO.StreamWriter([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)) -Property @{ AutoFlush = $true })); [Console]::SetError((New-Object IO.StreamWriter([Console]::OpenStandardError(), [Text.UTF8Encoding]::new($false)) -Property @{ AutoFlush = $true })); trap { if ($_.Exception -is [Management.Automation.ParseException]) { $_.Exception.Errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) } } else { [Console]::Error.WriteLine($_.Exception.Message) }; exit 1 }; $s = [Console]::In.ReadToEnd(); . ([scriptblock]::Create($s)) 2>&1 | ForEach-Object { if ($_ -is [Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($_.Exception.Message) } else { $_ } }"]);
     c.creation_flags(CREATE_NO_WINDOW);
     c
 }
@@ -172,9 +173,18 @@ mod tests {
         m.op = "exec_stdin".into();
         let r = run(&m, "S");
         let out = r["out"].as_str().unwrap();
-        assert!(r["code"] == 4 && out.starts_with("got multi set") && out.contains("utf8=True échoé") && out.contains("w=True") && r["err"].as_str().unwrap().contains("err-é"), "{r}");
+        assert!(r["code"] == 4 && out.starts_with("got multi set") && out.contains("utf8=True échoé") && out.contains("w=True") && r["err"].as_str().unwrap().contains("err-é") && r["err"].as_str().unwrap().contains("boom"), "{r}");
         assert!(!r["err"].as_str().unwrap().contains("Pw-not-in-argv"), "an error must not quote the script (its secrets): {r}");
         assert!(!out.contains("Pw-not-in-argv") && out.contains("ReadToEnd"), "the command line holds only the fixed reader: {out}");
+    }
+
+    #[test]
+    fn exec_stdin_parse_error_does_not_quote_the_script() {
+        let mut m = msg("$P = 'Pw-parse-secret'; )\n'never'", "");
+        m.op = "exec_stdin".into();
+        let r = run(&m, "S");
+        let err = r["err"].as_str().unwrap();
+        assert!(r["code"] == 1 && err.contains("Unexpected token") && !err.contains("Pw-parse-secret"), "{r}");
     }
 
     #[test]
