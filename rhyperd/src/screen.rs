@@ -22,7 +22,7 @@ pub fn tools(name: &Value) -> Value {
           "inputSchema": { "type": "object", "required": ["name", "text"], "properties": { "name": name, "text": { "type": "string" } } } },
         { "name": "vm_keys", "description": "Press key combos in order on a VM's keyboard (needs vnc_port), e.g. ctrl+alt+del, win+r, enter, alt+f4, f12, shift+tab. Modifiers: ctrl, alt, shift, win. Keys: a-z, 0-9, punctuation, enter, esc, tab, space, backspace, delete, insert, home, end, pgup, pgdn, up, down, left, right, f1-f12.",
           "inputSchema": { "type": "object", "required": ["name", "keys"], "properties": { "name": name, "keys": { "type": "array", "items": { "type": "string" } } } } },
-        { "name": "vm_mouse", "description": "Move or click the mouse at x, y in vm_screenshot pixels (needs vnc_port). The pointer is Hyper-V's absolute synthetic mouse: it works in Windows and Linux desktops, not in UEFI/BIOS screens or text consoles.",
+        { "name": "vm_mouse", "description": "Move or click the mouse at x, y in vm_screenshot pixels (needs vnc_port). The pointer is Hyper-V's absolute synthetic mouse (nested_virt VMs: a virtio tablet): it works in Windows and Linux desktops, not in UEFI/BIOS screens or text consoles.",
           "inputSchema": { "type": "object", "required": ["name", "x", "y"], "properties": { "name": name, "x": { "type": "integer" }, "y": { "type": "integer" },
             "action": { "type": "string", "enum": ["move", "click", "double", "right", "drag"], "default": "click" },
             "button": { "type": "string", "enum": ["left", "middle", "right"], "default": "left" },

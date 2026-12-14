@@ -199,11 +199,14 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
   (`windows_catalog`: 7zip, vscode, vcredist-all, docker-desktop, claude-cli, codex-cli, ...) or
   winget ids; without winget (Server 2019/2022 when the bootstrap fails) ids install from their
   winget-pkgs manifest; FortiClient VPN (not in winget) comes from Fortinet's signed
-  installer, claude-cli and codex-cli from their official install scripts. `features` (telnet, hyper-v, wsl, iis, containers, netfx3, sandbox, or raw
+  installer, claude-cli and codex-cli from their official install scripts, docker-ce (Docker Engine for Windows
+  containers in process isolation, no Hyper-V; with the `containers` feature) from download.docker.com, checked against
+  the SHA-256 pinned in rhyperd (`DOCKER_VERSION`/`DOCKER_SHA256` in windows.rs, which says how to update them). `features` (telnet, hyper-v, wsl, iis, containers, netfx3, sandbox, or raw
   names) are enabled first, with `Enable-WindowsOptionalFeature` on clients and
-  `Install-WindowsFeature` on Server. `nested_virt` is off unless given: OpenVMM on WHP cannot combine
-  nested virtualization with VMBus (the network and disks), so Hyper-V, WSL 2, Sandbox and Docker Desktop
-  install but do not run (see docs/WINDOWS-LAB.md). `vm_install_apps` runs the same installer on a running VM over SSH. Server ISOs
+  `Install-WindowsFeature` on Server. `nested_virt` is refused for Windows: OpenVMM on WHP has no VMBus with
+  nested virtualization and Windows Server 2022 Setup did not get past its boot logo without it in tests, so Hyper-V, WSL 2, Sandbox and Docker Desktop do not
+  run in Windows guests. Docker in a Windows guest: `docker-ce` for Windows containers, and `vm_docker_link` to a
+  `nested_virt` Linux Docker VM for Linux containers (see docs/WINDOWS-LAB.md). `vm_install_apps` runs the same installer on a running VM over SSH. Server ISOs
   default to Standard (Desktop Experience); `tpm: false` for Server 2019. The guest agent is installed from the answer media, so `vm_exec`
   and `vm_guest_info` work once setup reaches its SSH phase. Measured on this host: Server
   2019/2022/2025 eval ISOs install in 7-35 min and finish all updates in 84-105 min. Security: the answer media (an ISO

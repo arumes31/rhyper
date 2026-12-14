@@ -259,6 +259,10 @@ pub struct Settings {
     pub secure_boot_template: String,
     pub tpm: bool,
     pub nested_virt: bool,
+    /// nested_virt Linux: the boot disk also on virtio-blk. Linux's ata_piix ignores IDE disks under Hyper-V's BIOS
+    /// (it expects storvsc over VMBus), so the BIOS boots from IDE and Linux mounts the same disk over virtio-blk.
+    /// Windows has no inbox virtio-blk driver and stays on IDE.
+    pub virtio_root: bool,
     /// More hard disks and DVD drives (ISO files).
     pub drives: Vec<Drive>,
     /// A network adapter on rhyper's NAT (user-mode, outbound plus port forwards).
@@ -326,9 +330,19 @@ pub struct Drive {
 }
 
 impl Settings {
+    /// Whether the boot disk is mirrored on virtio-blk (`/dev/vda` in the guest): nested BIOS VMs with virtio_root.
+    pub fn virtio_root_disk(&self) -> bool { self.nested_virt && self.firmware == "bios" && self.virtio_root }
+
     pub fn validate(&self, linux: bool) -> Result<(), String> {
         let one_of = |v: &str, ok: &[&str], what: &str| if v.is_empty() || ok.contains(&v) { Ok(()) } else { Err(format!("{what} must be one of {}", ok.join(", "))) };
         one_of(&self.firmware, &["uefi", "bios"], "firmware")?;
+        if self.nested_virt {
+            // OpenVMM on WHP has no VMBus with nested virtualization; only the BIOS chipset has a display (VGA) and
+            // disks (IDE) without it
+            if linux { return Err("nested_virt needs a disk-booted VM with firmware bios, not a direct kernel boot".into()); }
+            if self.firmware != "bios" { return Err("nested_virt needs firmware bios: without VMBus only the BIOS chipset has a display (VGA) and IDE disks".into()); }
+        }
+        if self.virtio_root && !self.virtio_root_disk() { return Err("virtio_root is for nested_virt VMs with firmware bios".into()); }
         one_of(&self.secure_boot_template, &["windows", "uefi-ca"], "secure_boot_template")?;
         one_of(&self.on_guest_reset, &["reset", "halt"], "on_guest_reset")?;
         one_of(&self.smt, &["auto", "force", "off"], "smt")?;
@@ -531,10 +545,23 @@ impl Store {
         let st = &vm.settings;
         let linux = vm.kernel.is_some();
         let bios = st.firmware == "bios";
+        let nested = st.nested_virt;
+        // OpenVMM on WHP has no VMBus with nested virtualization (the hypervisor refuses the hypercall exit HvPostMessage
+        // needs), and only the Generation 1 chipset has a display (VGA) and disks (IDE) without it
+        if nested && !bios { return Err("nested_virt needs firmware bios: without VMBus only the BIOS chipset has a display (VGA) and IDE disks".into()); }
+        // saved settings are not validated again at start
+        if nested && linux { return Err("nested_virt needs a disk-booted VM with firmware bios, not a direct kernel boot".into()); }
         let mut a: Vec<String> = Vec::new();
         let mut push = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
+        // nested Linux mounts the boot disk over virtio-blk: IDE keeps it read-only for the BIOS and boot loader, so
+        // the one file never has two writers
+        let mirrored = st.virtio_root_disk();
+        // two opens of one file: plain files share (raw), VHD/VHDX through the Windows VHD driver may not
+        if mirrored && vm.disk.as_deref().is_some_and(|d| [".vhd", ".vhdx", ".vmdk"].iter().any(|e| d.to_ascii_lowercase().ends_with(e))) {
+            return Err("virtio_root needs a raw disk image (like disk.img), not a VHD, VHDX or VMDK".into());
+        }
         // every SCSI/IDE drive: (path, dvd, read_only); the boot disk first. NVMe drives go separately.
-        let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, false))
+        let drives: Vec<(String, bool, bool)> = vm.disk.iter().map(|d| (d.clone(), false, mirrored))
             .chain(st.drives.iter().filter(|d| d.bus != "nvme").map(|d| (d.path.clone(), d.dvd, d.read_only))).collect();
         let nvme: Vec<String> = st.drives.iter().filter(|d| d.bus == "nvme").map(|d| format!("file:{}{}", d.path, if d.read_only { ",ro" } else { "" })).collect();
         let flags = |dvd: bool, ro: bool| format!("{}{}", if dvd { ",dvd" } else { "" }, if ro && !dvd { ",ro" } else { "" });
@@ -543,6 +570,10 @@ impl Store {
             let bios = winsxs("amd64_hyperv-vmfirmware-pcat_", "vmfirmwarepcat.dll").ok_or("Generation 1 BIOS (vmfirmwarepcat.dll) not found in Windows")?;
             let vga = winsxs("amd64_hyperv-vmemulateddevices_", "vmemulateddevices.dll").ok_or("Generation 1 VGA BIOS (vmemulateddevices.dll) not found in Windows")?;
             push(&["--pcat", "--pcat-firmware", &bios, "--vga-firmware", &vga]);
+            if nested {
+                push(&["--no-vmbus"]);
+                if mirrored { if let Some(d) = &vm.disk { push(&["--virtio-blk", &format!("file:{d}")]); } }
+            }
             if !st.boot_order.is_empty() { push(&["--pcat-boot-order", &st.boot_order.join(",")]); }
             if drives.len() > 4 { return Err("BIOS VMs have 2 IDE channels: at most 4 drives".into()); }
             for (i, (p, dvd, ro)) in drives.iter().enumerate() {
@@ -581,7 +612,9 @@ impl Store {
         if !st.switch.is_empty() {
             let sw = crate::switch::get(&st.switch)?;
             let mac = if st.mac.is_empty() { String::new() } else { format!("mac={}:", st.mac) };
-            push(&["--net", &format!("{mac}dio:{}", sw.id)]);
+            // without VMBus the NIC is virtio-net on PCI (Windows: NetKVM from virtio-win)
+            if nested { push(&["--virtio-net", &format!("{mac}dio:{}", sw.id)]); }
+            else { push(&["--net", &format!("{mac}dio:{}", sw.id)]); }
         }
         if st.network {
             let mut net = String::new();
@@ -591,11 +624,15 @@ impl Store {
                 net.push(':');
                 net.push_str(&st.port_forwards.iter().map(|f| format!("hostfwd={f}")).collect::<Vec<_>>().join(","));
             }
-            push(&["--net", &net]);
+            if nested { push(&["--virtio-net", &net]); } else { push(&["--net", &net]); }
         }
         // VMBus devices on a Linux direct-boot VM need the Hyper-V enlightenments
         if linux && (!drives.is_empty() || !nvme.is_empty() || st.network || !st.switch.is_empty()) { push(&["--hv"]); }
-        if let Some(port) = st.vnc_port { push(&["--gfx", "--vnc-port", &port.to_string()]); }
+        // --gfx adds the VMBus synthetic video, keyboard and mouse; without VMBus VNC shows the VGA framebuffer, with
+        // virtio-input keyboard and tablet (Linux inbox, Windows vioinput from virtio-win) over the PS/2 keyboard
+        if let Some(port) = st.vnc_port {
+            if nested { push(&["--vnc", "--vnc-port", &port.to_string(), "--virtio-input"]); } else { push(&["--gfx", "--vnc-port", &port.to_string()]); }
+        }
         if st.nested_virt { push(&["--nested-virt"]); }
         if st.on_guest_reset == "halt" { push(&["--guest-reset-action", "halt"]); }
         if !st.smt.is_empty() { push(&["--smt", &st.smt]); }
@@ -753,6 +790,17 @@ impl Store {
     pub fn start_locked(&self, name: &str, force: bool) -> Result<u32, String> {
         let l = op_lock(name);
         let _g = lock(&l);
+        self.start(name, force)
+    }
+
+    /// Start a VM whose VNC port an installer picked with free_port: another process can take that port before the
+    /// start, so pick once more on a vnc_port conflict. `picked` false: the caller chose the port; a conflict is an error.
+    pub fn start_picked_vnc(&self, name: &str, force: bool, picked: bool) -> Result<u32, String> {
+        let r = self.start(name, force);
+        if !picked || !r.as_ref().is_err_and(|e| e.contains("vnc_port")) { return r; }
+        let mut vm = self.load(name)?;
+        vm.settings.vnc_port = Some(crate::agent::free_port()?);
+        self.save(&vm)?;
         self.start(name, force)
     }
 
@@ -1128,6 +1176,35 @@ fn no_comma(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_runs_gen1_without_vmbus() {
+        let store = Store { root: std::env::temp_dir(), openvmm: PathBuf::from(r"C:\x\openvmm.exe") };
+        let mut st = Settings { nested_virt: true, virtio_root: true, network: true, vnc_port: Some(5999), ..Default::default() };
+        st.drives.push(Drive { path: "seed.iso".into(), dvd: true, read_only: true, ..Default::default() });
+        let vm = VmConfig { name: "n".into(), cpus: 1, memory_mb: 512, kernel: None, initrd: None, cmdline: String::new(),
+            disk: Some("disk.img".into()), pid: None, run: None, agent: true, settings: st };
+        assert!(store.settings_args(&vm).unwrap_err().contains("bios"), "UEFI is refused");
+        assert!(vm.settings.validate(false).unwrap_err().contains("bios"), "refused when saved too");
+        let bios = Settings { firmware: "bios".into(), drives: vec![], ..vm.settings.clone() };
+        assert_eq!(bios.validate(false), Ok(()));
+        assert!(bios.validate(true).unwrap_err().contains("direct kernel"));
+        let plain = Settings { virtio_root: true, ..Default::default() };
+        assert!(plain.validate(false).unwrap_err().contains("virtio_root"), "virtio_root needs nested bios");
+        assert!(bios.virtio_root_disk() == bios.virtio_root && !plain.virtio_root_disk());
+        let mut vm = vm;
+        vm.settings.firmware = "bios".into();
+        let k = VmConfig { kernel: Some("vmlinuz".into()), ..vm.clone() };
+        assert!(store.settings_args(&k).unwrap_err().contains("direct kernel"), "refused at start too");
+        let v = VmConfig { disk: Some(r"C:\vm\disk.VHDX".into()), ..vm.clone() };
+        assert!(store.settings_args(&v).unwrap_err().contains("raw disk"));
+        // the BIOS ROMs come from WinSxS: skip where Windows has none (CI images without Hyper-V files)
+        let Ok(a) = store.settings_args(&vm) else { return };
+        let a = a.join(" ");
+        assert!(a.contains("--pcat ") && a.contains("--no-vmbus") && !a.contains("vmbus-scsi"), "{a}");
+        assert!(a.contains("--ide file:disk.img,ro,p,0") && a.contains("--ide file:seed.iso,dvd,p,1") && a.contains("--virtio-blk file:disk.img"), "{a}");
+        assert!(a.contains("--virtio-net consomme") && !a.contains("--net "), "{a}");
+        assert!(a.contains("--vnc --vnc-port 5999 --virtio-input") && !a.contains("--gfx"), "{a}");
+    }
     #[test]
     fn tail_reads_the_end() {
         let f = std::env::temp_dir().join(format!("rhyper-tail-{}", std::process::id()));

@@ -1,0 +1,934 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2b7ac72..ce48a62 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6523,6 +6523,7 @@ dependencies = [
+  "virtio",
+  "virtio_blk",
+  "virtio_console",
++ "virtio_input",
+  "virtio_net",
+  "virtio_p9",
+  "virtio_pmem",
+@@ -10595,6 +10596,25 @@ dependencies = [
+  "vmcore",
+ ]
+ 
++[[package]]
++name = "virtio_input"
++version = "0.0.0"
++dependencies = [
++ "anyhow",
++ "async-trait",
++ "futures",
++ "guestmem",
++ "input_core",
++ "inspect",
++ "pal_async",
++ "task_control",
++ "tracelimit",
++ "virtio",
++ "virtio_resources",
++ "vm_resource",
++ "vmcore",
++]
++
+ [[package]]
+ name = "virtio_net"
+ version = "0.0.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 2a230c1..fa5760f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -411,6 +411,7 @@ virtio_net = { path = "vm/devices/virtio/virtio_net" }
+ virtio_pmem = { path = "vm/devices/virtio/virtio_pmem" }
+ virtio_resources = { path = "vm/devices/virtio/virtio_resources" }
+ virtio_rng = { path = "vm/devices/virtio/virtio_rng" }
++virtio_input = { path = "vm/devices/virtio/virtio_input" }
+ virtio_rtc = { path = "vm/devices/virtio/virtio_rtc" }
+ virtio_vsock = { path = "vm/devices/virtio/virtio_vsock" }
+ virtiofs = { path = "vm/devices/virtio/virtiofs" }
+diff --git a/openvmm/openvmm_core/src/worker/dispatch.rs b/openvmm/openvmm_core/src/worker/dispatch.rs
+index f1162e1..00a1b05 100644
+--- a/openvmm/openvmm_core/src/worker/dispatch.rs
++++ b/openvmm/openvmm_core/src/worker/dispatch.rs
+@@ -3251,7 +3251,8 @@ fn make_ids(
+                     };
+ 
+                     chipset_builder
+-                        .arc_mutex_device(format!("{id}-pci"))
++                        // the slot keeps two devices of one type (e.g. two NICs) apart
++                        .arc_mutex_device(format!("{id}-pci-{device_number}"))
+                         .with_pci_addr(0, device_number, 0)
+                         .on_pci_bus(bus)
+                         .try_add(|services| {
+diff --git a/openvmm/openvmm_entry/src/cli_args.rs b/openvmm/openvmm_entry/src/cli_args.rs
+index 8cc7095..5387862 100644
+--- a/openvmm/openvmm_entry/src/cli_args.rs
++++ b/openvmm/openvmm_entry/src/cli_args.rs
+@@ -379,7 +379,6 @@ pub struct Options {
+             "vmbus_com2_serial",
+             "vtl2",
+             "get",
+-            "pcat",
+         ],
+     )]
+     pub no_vmbus: bool,
+@@ -853,6 +852,11 @@ pub struct Options {
+     #[clap(long)]
+     pub virtio_rng: bool,
+ 
++    /// add virtio-input keyboard and tablet devices fed by the VNC server,
++    /// for guests without VMBus synthetic input (bus: auto | mmio | pci | vpci; not pcie: it adds two devices)
++    #[clap(long, value_name = "BUS", num_args = 0..=1, default_missing_value = "auto")]
++    pub virtio_input: Option<VirtioBusCli>,
++
+     /// add a virtio-rng device under the selected bus (auto | mmio | pci | pcie:port | vpci)
+     #[clap(long, value_name = "BUS", default_value = "auto")]
+     pub virtio_rng_bus: VirtioBusCli,
+diff --git a/openvmm/openvmm_entry/src/lib.rs b/openvmm/openvmm_entry/src/lib.rs
+index e1c74f6..caf0b53 100644
+--- a/openvmm/openvmm_entry/src/lib.rs
++++ b/openvmm/openvmm_entry/src/lib.rs
+@@ -1928,7 +1928,8 @@ async fn vm_config_from_command_line(
+             VirtioBusCli::Auto => {
+                 // Use VPCI when possible (currently only on Windows and macOS due
+                 // to KVM backend limitations).
+-                if with_hv && (cfg!(windows) || cfg!(target_os = "macos")) {
++                // VPCI rides on VMBus: without it, use plain PCI.
++                if with_hv && !opt.no_vmbus && (cfg!(windows) || cfg!(target_os = "macos")) {
+                     vpci_devices.push(VpciDeviceConfig {
+                         vtl: DeviceVtl::Vtl0,
+                         instance_id: Guid::new_random(),
+@@ -2052,6 +2053,24 @@ async fn vm_config_from_command_line(
+         }
+     }
+ 
++    if let Some(bus) = &opt.virtio_input {
++        // two devices, and a PCIe port takes one
++        if matches!(bus, VirtioBusCli::Pcie(_)) {
++            anyhow::bail!("--virtio-input does not take pcie:<port>: it adds two devices (keyboard and tablet); use auto, mmio, pci or vpci");
++        }
++        // elevation 1: above the PS/2 keyboard, so input goes here once the guest driver is up
++        add_virtio_device(
++            bus.clone(),
++            virtio_resources::input::VirtioKeyboardHandle { source: MultiplexedInputHandle { elevation: 1 }.into_resource() }.into_resource(),
++            &mut pcie_devices,
++        );
++        add_virtio_device(
++            bus.clone(),
++            virtio_resources::input::VirtioTabletHandle { source: MultiplexedInputHandle { elevation: 1 }.into_resource() }.into_resource(),
++            &mut pcie_devices,
++        );
++    }
++
+     if opt.virtio_rng {
+         let resource: Resource<VirtioDeviceHandle> =
+             virtio_resources::rng::VirtioRngHandle.into_resource();
+diff --git a/openvmm/openvmm_entry/src/storage_builder.rs b/openvmm/openvmm_entry/src/storage_builder.rs
+index 1607373..c9a659d 100644
+--- a/openvmm/openvmm_entry/src/storage_builder.rs
++++ b/openvmm/openvmm_entry/src/storage_builder.rs
+@@ -19,6 +19,7 @@
+ use openvmm_defs::config::DeviceVtl;
+ use openvmm_defs::config::LoadMode;
+ use openvmm_defs::config::PcieDeviceConfig;
++use openvmm_defs::config::VirtioBus;
+ use openvmm_defs::config::VpciDeviceConfig;
+ use scsidisk_resources::SimpleScsiDiskHandle;
+ use scsidisk_resources::SimpleScsiDvdHandle;
+@@ -741,11 +742,8 @@ pub fn build_config(
+         scsi_sub_channels: u16,
+     ) -> anyhow::Result<()> {
+         config.ide_disks.append(&mut self.vtl0_ide_disks);
+-        if !self.storvsp_ide_handles.is_empty() {
+-            anyhow::ensure!(
+-                config.vmbus.is_some(),
+-                "IDE accelerator requires VMBus to be enabled"
+-            );
++        // The accelerator is optional: without VMBus the disks stay on emulated IDE only.
++        if config.vmbus.is_some() {
+             config.vmbus_devices.append(&mut self.storvsp_ide_handles);
+         }
+ 
+@@ -912,6 +910,13 @@ pub fn build_config(
+             .into_iter()
+             .enumerate()
+         {
++            // VPCI rides on VMBus: without it, use the plain PCI bus.
++            if config.vmbus.is_none() {
++                config
++                    .virtio_devices
++                    .push((VirtioBus::Pci, vblk.into_resource()));
++                continue;
++            }
+             let mut instance_id = VIRTIO_BLK_INSTANCE_ID_TEMPLATE;
+             instance_id.data1 = i as u32;
+             config.vpci_devices.push(VpciDeviceConfig {
+diff --git a/openvmm/openvmm_resources/Cargo.toml b/openvmm/openvmm_resources/Cargo.toml
+index 5f1f294..c1117cb 100644
+--- a/openvmm/openvmm_resources/Cargo.toml
++++ b/openvmm/openvmm_resources/Cargo.toml
+@@ -82,6 +82,7 @@ virtio_net.workspace = true
+ virtio_p9.workspace = true
+ virtio_pmem.workspace = true
+ virtio_rng.workspace = true
++virtio_input.workspace = true
+ virtio_rtc.workspace = true
+ virtio_vsock.workspace = true
+ 
+diff --git a/openvmm/openvmm_resources/src/lib.rs b/openvmm/openvmm_resources/src/lib.rs
+index 4704e79..5b6eef7 100644
+--- a/openvmm/openvmm_resources/src/lib.rs
++++ b/openvmm/openvmm_resources/src/lib.rs
+@@ -104,6 +104,7 @@
+     virtio_net::resolver::VirtioNetResolver,
+     virtio_pmem::resolver::VirtioPmemResolver,
+     virtio_rng::resolver::VirtioRngResolver,
++    virtio_input::resolver::VirtioInputResolver,
+     virtio_rtc::resolver::VirtioRtcResolver,
+     #[cfg(target_os = "linux")]
+     vhost_user_frontend::resolver::VhostUserFrontendResolver,
+diff --git a/vm/devices/pci/pci_core/src/spec.rs b/vm/devices/pci/pci_core/src/spec.rs
+index 62c599f..f1c02c9 100644
+--- a/vm/devices/pci/pci_core/src/spec.rs
++++ b/vm/devices/pci/pci_core/src/spec.rs
+@@ -139,6 +139,9 @@ pub enum Subclass: u8 {
+             BASE_SYSTEM_PERIPHERAL_RTC = 0x03,
+             // Other values: 0x00 - 0x06
+             BASE_SYSTEM_PERIPHERAL_OTHER = 0x80,
++
++            // Input Device Controller (Class code: 0x09)
++            INPUT_DEVICE_CONTROLLER_OTHER = 0x80,
+         }
+     }
+ 
+diff --git a/vm/devices/virtio/virtio/src/transport/pci.rs b/vm/devices/virtio/virtio/src/transport/pci.rs
+index f6bd86c..4204168 100644
+--- a/vm/devices/virtio/virtio/src/transport/pci.rs
++++ b/vm/devices/virtio/virtio/src/transport/pci.rs
+@@ -131,6 +131,10 @@ fn virtio_class_code(device_id: VirtioDeviceType) -> (ClassCode, Subclass) {
+             ClassCode::BASE_SYSTEM_PERIPHERAL,
+             Subclass::BASE_SYSTEM_PERIPHERAL_RTC,
+         ),
++        VirtioDeviceType::INPUT => (
++            ClassCode::INPUT_DEVICE_CONTROLLER,
++            Subclass::INPUT_DEVICE_CONTROLLER_OTHER,
++        ),
+         // These device types have no well-established class code; report a
+         // generic base system peripheral.
+         VirtioDeviceType::RNG
+@@ -348,10 +352,20 @@ pub fn new(
+             )));
+         }
+ 
+-        let mut bars = DeviceBars::new().bar0(
+-            bar0_length,
+-            BarMemoryKind::Intercept(mmio_registration.new_io_region("config", bar0_length)),
+-        );
++        let config_bar =
++            BarMemoryKind::Intercept(mmio_registration.new_io_region("config", bar0_length));
++        // On a legacy (INTx) PCI bus, the PCAT BIOS places 64-bit BARs at the top of 4 GiB, over its own ROM; a
++        // 32-bit BAR goes in its PCI window.
++        let mut bars = if matches!(interrupt_model, PciInterruptModel::IntX(..)) {
++            DeviceBars::new().bar32(
++                0,
++                bar0_length as u32,
++                pci_core::cfg_space_emu::Prefetchability::NonPrefetchable,
++                config_bar,
++            )
++        } else {
++            DeviceBars::new().bar0(bar0_length, config_bar)
++        };
+ 
+         let msix: Option<MsixEmulator> = if let PciInterruptModel::Msix(msi_target) =
+             interrupt_model
+diff --git a/vm/devices/virtio/virtio_input/Cargo.toml b/vm/devices/virtio/virtio_input/Cargo.toml
+new file mode 100644
+index 0000000..0ded063
+--- /dev/null
++++ b/vm/devices/virtio/virtio_input/Cargo.toml
+@@ -0,0 +1,27 @@
++# Copyright (c) Microsoft Corporation.
++# Licensed under the MIT License.
++
++[package]
++name = "virtio_input"
++edition.workspace = true
++rust-version.workspace = true
++
++[dependencies]
++virtio.workspace = true
++virtio_resources.workspace = true
++input_core.workspace = true
++guestmem.workspace = true
++
++vm_resource.workspace = true
++vmcore.workspace = true
++task_control.workspace = true
++
++anyhow.workspace = true
++async-trait.workspace = true
++futures.workspace = true
++inspect.workspace = true
++pal_async.workspace = true
++tracelimit.workspace = true
++
++[lints]
++workspace = true
+diff --git a/vm/devices/virtio/virtio_input/src/lib.rs b/vm/devices/virtio/virtio_input/src/lib.rs
+new file mode 100644
+index 0000000..feb43da
+--- /dev/null
++++ b/vm/devices/virtio/virtio_input/src/lib.rs
+@@ -0,0 +1,515 @@
++// Copyright (c) Microsoft Corporation.
++// Licensed under the MIT License.
++
++//! Virtio input device (VIRTIO 1.2 §5.8): a keyboard or an absolute pointer
++//! (tablet) fed by an [`input_core`] source, for guests without VMBus
++//! synthetic input. Linux has an inbox driver; Windows uses virtio-win's
++//! vioinput.
++
++#![forbid(unsafe_code)]
++
++pub mod resolver;
++
++use anyhow::Context as _;
++use futures::Stream;
++use input_core::InputSource;
++use input_core::KeyboardData;
++use input_core::MouseData;
++use inspect::InspectMut;
++use pal_async::wait::PolledWait;
++use std::collections::VecDeque;
++use std::future::poll_fn;
++use std::pin::Pin;
++use std::task::Poll;
++use task_control::AsyncRun;
++use task_control::Cancelled;
++use task_control::InspectTaskMut;
++use task_control::StopTask;
++use task_control::TaskControl;
++use virtio::DeviceTraits;
++use virtio::DeviceTraitsSharedMemory;
++use virtio::QueueResources;
++use virtio::VirtioDevice;
++use virtio::VirtioQueue;
++use virtio::queue::QueueState;
++use virtio::spec::VirtioDeviceFeatures;
++use vmcore::vm_task::VmTaskDriver;
++use vmcore::vm_task::VmTaskDriverSource;
++
++const EV_SYN: u16 = 0;
++const EV_KEY: u16 = 1;
++const EV_REL: u16 = 2;
++const EV_ABS: u16 = 3;
++const SYN_REPORT: u16 = 0;
++const REL_WHEEL: u16 = 8;
++const ABS_X: u16 = 0;
++const ABS_Y: u16 = 1;
++const BTN_LEFT: u16 = 0x110;
++const BTN_RIGHT: u16 = 0x111;
++const BTN_MIDDLE: u16 = 0x112;
++/// The VNC server scales pointer positions to this range (HID absolute).
++const ABS_MAX: u32 = 0x7fff;
++
++const CFG_ID_NAME: u8 = 1;
++const CFG_ID_DEVIDS: u8 = 3;
++const CFG_EV_BITS: u8 = 0x11;
++const CFG_ABS_INFO: u8 = 0x12;
++
++/// Pending events are dropped past this many while the guest posts no buffers.
++const MAX_PENDING: usize = 1024;
++/// Input reports read from the source per poll.
++const MAX_BATCH: usize = 64;
++
++/// Which device this is.
++pub enum InputSourceKind {
++    /// A keyboard (set-1 scancodes in, Linux key codes out).
++    Keyboard(Box<dyn InputSource<KeyboardData>>),
++    /// An absolute pointer with three buttons and a wheel.
++    Tablet(Box<dyn InputSource<MouseData>>),
++}
++
++/// Set-1 scancodes with the 0xE0 prefix (code 0xE0xx) to Linux key codes; plain
++/// set-1 scancodes 1..=0x58 equal their Linux key codes.
++fn linux_key(code: u16) -> Option<u16> {
++    Some(match code {
++        1..=0x58 => code,
++        0xe01c => 96,  // KP enter
++        0xe01d => 97,  // right ctrl
++        0xe035 => 98,  // KP slash
++        0xe037 => 99,  // sysrq
++        0xe038 => 100, // right alt
++        0xe047 => 102, // home
++        0xe048 => 103, // up
++        0xe049 => 104, // page up
++        0xe04b => 105, // left
++        0xe04d => 106, // right
++        0xe04f => 107, // end
++        0xe050 => 108, // down
++        0xe051 => 109, // page down
++        0xe052 => 110, // insert
++        0xe053 => 111, // delete
++        0xe05b => 125, // left meta
++        0xe05c => 126, // right meta
++        0xe05d => 127, // compose
++        _ => return None,
++    })
++}
++
++fn bitmap(bits: impl IntoIterator<Item = u16>) -> Vec<u8> {
++    let mut m = Vec::new();
++    for b in bits {
++        let i = usize::from(b / 8);
++        if m.len() <= i {
++            m.resize(i + 1, 0);
++        }
++        m[i] |= 1 << (b % 8);
++    }
++    m
++}
++
++/// A virtio-input device.
++#[derive(InspectMut)]
++pub struct VirtioInputDevice {
++    driver: VmTaskDriver,
++    #[inspect(skip)]
++    keyboard: bool,
++    select: u8,
++    subsel: u8,
++    revision: u64,
++    #[inspect(skip)]
++    pending_queues: [Option<VirtioQueue>; 2],
++    #[inspect(mut)]
++    worker: TaskControl<InputWorker, InputQueues>,
++}
++
++impl VirtioInputDevice {
++    /// A device fed by `source`.
++    pub fn new(driver_source: &VmTaskDriverSource, source: InputSourceKind) -> Self {
++        Self {
++            driver: driver_source.simple(),
++            keyboard: matches!(source, InputSourceKind::Keyboard(_)),
++            select: 0,
++            subsel: 0,
++            revision: 0,
++            pending_queues: [None, None],
++            worker: TaskControl::new(InputWorker { source, active: false, seen: Seen::default() }),
++        }
++    }
++
++    /// The config payload for the current select/subsel (§5.8.4).
++    fn payload(&self) -> Vec<u8> {
++        match (self.select, self.subsel) {
++            (CFG_ID_NAME, 0) => if self.keyboard {
++                "OpenVMM virtio keyboard"
++            } else {
++                "OpenVMM virtio tablet"
++            }
++            .as_bytes()
++            .to_vec(),
++            // bustype BUS_VIRTUAL, vendor, product, version
++            (CFG_ID_DEVIDS, 0) => [6u16, 0x1af4, if self.keyboard { 1 } else { 2 }, 1]
++                .iter()
++                .flat_map(|v| v.to_le_bytes())
++                .collect(),
++            (CFG_EV_BITS, s) => match (self.keyboard, u16::from(s)) {
++                (true, EV_KEY) => bitmap((1..=0x58).chain([96, 97, 98, 99, 100]).chain(102..=111).chain(125..=127)),
++                (false, EV_KEY) => bitmap([BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]),
++                (false, EV_ABS) => bitmap([ABS_X, ABS_Y]),
++                (false, EV_REL) => bitmap([REL_WHEEL]),
++                _ => Vec::new(),
++            },
++            (CFG_ABS_INFO, s) if !self.keyboard && (u16::from(s) == ABS_X || u16::from(s) == ABS_Y) => {
++                // min, max, fuzz, flat, res
++                [0u32, ABS_MAX, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect()
++            }
++            _ => Vec::new(),
++        }
++    }
++
++    /// The whole config space: select, subsel, size, 5 reserved, 128 bytes of payload.
++    fn config(&self) -> [u8; 136] {
++        let mut c = [0u8; 136];
++        let p = self.payload();
++        let n = p.len().min(128);
++        c[0] = self.select;
++        c[1] = self.subsel;
++        c[2] = n as u8;
++        c[8..8 + n].copy_from_slice(&p[..n]);
++        c
++    }
++}
++
++impl VirtioDevice for VirtioInputDevice {
++    fn traits(&self) -> DeviceTraits {
++        DeviceTraits {
++            device_id: virtio::spec::VirtioDeviceType::INPUT,
++            device_features: VirtioDeviceFeatures::new()
++                .with_ring_event_idx(true)
++                .with_ring_indirect_desc(true),
++            max_queues: 2,
++            device_register_length: 136,
++            shared_memory: DeviceTraitsSharedMemory::default(),
++        }
++    }
++
++    fn config_revision(&self) -> virtio::ConfigRevision {
++        virtio::ConfigRevision::new(self.revision)
++    }
++
++    async fn read_config(&mut self, offset: u16, dst: &mut [u8]) -> virtio::ConfigRevision {
++        virtio::read_config_bytes(&self.config(), offset, dst);
++        virtio::ConfigRevision::new(self.revision)
++    }
++
++    async fn write_registers_u32(&mut self, offset: u16, val: u32) {
++        if offset == 0 {
++            let [select, subsel, ..] = val.to_le_bytes();
++            if (select, subsel) != (self.select, self.subsel) {
++                self.select = select;
++                self.subsel = subsel;
++                self.revision += 1;
++            }
++        }
++    }
++
++    async fn start_queue(
++        &mut self,
++        idx: u16,
++        resources: QueueResources,
++        features: &VirtioDeviceFeatures,
++        initial_state: Option<QueueState>,
++    ) -> anyhow::Result<()> {
++        let queue_event = PolledWait::new(&self.driver, resources.event)
++            .context("failed to create polled wait")?;
++        let queue = VirtioQueue::new(
++            *features,
++            resources.params,
++            resources.guest_memory.clone(),
++            resources.notify,
++            queue_event,
++            initial_state,
++        )
++        .context("failed to create virtio queue")?;
++        self.pending_queues[usize::from(idx)] = Some(queue);
++        if let [Some(_), Some(_)] = &self.pending_queues {
++            let [Some(eventq), Some(statusq)] = std::mem::take(&mut self.pending_queues) else {
++                unreachable!()
++            };
++            self.worker.insert(
++                self.driver.clone(),
++                "virtio-input",
++                InputQueues {
++                    eventq,
++                    statusq,
++                    mem: resources.guest_memory,
++                    pending: VecDeque::new(),
++                },
++            );
++            self.worker.start();
++        }
++        Ok(())
++    }
++
++    async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
++        if let Some(q) = self.pending_queues[usize::from(idx)].take() {
++            return Some(q.queue_state());
++        }
++        if !self.worker.has_state() {
++            return None;
++        }
++        self.worker.stop().await;
++        let state = self.worker.remove();
++        // the other queue is parked until its own stop_queue
++        let (this, other) = if idx == 0 {
++            (state.eventq, state.statusq)
++        } else {
++            (state.statusq, state.eventq)
++        };
++        self.pending_queues[usize::from(1 - idx)] = Some(other);
++        Some(this.queue_state())
++    }
++
++    async fn reset(&mut self) {
++        if self.worker.is_running() {
++            self.worker.stop().await;
++        }
++        if self.worker.has_state() {
++            self.worker.remove();
++        }
++        self.pending_queues = [None, None];
++        // an inactive source hands VNC input back to PS/2 for the firmware after a guest reboot
++        let w = self.worker.task_mut();
++        if w.active {
++            match &mut w.source {
++                InputSourceKind::Keyboard(s) => s.set_active(false).await,
++                InputSourceKind::Tablet(s) => s.set_active(false).await,
++            }
++            w.active = false;
++        }
++        self.select = 0;
++        self.subsel = 0;
++        self.revision += 1;
++    }
++}
++
++/// The event worker; owns the input source across queue restarts.
++#[derive(InspectMut)]
++pub struct InputWorker {
++    #[inspect(skip)]
++    source: InputSourceKind,
++    active: bool,
++    /// What the guest should see: the last tablet position and buttons, and every key's last state. After a
++    /// queue overflow drops events, this is sent again so no button or key stays stuck.
++    #[inspect(skip)]
++    seen: Seen,
++}
++
++#[derive(Default)]
++struct Seen {
++    buttons: u8,
++    xy: (u16, u16),
++    keys: std::collections::BTreeMap<u16, bool>,
++}
++
++impl Seen {
++    /// The events that restore this state in the guest.
++    fn resync(&self, out: &mut VecDeque<[u8; 8]>) {
++        for (&code, &down) in &self.keys {
++            out.push_back(event(EV_KEY, code, u32::from(down)));
++        }
++        if self.keys.is_empty() {
++            out.push_back(event(EV_ABS, ABS_X, u32::from(self.xy.0).min(ABS_MAX)));
++            out.push_back(event(EV_ABS, ABS_Y, u32::from(self.xy.1).min(ABS_MAX)));
++            for (bit, btn) in [(1u8, BTN_LEFT), (2, BTN_MIDDLE), (4, BTN_RIGHT)] {
++                out.push_back(event(EV_KEY, btn, u32::from(self.buttons & bit != 0)));
++            }
++        }
++        out.push_back(event(EV_SYN, SYN_REPORT, 0));
++    }
++}
++
++/// Keeps the queue bounded: past `MAX_PENDING`, drops everything and resends the current state (virtio 1.2
++/// advises against dropping parts of an update). Returns whether it dropped.
++fn bound(pending: &mut VecDeque<[u8; 8]>, seen: &Seen) -> bool {
++    if pending.len() <= MAX_PENDING {
++        return false;
++    }
++    pending.clear();
++    seen.resync(pending);
++    true
++}
++
++#[derive(InspectMut)]
++struct InputQueues {
++    #[inspect(skip)]
++    eventq: VirtioQueue,
++    #[inspect(skip)]
++    statusq: VirtioQueue,
++    #[inspect(skip)]
++    mem: guestmem::GuestMemory,
++    #[inspect(skip)]
++    pending: VecDeque<[u8; 8]>,
++}
++
++impl InspectTaskMut<InputQueues> for InputWorker {
++    fn inspect_mut(&mut self, req: inspect::Request<'_>, state: Option<&mut InputQueues>) {
++        req.respond().merge(self).merge(state);
++    }
++}
++
++fn event(ty: u16, code: u16, value: u32) -> [u8; 8] {
++    let mut e = [0u8; 8];
++    e[0..2].copy_from_slice(&ty.to_le_bytes());
++    e[2..4].copy_from_slice(&code.to_le_bytes());
++    e[4..8].copy_from_slice(&value.to_le_bytes());
++    e
++}
++
++/// Tablet state between events: the last button mask, for edges.
++fn mouse_events(last: &mut u8, m: MouseData, out: &mut VecDeque<[u8; 8]>) {
++    out.push_back(event(EV_ABS, ABS_X, u32::from(m.x).min(ABS_MAX)));
++    out.push_back(event(EV_ABS, ABS_Y, u32::from(m.y).min(ABS_MAX)));
++    for (bit, btn) in [(1u8, BTN_LEFT), (2, BTN_MIDDLE), (4, BTN_RIGHT)] {
++        if (m.button_mask ^ *last) & bit != 0 {
++            out.push_back(event(EV_KEY, btn, u32::from(m.button_mask & bit != 0)));
++        }
++    }
++    // VNC reports wheel clicks as momentary buttons 4 (up) and 5 (down)
++    if m.button_mask & 8 != 0 && *last & 8 == 0 {
++        out.push_back(event(EV_REL, REL_WHEEL, 1));
++    }
++    if m.button_mask & 16 != 0 && *last & 16 == 0 {
++        out.push_back(event(EV_REL, REL_WHEEL, u32::MAX)); // -1
++    }
++    *last = m.button_mask;
++    out.push_back(event(EV_SYN, SYN_REPORT, 0));
++}
++
++impl AsyncRun<InputQueues> for InputWorker {
++    async fn run(
++        &mut self,
++        stop: &mut StopTask<'_>,
++        state: &mut InputQueues,
++    ) -> Result<(), Cancelled> {
++        if !self.active {
++            match &mut self.source {
++                InputSourceKind::Keyboard(s) => stop.until_stopped(s.set_active(true)).await?,
++                InputSourceKind::Tablet(s) => stop.until_stopped(s.set_active(true)).await?,
++            }
++            self.active = true;
++        }
++        let source = &mut self.source;
++        let seen = &mut self.seen;
++        stop.until_stopped(poll_fn(|cx| {
++            let before = state.pending.len();
++            // a bounded batch per poll: the limit is enforced as reports arrive, and the guest queue and stop get a
++            // turn; the waker brings the rest on the next poll
++            let mut batch = 0;
++            loop {
++                if batch == MAX_BATCH {
++                    cx.waker().wake_by_ref();
++                    break;
++                }
++                batch += 1;
++                let polled = match source {
++                    InputSourceKind::Keyboard(s) => match Pin::new(&mut **s).poll_next(cx) {
++                        Poll::Ready(Some(k)) => {
++                            if let Some(code) = linux_key(k.code) {
++                                state.pending.push_back(event(EV_KEY, code, u32::from(k.make)));
++                                seen.keys.insert(code, k.make);
++                                state.pending.push_back(event(EV_SYN, SYN_REPORT, 0));
++                            }
++                            true
++                        }
++                        _ => false,
++                    },
++                    InputSourceKind::Tablet(s) => match Pin::new(&mut **s).poll_next(cx) {
++                        Poll::Ready(Some(m)) => {
++                            seen.xy = (m.x, m.y);
++                            mouse_events(&mut seen.buttons, m, &mut state.pending);
++                            true
++                        }
++                        _ => false,
++                    },
++                };
++                if !polled {
++                    break;
++                }
++            }
++            if bound(&mut state.pending, seen) && before == 0 {
++                tracelimit::warn_ratelimited!("virtio-input: guest posts no buffers, dropping events");
++            }
++            while !state.pending.is_empty() {
++                match Pin::new(&mut state.eventq).poll_next(cx) {
++                    Poll::Ready(Some(Ok(work))) => {
++                        let e = state.pending.pop_front().unwrap();
++                        let n = if work.get_payload_length(true) >= 8 && work.write(&state.mem, &e).is_ok() {
++                            8
++                        } else {
++                            0
++                        };
++                        state.eventq.complete(work, n);
++                    }
++                    Poll::Ready(Some(Err(err))) => {
++                        tracelimit::error_ratelimited!(err = &err as &dyn std::error::Error, "eventq error");
++                        return Poll::Ready(());
++                    }
++                    Poll::Ready(None) => return Poll::Ready(()),
++                    Poll::Pending => break,
++                }
++            }
++            // status (LED) updates are accepted and ignored
++            while let Poll::Ready(Some(Ok(work))) = Pin::new(&mut state.statusq).poll_next(cx) {
++                state.statusq.complete(work, 0);
++            }
++            Poll::Pending
++        }))
++        .await
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn keys_map_to_linux_codes() {
++        assert_eq!(linux_key(0x1e), Some(30)); // A
++        assert_eq!(linux_key(0xe048), Some(103)); // up
++        assert_eq!(linux_key(0xe0aa), None);
++    }
++
++    #[test]
++    fn bitmap_sets_bits() {
++        assert_eq!(bitmap([0, 9]), vec![1, 2]);
++    }
++
++    #[test]
++    fn mouse_click_and_move() {
++        let mut out = VecDeque::new();
++        let mut last = 0;
++        mouse_events(&mut last, MouseData { button_mask: 1, x: 10, y: 20 }, &mut out);
++        let v: Vec<_> = out.iter().map(|e| (u16::from_le_bytes([e[0], e[1]]), u16::from_le_bytes([e[2], e[3]]))).collect();
++        assert_eq!(v, vec![(EV_ABS, ABS_X), (EV_ABS, ABS_Y), (EV_KEY, BTN_LEFT), (EV_SYN, SYN_REPORT)]);
++        out.clear();
++        mouse_events(&mut last, MouseData { button_mask: 1, x: 11, y: 20 }, &mut out);
++        assert_eq!(out.len(), 3, "no button edge");
++    }
++
++    #[test]
++    fn overflow_resends_state_instead_of_losing_a_release() {
++        let seen = Seen { buttons: 0, xy: (5, 6), keys: Default::default() };
++        let mut q: VecDeque<_> = (0..=MAX_PENDING).map(|_| event(EV_KEY, BTN_LEFT, 1)).collect();
++        assert!(bound(&mut q, &seen));
++        let v: Vec<_> = q.iter().map(|e| (u16::from_le_bytes([e[2], e[3]]), e[4])).collect();
++        assert!(v.contains(&(BTN_LEFT, 0)), "left released: {v:?}");
++        let mut kb = Seen::default();
++        kb.keys.insert(30, false);
++        let mut q: VecDeque<_> = (0..=MAX_PENDING).map(|_| event(EV_KEY, 30, 1)).collect();
++        assert!(bound(&mut q, &kb));
++        assert_eq!(q.len(), 2);
++        assert_eq!(q[0], event(EV_KEY, 30, 0));
++        let mut small = VecDeque::from([event(EV_SYN, SYN_REPORT, 0)]);
++        assert!(!bound(&mut small, &kb));
++    }
++}
+diff --git a/vm/devices/virtio/virtio_input/src/resolver.rs b/vm/devices/virtio/virtio_input/src/resolver.rs
+new file mode 100644
+index 0000000..77e4905
+--- /dev/null
++++ b/vm/devices/virtio/virtio_input/src/resolver.rs
+@@ -0,0 +1,57 @@
++// Copyright (c) Microsoft Corporation.
++// Licensed under the MIT License.
++
++//! Resource resolver for virtio-input devices.
++
++use crate::InputSourceKind;
++use crate::VirtioInputDevice;
++use async_trait::async_trait;
++use virtio::resolve::ResolvedVirtioDevice;
++use virtio::resolve::VirtioResolveInput;
++use virtio_resources::input::VirtioKeyboardHandle;
++use virtio_resources::input::VirtioTabletHandle;
++use vm_resource::AsyncResolveResource;
++use vm_resource::ResourceResolver;
++use vm_resource::declare_static_async_resolver;
++use vm_resource::kind::VirtioDeviceHandle;
++
++/// Resolver for virtio-input devices.
++pub struct VirtioInputResolver;
++
++declare_static_async_resolver! {
++    VirtioInputResolver,
++    (VirtioDeviceHandle, VirtioKeyboardHandle),
++    (VirtioDeviceHandle, VirtioTabletHandle),
++}
++
++#[async_trait]
++impl AsyncResolveResource<VirtioDeviceHandle, VirtioKeyboardHandle> for VirtioInputResolver {
++    type Output = ResolvedVirtioDevice;
++    type Error = anyhow::Error;
++
++    async fn resolve(
++        &self,
++        resolver: &ResourceResolver,
++        resource: VirtioKeyboardHandle,
++        input: VirtioResolveInput<'_>,
++    ) -> Result<Self::Output, Self::Error> {
++        let source = resolver.resolve(resource.source, "virtio-keyboard").await?;
++        Ok(VirtioInputDevice::new(input.driver_source, InputSourceKind::Keyboard(source.0)).into())
++    }
++}
++
++#[async_trait]
++impl AsyncResolveResource<VirtioDeviceHandle, VirtioTabletHandle> for VirtioInputResolver {
++    type Output = ResolvedVirtioDevice;
++    type Error = anyhow::Error;
++
++    async fn resolve(
++        &self,
++        resolver: &ResourceResolver,
++        resource: VirtioTabletHandle,
++        input: VirtioResolveInput<'_>,
++    ) -> Result<Self::Output, Self::Error> {
++        let source = resolver.resolve(resource.source, "virtio-tablet").await?;
++        Ok(VirtioInputDevice::new(input.driver_source, InputSourceKind::Tablet(source.0)).into())
++    }
++}
+diff --git a/vm/devices/virtio/virtio_resources/src/lib.rs b/vm/devices/virtio/virtio_resources/src/lib.rs
+index 6773e30..5a4a8ee 100644
+--- a/vm/devices/virtio/virtio_resources/src/lib.rs
++++ b/vm/devices/virtio/virtio_resources/src/lib.rs
+@@ -129,6 +129,35 @@ impl ResourceId<VirtioDeviceHandle> for VirtioRngHandle {
+     }
+ }
+ 
++pub mod input {
++    use mesh::MeshPayload;
++    use vm_resource::Resource;
++    use vm_resource::ResourceId;
++    use vm_resource::kind::KeyboardInputHandleKind;
++    use vm_resource::kind::MouseInputHandleKind;
++    use vm_resource::kind::VirtioDeviceHandle;
++
++    /// A virtio-input keyboard.
++    #[derive(MeshPayload)]
++    pub struct VirtioKeyboardHandle {
++        pub source: Resource<KeyboardInputHandleKind>,
++    }
++
++    impl ResourceId<VirtioDeviceHandle> for VirtioKeyboardHandle {
++        const ID: &'static str = "virtio-keyboard";
++    }
++
++    /// A virtio-input absolute pointer (tablet).
++    #[derive(MeshPayload)]
++    pub struct VirtioTabletHandle {
++        pub source: Resource<MouseInputHandleKind>,
++    }
++
++    impl ResourceId<VirtioDeviceHandle> for VirtioTabletHandle {
++        const ID: &'static str = "virtio-tablet";
++    }
++}
++
+ pub mod rtc {
+     use mesh::MeshPayload;
+     use vm_resource::ResourceId;
+diff --git a/vm/devices/virtio/virtio_spec/src/lib.rs b/vm/devices/virtio/virtio_spec/src/lib.rs
+index 973d8d9..3d7a1d4 100644
+--- a/vm/devices/virtio/virtio_spec/src/lib.rs
++++ b/vm/devices/virtio/virtio_spec/src/lib.rs
+@@ -117,6 +117,7 @@ pub enum VirtioDeviceType: u16 {
+         BLK = 2,
+         CONSOLE = 3,
+         RNG = 4,
++        INPUT = 18,
+         P9 = 9,
+         RTC = 17,
+         VSOCK = 19,
+diff --git a/vmm_core/vm_manifest_builder/src/lib.rs b/vmm_core/vm_manifest_builder/src/lib.rs
+index ebcc601..8440949 100644
+--- a/vmm_core/vm_manifest_builder/src/lib.rs
++++ b/vmm_core/vm_manifest_builder/src/lib.rs
+@@ -727,8 +727,13 @@ pub fn layout_config(&self) -> LayoutConfig {
+         let default_high: u64 = 512 * 1024 * 1024;
+         let default_vtl2: u64 = 1024 * 1024 * 1024;
+         match self.ty {
+-            BaseChipsetType::HypervGen1
+-            | BaseChipsetType::HypervGen2Uefi
++            // PCAT's BIOS describes both chipset MMIO ranges to the guest, VMBus or not.
++            BaseChipsetType::HypervGen1 => LayoutConfig {
++                chipset_low_mmio_size: default_low,
++                chipset_high_mmio_size: default_high,
++                vtl2_chipset_mmio_size: 0,
++            },
++            BaseChipsetType::HypervGen2Uefi
+             | BaseChipsetType::HyperVGen2LinuxDirect
+             | BaseChipsetType::UnenlightenedLinuxDirect
+             | BaseChipsetType::EnlightenedLinuxDirect => LayoutConfig {
