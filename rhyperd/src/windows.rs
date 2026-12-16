@@ -121,8 +121,18 @@ pub fn catalog() -> Value {
 fn x(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
-/// PowerShell single-quoted string.
-fn q(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+/// PowerShell single-quoted string. PowerShell also ends one at the typographic quotes U+2018 to U+201B
+/// (a name like O’Brien), so those are doubled like the plain quote.
+pub(crate) fn q(s: &str) -> String {
+    let mut o = String::from("'");
+    for c in s.chars() { o.push(c); if matches!(c, '\'' | '\u{2018}'..='\u{201B}') { o.push(c); } }
+    o + "'"
+}
+
+#[test]
+fn q_doubles_every_quote_powershell_knows() {
+    assert_eq!((q("a'b"), q("O\u{2019}Brien"), q("x")), ("'a''b'".into(), "'O\u{2019}\u{2019}Brien'".into(), "'x'".into()));
+}
 
 pub struct Opts {
     pub edition: String, pub locale: String, pub timezone: String, pub computer_name: String,
@@ -800,8 +810,7 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
     // a free port by default (as vm_install_linux): a fixed default made a second install at the same time fail
     let mut vnc = match a.get("vnc_port").and_then(Value::as_u64) { Some(p) => u16::try_from(p).map_err(|_| "vnc_port must be 1024-65535")?, None => crate::agent::free_port()? };
-    let dir = store.vm_dir(&name);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = store.new_dir(&name)?;
     let r = (|| {
         let disk = dir.join("disk.vhd").display().to_string();
         crate::disk::create(&disk, num("disk_size_gb", 64), "vhd", None, "fixed")?;

@@ -193,8 +193,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 let from = t.disk.ok_or_else(|| format!("{src} has no disk to clone"))?;
                 crate::vm::valid_name(&n)?;
                 if store.exists(&n) { return Err(format!("VM {n} already exists")); }
-                let d = store.vm_dir(&n);
-                std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                let d = store.new_dir(&n)?;
                 let p = d.join("disk.vhd").display().to_string();
                 if let Err(e) = crate::disk::convert(&from, &p, "vhd") { let _ = std::fs::remove_dir_all(&d); return Err(e); }
                 // the clone's guest holds the template's agent public key: keep the key pair
@@ -207,8 +206,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 Some(gb) if vm.disk.is_none() && vm.kernel.is_none() => {
                     crate::vm::valid_name(&n)?;
                     if store.exists(&n) { return Err(format!("VM {n} already exists")); }
-                    let d = store.vm_dir(&n);
-                    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                    let d = store.new_dir(&n)?;
                     let p = d.join("disk.vhd").display().to_string();
                     if let Err(e) = crate::disk::create(&p, gb, "vhd", None, "fixed") { let _ = std::fs::remove_dir_all(&d); return Err(e); }
                     vm.disk = Some(p);
@@ -244,8 +242,10 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         "disk_info" => crate::disk::info(&s("path").ok_or("missing argument: path")?).map(|v| serde_json::to_string_pretty(&v).unwrap()),
         "disk_merge" => {
             let p = s("path").ok_or("missing argument: path")?;
-            let parent = crate::disk::info(&p)?["backing-filename"].as_str().unwrap_or_default().to_string();
-            store.refuse_if_in_use(&[&p, &parent])?;
+            // the parent as an absolute path: the image may name it relative to its own folder
+            let mut files = crate::disk::external_files(&p)?;
+            files.push(p.clone());
+            store.refuse_if_in_use(&files.iter().map(String::as_str).collect::<Vec<_>>())?;
             crate::disk::merge(&p).map(|_| format!("merged {p} into its parent"))
         }
         "disk_compact" => { let p = s("path").ok_or("missing argument: path")?; store.refuse_if_in_use(&[&p])?; crate::disk::compact(&p).map(|_| format!("compacted {p}")) }
@@ -302,7 +302,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             Ok(dir.display().to_string())
         }
         "vm_exec" => {
-            if a.get("user").is_some() { return crate::screen::ssh_exec(store, a, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))); }
+            if a.get("user").is_some_and(|u| !u.is_null()) { return crate::screen::ssh_exec(store, a, std::time::Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600))); }
             let cmd = s("command").ok_or("missing argument: command")?;
             let t = a.get("timeout_s").and_then(Value::as_u64).unwrap_or(60).clamp(1, 3600);
             let shell = match s("shell").as_deref() { None | Some("powershell") => "", Some("cmd") => "cmd", Some(x) => return Err(format!("shell must be powershell or cmd, not {x}")) };
@@ -331,7 +331,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
             let mb = |i: usize| l.get(i).and_then(|v| v.trim().parse::<u64>().ok()).map(|kb| kb / 1024);
             Ok(serde_json::to_string_pretty(&json!({ "os": l[0], "kernel": l[1], "hostname": l[2], "uptime_s": l[3].parse::<f64>().unwrap_or(0.0), "mem_total_mb": mb(4), "mem_available_mb": mb(5), "ipv4": l.get(6).map(|s| s.trim()).filter(|s| !s.is_empty()) })).unwrap())
         }
-        "vm_serial" => store.serial(&name()?, a.get("lines").and_then(Value::as_u64).unwrap_or(50) as usize),
+        "vm_serial" => store.serial(&name()?, a.get("lines").and_then(Value::as_u64).unwrap_or(50).min(100_000) as usize),
         _ => Err(format!("unknown tool: {tool}")),
     }
 }
@@ -383,7 +383,7 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
             let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_") || tool == "vm_open_folder";
             let forwarded = local && args.get("node").is_some();
             // per-VM operation locks, taken by the daemon that owns the VM
-            let locks: Vec<_> = if forwarded { vec![] } else { vm_locks(tool, &args).iter().map(|n| crate::vm::op_lock(n)).collect() };
+            let locks: Vec<_> = if forwarded { vec![] } else { all_locks(store, tool, &args).iter().map(|n| crate::vm::op_lock(n)).collect() };
             let _held: Vec<_> = locks.iter().map(|l| crate::vm::lock(l)).collect();
             let checked = check_keys(tool, &args).and_then(|_| if local { Ok(()) } else { remote_check(store, tool, &args) });
             let result = if let Err(e) = checked { Err(e) } else { match (local, args.get("node").and_then(Value::as_str)) {
@@ -408,6 +408,22 @@ fn vm_locks(tool: &str, a: &Value) -> Vec<String> {
     if !LOCKED.contains(&tool) { return vec![]; }
     // sorted, so two calls on the same VMs lock them in one order
     let mut v: Vec<String> = ["name", "new_name", "template", "windows", "linux"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str)).filter(|n| crate::vm::valid_name(n).is_ok()).map(str::to_string).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// vm_locks, plus the VMs whose disks a disk tool rewrites: the tool runs for minutes, and a VM started meanwhile
+/// would have its disk replaced or resized under it. One sorted list, so every call locks in the same order.
+fn all_locks(store: &Store, tool: &str, a: &Value) -> Vec<String> {
+    let mut v = vm_locks(tool, a);
+    if matches!(tool, "disk_compact" | "disk_resize" | "disk_merge") {
+        if let Some(p) = a.get("path").and_then(Value::as_str) {
+            let mut files = if tool == "disk_merge" { crate::disk::external_files(p).unwrap_or_default() } else { vec![] };
+            files.push(p.to_string());
+            v.extend(store.vms_using(&files));
+        }
+    }
     v.sort();
     v.dedup();
     v
@@ -470,7 +486,14 @@ fn remote_check(store: &Store, tool: &str, a: &Value) -> Result<(), String> {
         for p in paths.iter_mut() { if std::path::Path::new(p).is_relative() && !dd.is_empty() { *p = std::path::Path::new(&dd).join(&*p).display().to_string(); } }
     }
     paths.extend(a.get("drives").and_then(Value::as_array).into_iter().flatten().filter_map(|d| d["path"].as_str()).map(str::to_string));
-    for p in &paths { remote_path_ok(p, &roots)?; }
+    for p in &paths {
+        remote_path_ok(p, &roots)?;
+        // a differencing disk, qcow2 data file or VMDK extent makes qemu-img open more files: those count too.
+        // A file qemu-img cannot read at all has none it could follow.
+        for f in crate::disk::external_files(p).unwrap_or_default() {
+            remote_path_ok(&f, &roots).map_err(|e| format!("{p} refers to another file: {e}"))?;
+        }
+    }
     if let Some(port) = a.get("ssh_port").and_then(Value::as_u64) {
         let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
         let fwd = store.load(name)?.settings.port_forwards;

@@ -134,7 +134,12 @@ pub(crate) fn vars(a: &Value, windows: bool) -> Result<Vec<(&'static str, String
         password("admin_password", &p)?;
         v.push(("AP", p));
     }
-    if let Some(d) = s("database") { ident("database", &d)?; v.push(("DB", d)); }
+    if let Some(d) = s("database") {
+        ident("database", &d)?;
+        // redis-cli reads any other name as 0: "drop_database cache" would flush db0
+        if engine == "redis" && !d.strip_prefix("db").and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| n < 16 && d == format!("db{n}")) { return Err("database: Redis databases are db0 to db15".into()); }
+        v.push(("DB", d));
+    }
     else if matches!(action.as_str(), "create_database" | "drop_database" | "grant" | "revoke" | "backup" | "restore" | "import" | "copy" | "verify") && engine != "redis" { return Err(format!("{action} needs database")); }
     if matches!(action.as_str(), "drop_user" | "grant" | "revoke") && user.is_none() { return Err(format!("{action} needs user")); }
     if let Some(x) = s("version") {
@@ -296,7 +301,7 @@ pub fn call(store: &Store, a: &Value) -> Result<String, String> {
     let engine = a.get("engine").and_then(Value::as_str).unwrap_or("");
     let gport = a.get("port").and_then(Value::as_u64).unwrap_or_else(|| default_port(engine) as u64);
     // port forwards are VM settings: they change while the VM is stopped and apply at its next start
-    if action == "config" && a.get("forward").is_some() {
+    if action == "config" && a.get("forward").is_some_and(|f| !f.is_null()) {
         let hp = a.get("host_port").and_then(Value::as_u64).filter(|p| (1..=65535).contains(p)).ok_or("forward needs host_port")?;
         if !ENGINES.contains(&engine) { return Err(format!("engine: one of {}", ENGINES.join(", "))); }
         let f = format!("tcp::{hp}-:{gport}");
@@ -392,17 +397,17 @@ fn import(store: &Store, vm: &str, a: &Value) -> Result<Value, String> {
     if let Some(url) = a.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()).map(str::to_string) {
         let ok = (url.starts_with("https://") || url.starts_with("http://")) && url.len() < 2000 && url.chars().all(|c| c.is_ascii_graphic() && !"'\"`$\\".contains(c));
         if !ok { return Err("url: an http(s) URL without quotes, $, ` or \\".into()); }
-        if a.get("file").is_none() {
+        if a.get("file").and_then(Value::as_str).is_none() {
             let base: String = url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
             a["file"] = json!(if base.is_empty() || base.starts_with('.') { "import.dat".to_string() } else { base });
         }
         vars(&a, windows)?;
-        let f = a["file"].as_str().unwrap();
+        let f = a["file"].as_str().ok_or("file must be a string")?;
         let sh = if windows { format!("New-Item -ItemType Directory -Force '{dir}' | Out-Null; $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing '{url}' -OutFile '{dir}\\{f}'") }
             else { format!("mkdir -p '{dir}' && curl -fsSL --retry 3 -o '{dir}/{f}' '{url}' && {{ [ '{engine}' != mssql ] || chown mssql '{dir}/{f}'; }}") };
         guest(store, vm, windows, &sh, Duration::from_secs(3600))?;
     } else if a.get("host_path").and_then(Value::as_str).is_some_and(|p| !p.is_empty()) {
-        if a.get("file").is_none() {
+        if a.get("file").and_then(Value::as_str).is_none() {
             let p = a["host_path"].as_str().unwrap();
             let base: String = std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect()).unwrap_or_default();
             a["file"] = json!(if base.is_empty() || base.starts_with('.') { "import.dat".to_string() } else { base });

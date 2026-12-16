@@ -147,7 +147,7 @@ pub fn list() -> Vec<Switch> {
 
 fn save(all: &[Switch]) -> Result<(), String> {
     std::fs::create_dir_all(runtime_dir()).map_err(|e| e.to_string())?;
-    std::fs::write(registry(), serde_json::to_string_pretty(all).unwrap()).map_err(|e| e.to_string())
+    crate::write_atomic(&registry(), serde_json::to_string_pretty(all).unwrap().as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn get(name: &str) -> Result<Switch, String> {

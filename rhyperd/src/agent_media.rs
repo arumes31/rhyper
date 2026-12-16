@@ -153,7 +153,10 @@ fn ssh_install(os: &str, user: &str, port: u16, password: Option<&str>, key: Opt
     if password.is_none() && key.is_none() { return Err("ssh needs ssh_password or ssh_key".into()); }
     crate::ssh::check_user(user)?;
     if user.contains('@') { return Err("bad ssh_user".into()); }
-    let dir = std::env::temp_dir().join(format!("rhyper-agent-{}-{port}", std::process::id())).join("rhyper-agent");
+    // staged in the VM's folder (beside its known_hosts), which only the daemon's account and admins may write:
+    // in the shared temp folder another user could prepare the folder and swap the installer or the key
+    let base = kh.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("agent-stage-{}-{port}", std::process::id())).join("rhyper-agent");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = (|| {
         for (n, b) in files { std::fs::write(dir.join(n), b).map_err(|e| e.to_string())?; }

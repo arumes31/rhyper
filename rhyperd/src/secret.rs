@@ -60,7 +60,7 @@ pub fn unprotect(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
 }
 
 pub fn write(path: &Path, data: &[u8]) -> Result<(), String> {
-    std::fs::write(path, protect(data)?).map_err(|e| format!("{}: {e}", path.display()))
+    crate::write_atomic(path, &protect(data)?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Reads a secret file; a plaintext or machine-sealed one is re-sealed for this user on the way.

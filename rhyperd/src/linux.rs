@@ -100,7 +100,7 @@ pub(crate) fn random_mac() -> String {
 
 /// vm_install_linux: validates, then copies, resizes, seeds, creates and starts in the background (see vm_install_status).
 pub fn install(store: &Store, a: &Value) -> Result<String, String> {
-    if a.get("iso").is_some() { return crate::linux_iso::install(store, a); }
+    if a.get("iso").is_some_and(|v| !v.is_null()) { return crate::linux_iso::install(store, a); }
     let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     let name = s("name").ok_or("missing argument: name")?.to_string();
     crate::vm::valid_name(&name)?;
@@ -142,9 +142,10 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let op = crate::vm::op_lock(&name);
     std::thread::spawn(move || {
         let _op = crate::vm::lock(&op);
+        let made = std::cell::Cell::new(false);
         let r = (|| -> Result<String, String> {
-            let dir = store.vm_dir(&name);
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let dir = store.new_dir(&name)?;
+            made.set(true);
             let disk = dir.join("disk.img").display().to_string();
             crate::disk::convert(&image, &disk, "raw")?;
             job(&name, false, format!("resizing the disk to {gb} GB"));
@@ -170,7 +171,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
             Ok(m) => job(&name, true, m),
             Err(e) => {
                 // nothing half-made stays behind unless the VM was created
-                if !store.exists(&name) { let _ = std::fs::remove_dir_all(store.vm_dir(&name)); }
+                if made.get() && !store.exists(&name) { let _ = std::fs::remove_dir_all(store.vm_dir(&name)); }
                 job(&name, true, format!("failed: {e}"));
             }
         }

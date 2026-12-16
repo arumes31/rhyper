@@ -35,8 +35,7 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
     match tool { "vm_windows_role" => Some(run(store, a)), _ => None }
 }
 
-/// PowerShell single-quoted string.
-fn q(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+use crate::windows::q;
 
 fn list(v: &[String]) -> String { format!("@({})", v.iter().map(|s| q(s)).collect::<Vec<_>>().join(",")) }
 

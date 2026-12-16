@@ -27,12 +27,52 @@ fn qformat(f: &str) -> Result<&'static str, String> {
         .ok_or_else(|| format!("unknown format {f}; use one of: {}", FORMATS.map(|(n, _)| n).join(", ")))
 }
 
+/// Tells whether a file is a disk of one of this store's VMs (set by the daemon). Such a disk is raw or a fixed
+/// VHD by construction, and its guest writes its first bytes: qemu-img must never guess its format, or a guest
+/// that writes a qcow2 header naming a host file as its parent gets that file read (convert) or written (commit).
+pub static VM_DISK: std::sync::OnceLock<Box<dyn Fn(&Path) -> bool + Send + Sync>> = std::sync::OnceLock::new();
+
+/// The format to force on qemu-img for `path`, or None to let it probe.
+// shortcut: a disk file no VM refers to any more (its VM was deleted) is probed like any imported file; treat
+// leftover guest disks as untrusted imports if that ever matters.
+fn forced_format(path: &str) -> Option<&'static str> {
+    // a fixed VHD has only a trailing footer, which qemu-img's format probe misses (it says raw)
+    if fixed_vhd_footer(path) { return Some("vpc"); }
+    VM_DISK.get().is_some_and(|f| f(Path::new(path))).then_some("raw")
+}
+
 /// qemu-img's view of a disk: format, virtual size, and for VHD whether it is fixed.
 pub fn info(path: &str) -> Result<Value, String> {
     if !Path::new(path).is_file() { return Err(format!("file not found: {path}")); }
-    // a fixed VHD has only a trailing footer, which qemu-img's format probe misses (it says raw)
-    let args: &[&str] = if fixed_vhd_footer(path) { &["info", "-f", "vpc", "--output=json", path] } else { &["info", "--output=json", path] };
-    serde_json::from_str(&run(args)?).map_err(|e| e.to_string())
+    let mut args = vec!["info"];
+    if let Some(f) = forced_format(path) { args.extend(["-f", f]); }
+    args.extend(["--output=json", path]);
+    serde_json::from_str(&run(&args)?).map_err(|e| e.to_string())
+}
+
+/// Every other file qemu-img would open for this image: the parents of a differencing disk (the whole chain),
+/// a qcow2 external data file and VMDK extents, as absolute paths. Empty for raw and fixed-VHD disks.
+pub fn external_files(path: &str) -> Result<Vec<String>, String> {
+    if !Path::new(path).is_file() { return Ok(vec![]); }
+    let mut args = vec!["info"];
+    if let Some(f) = forced_format(path) { args.extend(["-f", f]); }
+    args.extend(["--backing-chain", "--output=json", path]);
+    let chain: Value = serde_json::from_str(&run(&args)?).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (i, img) in chain.as_array().into_iter().flatten().enumerate() {
+        let file = img["filename"].as_str().unwrap_or(path);
+        let dir = Path::new(file).parent().unwrap_or(Path::new(""));
+        let abs = |f: &str| if Path::new(f).is_absolute() { f.to_string() } else { dir.join(f).display().to_string() };
+        if i > 0 { out.push(abs(file)); }
+        // the last image's parent is listed even when qemu-img could not open it
+        if let Some(b) = img["full-backing-filename"].as_str().or(img["backing-filename"].as_str()) { out.push(abs(b)); }
+        let data = &img["format-specific"]["data"];
+        if let Some(f) = data["data-file"].as_str() { out.push(abs(f)); }
+        out.extend(data["extents"].as_array().into_iter().flatten().filter_map(|e| e["filename"].as_str()).map(abs));
+    }
+    out.retain(|f| Path::new(f) != Path::new(path));
+    out.dedup();
+    Ok(out)
 }
 
 fn fixed_vhd_footer(path: &str) -> bool {
@@ -78,8 +118,10 @@ fn create_child(path: &str, format: &str, parent: &str) -> Result<(), String> {
 
 /// Folds a differencing disk's changes into its parent (qemu-img commit); the child stays valid and empty.
 pub fn merge(path: &str) -> Result<(), String> {
-    if info(path)?["backing-filename"].is_null() { return Err(format!("{path} has no parent disk")); }
-    run(&["commit", "-q", path]).map(|_| ())
+    let i = info(path)?;
+    if i["backing-filename"].is_null() { return Err(format!("{path} has no parent disk")); }
+    // the format info() saw: commit must not probe again
+    run(&["commit", "-q", "-f", i["format"].as_str().unwrap_or("qcow2"), path]).map(|_| ())
 }
 
 /// Rewrites a disk to the same format, dropping unused blocks, then replaces it. A fixed VHD stays fixed.
@@ -126,7 +168,9 @@ pub fn convert(src: &str, dest: &str, format: &str) -> Result<(), String> {
     if !Path::new(src).is_file() { return Err(format!("file not found: {src}")); }
     if Path::new(dest).exists() { return Err(format!("{dest} already exists")); }
     let q = qformat(format)?;
-    let mut args = vec!["convert", "-q", "-O", q];
+    let mut args = vec!["convert", "-q"];
+    if let Some(f) = forced_format(src) { args.extend(["-f", f]); }
+    args.extend(["-O", q]);
     if q == "vpc" { args.extend(["-o", "subformat=fixed"]); }
     args.extend([src, dest]);
     run(&args).map(|_| ())
@@ -142,4 +186,28 @@ pub fn openvmm_native(path: &str) -> Result<bool, String> {
         Some("vpc") => std::fs::metadata(path).map(|m| m.len()).ok() == i["virtual-size"].as_u64().map(|v| v + 512),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// A guest can write any bytes at the start of its raw disk: a qcow2 header there must not make qemu-img
+    /// follow the parent it names. Skipped without qemu-img.
+    #[test]
+    fn a_vm_disk_is_never_probed() {
+        let d = std::env::temp_dir().join(format!("rhyper-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n).display().to_string();
+        std::fs::write(p("secret.raw"), vec![b'S'; 65536]).unwrap();
+        if super::run(&["create", "-q", "-f", "qcow2", "-b", &p("secret.raw"), "-F", "raw", &p("disk.img")]).is_err() { let _ = std::fs::remove_dir_all(&d); return; }
+        // an imported file: probed, and its parent is reported for the path checks
+        assert_eq!(super::external_files(&p("disk.img")).unwrap(), [p("secret.raw")]);
+        // a VM's own disk: raw whatever its first bytes say
+        let _ = super::VM_DISK.set(Box::new(|f| f.file_name().is_some_and(|n| n == "disk.img")));
+        assert_eq!(super::info(&p("disk.img")).unwrap()["format"], "raw");
+        assert!(super::external_files(&p("disk.img")).unwrap().is_empty());
+        assert!(super::merge(&p("disk.img")).is_err());
+        super::convert(&p("disk.img"), &p("out.raw"), "raw").unwrap();
+        assert!(!std::fs::read(p("out.raw")).unwrap().starts_with(b"SSSS"), "the parent's contents were copied");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

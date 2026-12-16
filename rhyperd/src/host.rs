@@ -159,13 +159,20 @@ fn set_settings(a: &Value) -> Result<String, String> {
         let p = Path::new(d);
         if !p.is_absolute() || d.starts_with("\\\\") || !p.is_dir() { return Err(format!("remote_roots: {d} must be an existing local folder")); }
     }
+    // the daemon finds VMs in RHYPER_HOME and the current vm_dir only: VMs left in the old folder would vanish
+    // from every tool, running ones included
+    let old = settings().vm_dir;
+    if !old.is_empty() && Path::new(&old) != Path::new(&s.vm_dir) {
+        let left: Vec<String> = std::fs::read_dir(&old).into_iter().flatten().flatten().filter(|e| e.path().join("vm.json").is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        if !left.is_empty() { return Err(format!("vm_dir {old} still holds VMs ({}): delete them or move their folders to the VM store first", left.join(", "))); }
+    }
     for d in [&s.vm_dir, &s.disk_dir] {
         if d.is_empty() { continue; }
         if !Path::new(d).is_absolute() { return Err(format!("{d}: give an absolute path")); }
         std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
     }
     std::fs::create_dir_all(runtime_dir()).map_err(|e| e.to_string())?;
-    std::fs::write(settings_file(), serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
+    crate::write_atomic(&settings_file(), serde_json::to_string_pretty(&s).unwrap().as_bytes()).map_err(|e| e.to_string())?;
     Ok(serde_json::to_string_pretty(&s).unwrap())
 }
 
