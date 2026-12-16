@@ -469,9 +469,10 @@ async function connectConsole(d, r, first) {
     const url = await invoke("vnc_open", { name: r.name });
     if (consoles.get(r.id) !== d) return;
     d.el.querySelector(".vnc-err")?.remove();
+    const scale = d.rfb ? d.rfb.scaleViewport : $("vnc-scale").getAttribute("aria-pressed") === "true"; // a reconnect keeps this console's own setting
     d.rfb = new RFB(d.el, url);
     splash(d);
-    d.rfb.scaleViewport = $("vnc-scale").getAttribute("aria-pressed") === "true";
+    d.rfb.scaleViewport = scale;
     d.rfb.addEventListener("connect", () => setTitle(`Console: ${r.name}`));
     d.rfb.addEventListener("disconnect", () => {
       if (consoles.get(r.id) !== d) return; // closed by the user
