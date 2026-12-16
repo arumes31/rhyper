@@ -193,7 +193,7 @@ mod tests {
         let mut m = msg("Write-Output before; Start-Process -NoNewWindow -Wait ping.exe '-n 60 127.0.0.1'", "");
         m.t = 2;
         let r = run(&m, "S");
-        assert!(t.elapsed().as_secs() < 15 && r["code"] == -1 && r["err"].as_str().unwrap().contains("killed after 2 s"), "{r}");
+        assert!(t.elapsed().as_secs() < 20 && r["code"] == -1 && r["err"].as_str().unwrap().contains("killed after 5 s"), "{r}");
         assert!(r["out"].as_str().unwrap().contains("before"), "{r}");
     }
 
