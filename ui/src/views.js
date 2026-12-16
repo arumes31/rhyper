@@ -239,11 +239,21 @@
         t.el.dataset.name = r.name;
         t.el.onclick = () => (r.vnc ? openConsole({ id: r.id, name: r.name }) : (switchView("machines"), select(r.id), runOrig("logs")));
         if (docked) screen.append(h("p", { className: "note", textContent: "Open in the console dock" }));
-        else if (r.vnc) invoke("vnc_open", { name: r.name }).then((url) => {
-          if (wall.get(r.name) !== t) return;
-          t.rfb = new RFB(screen, url);
-          Object.assign(t.rfb, { viewOnly: true, scaleViewport: true, focusOnClick: false });
-        }).catch((e) => screen.append(h("p", { className: "note", textContent: String(e) })));
+        else if (r.vnc) {
+          // a guest reboot drops the VNC connection: reconnect while the tile is on the wall
+          const connect = (first) => invoke("vnc_open", { name: r.name }).then((url) => {
+            if (wall.get(r.name) !== t) return;
+            screen.querySelector(".note")?.remove();
+            t.rfb = new RFB(screen, url);
+            Object.assign(t.rfb, { viewOnly: true, scaleViewport: true, focusOnClick: false });
+            t.rfb.addEventListener("disconnect", () => { if (wall.get(r.name) === t) setTimeout(connect, 2000); });
+          }).catch((e) => {
+            if (wall.get(r.name) !== t) return;
+            if (first) screen.append(h("p", { className: "note", textContent: String(e) }));
+            else setTimeout(connect, 2000);
+          });
+          connect(true);
+        }
         else screen.append(t.pre = h("pre", { className: "serial" }));
         wall.set(r.name, t);
       }

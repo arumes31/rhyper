@@ -459,15 +459,31 @@ async function openConsole(r) {
   $("vnc").append(d.el);
   consoles.set(r.id, d);
   showConsole(d);
+  connectConsole(d, r, true);
+}
+
+// A guest reboot restarts the VM's VNC server and drops the connection: keep reconnecting while the console stays open.
+async function connectConsole(d, r, first) {
+  const setTitle = (t) => { d.title = t; if (dock === d) $("dock-title").textContent = t; renderConsoleTabs(); };
   try {
     const url = await invoke("vnc_open", { name: r.name });
     if (consoles.get(r.id) !== d) return;
+    d.el.querySelector(".vnc-err")?.remove();
+    const scale = d.rfb ? d.rfb.scaleViewport : $("vnc-scale").getAttribute("aria-pressed") === "true"; // a reconnect keeps this console's own setting
     d.rfb = new RFB(d.el, url);
     splash(d);
-    d.rfb.scaleViewport = $("vnc-scale").getAttribute("aria-pressed") === "true";
-    d.rfb.addEventListener("disconnect", () => { d.title = `Console: ${r.name} (disconnected)`; if (dock === d) $("dock-title").textContent = d.title; });
+    d.rfb.scaleViewport = scale;
+    d.rfb.addEventListener("connect", () => setTitle(`Console: ${r.name}`));
+    d.rfb.addEventListener("disconnect", () => {
+      if (consoles.get(r.id) !== d) return; // closed by the user
+      setTitle(`Console: ${r.name} (disconnected)`);
+      d.el.querySelector(".vnc-splash")?.remove();
+      setTimeout(() => connectConsole(d, r), 2000);
+    });
   } catch (e) {
-    d.el.textContent = String(e);
+    if (consoles.get(r.id) !== d) return;
+    if (first) { d.el.append(el("div", { className: "vnc-err", textContent: String(e) })); return; }
+    setTimeout(() => connectConsole(d, r), 2000); // VM still off between stop and start
   }
 }
 
