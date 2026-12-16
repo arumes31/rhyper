@@ -9,15 +9,10 @@
   const vmList = () => rhyper("vm_list").then(JSON.parse);
 
   // ---- recent tasks: every ribbon/menu action and every action started here ----
-  const tasks = [];
-  const logTask = (text, p) => {
-    const t = { text, state: "running", at: Date.now() };
-    tasks.unshift(t);
-    tasks.length = Math.min(tasks.length, 20);
-    return Promise.resolve(p).then((v) => { t.state = "done"; return v; }, (e) => { t.state = "failed"; t.error = String(e); throw e; });
-  };
+  // the shell's task registry is the one list: it knows what really ran, failed or was cancelled
+  const tasks = () => RU.tasks?.() ?? [];
+  const logTask = (text, p) => (RU.task ? RU.task(text, p) : p);
   const runOrig = run;
-  run = (act) => { const r = current(); return logTask(`${act[0].toUpperCase() + act.slice(1)} ${r?.name ?? ""}`.trim(), runOrig(act)); };
 
   // ---- host CPU sampler: one timer while the app is open; the first sample is a since-boot average ----
   const cpu = []; // { t, v }
@@ -94,7 +89,7 @@
       tile("TOP CONSUMERS (MEMORY)", "w2", top.length ? top.map((v) => h("div", { className: "line row" }, [
         h("span", { className: "nm", textContent: v.vm.name }), meter((v.memory_bytes ?? 0) / topMax), h("span", { className: "val", textContent: fmtB(v.memory_bytes) })]))
         : [h("div", { className: "line sub", textContent: "No VM is running" })]),
-      tile("RECENT TASKS", "w2", tasks.length ? tasks.slice(0, 5).map((t) => h("div", { className: "line " + t.state, title: t.error ?? "", textContent: `${t.text} · ${t.state}` }))
+      tile("RECENT TASKS", "w2", tasks().length ? tasks().slice(0, 5).map((t) => h("div", { className: "line " + t.state, textContent: `${t.label} · ${t.state}` }))
         : [h("div", { className: "line sub", textContent: "Nothing yet in this session" })]),
       tile("STORAGE", "", free ? big(fmtB(free.free_bytes), `free on ${free.path.slice(0, 3)} (${free.location})`) : big("?", "no location")),
       tile("NODES", "", [h("div", { className: "line", textContent: `This computer · rhyperd ${health?.version ?? "?"}` }),
@@ -237,11 +232,11 @@
         t.el = h("button", { className: "wtile", role: "listitem", ariaLabel: `${r.name}: open console` }, [
           h("div", { className: "wh" }, [h("span", { className: "dot on" }), h("b", { textContent: r.name }), h("span", { className: "mem" })]), screen]);
         t.el.dataset.name = r.name;
-        t.el.onclick = () => (r.vnc ? openConsole({ id: r.id, name: r.name }) : (switchView("machines"), select(r.id), runOrig("logs")));
+        t.el.onclick = () => (r.vnc ? openConsole({ id: r.id, name: r.name }) : (switchView("machines"), refresh().then(() => { select(r.id); runOrig("logs"); })));
         if (docked) screen.append(h("p", { className: "note", textContent: "Open in the console dock" }));
         else if (r.vnc) {
           // a guest reboot drops the VNC connection: reconnect while the tile is on the wall
-          const connect = (first) => invoke("vnc_open", { name: r.name }).then((url) => {
+          const connect = (first) => wall.get(r.name) === t && invoke("vnc_open", { name: r.name }).then((url) => {
             if (wall.get(r.name) !== t) return;
             screen.querySelector(".note")?.remove();
             t.rfb = new RFB(screen, url);
@@ -250,7 +245,7 @@
           }).catch((e) => {
             if (wall.get(r.name) !== t) return;
             if (first) screen.append(h("p", { className: "note", textContent: String(e) }));
-            else setTimeout(connect, 2000);
+            else setTimeout(connect, 10000); // the VM is off: no need to ask often
           });
           connect(true);
         }

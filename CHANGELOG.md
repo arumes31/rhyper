@@ -6,6 +6,20 @@ grouped by date from `git log`, newest first.
 
 ## [Unreleased]
 
+### Fixed
+
+- Security: a VM's own disks are never format-probed by `qemu-img`, and remote clients' paths are checked through
+  a disk's whole parent chain (a guest could make the host read or overwrite any file); remote connections no
+  longer use up the local login queue; the SSH agent install stages its files in the VM's folder.
+- Nodes: a reply is matched to its request and a broken connection is dropped (answers could shift by one after a
+  timeout); long tools on a node are no longer cut off at 2 minutes; the app no longer runs a failed tool twice.
+- Data safety: a failed create never deletes a folder that existed before; VM names go by their exact case;
+  `vm_dir` cannot change while it holds VMs; state files are written through a rename; disk tools and the ISO
+  install watcher hold the VM's lock; a paused VM stays known as paused across a daemon restart.
+- Console: reconnects after a guest reboot, says why it is black, and asks less often while the VM is off.
+- App: no stale database list under another server, typed text survives the automatic refresh, slow loads are
+  not thrown away, Move to node keeps port forwards and the MAC.
+
 ### Added
 
 - Databases in VMs: `vm_database` (install, detect, access, service, databases, users, grants, backups, import

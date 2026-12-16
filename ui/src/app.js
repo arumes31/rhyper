@@ -288,14 +288,31 @@ function renderSelection() {
   document.querySelectorAll(".rb[data-act]").forEach((b) => { b.disabled = !enabled(b.dataset.act); });
 }
 
-function render() {
+// What the user typed or picked in a panel's fields, to put back after the panel is rebuilt.
+function keepFields(root, draw) {
+  const fields = () => [...root.querySelectorAll("input, textarea, select")];
+  const old = fields().map((f) => ({ tag: f.tagName + f.type, value: f.value, checked: f.checked, focus: f === document.activeElement, sel: f.tagName === "TEXTAREA" ? [f.selectionStart, f.selectionEnd] : null }));
+  draw();
+  const now = fields();
+  // the same form as before (same fields in the same order): another layout gets its own defaults
+  if (now.length !== old.length || now.some((f, i) => f.tagName + f.type !== old[i].tag)) return;
+  now.forEach((f, i) => {
+    const o = old[i];
+    if (f.type === "checkbox" || f.type === "radio") f.checked = o.checked; else if (f.type !== "file") f.value = o.value;
+    if (o.focus) { f.focus(); if (o.sel) f.setSelectionRange(...o.sel); }
+  });
+}
+
+// keep: an automatic refresh, which must not wipe what the user is typing into a panel
+function render(keep) {
   document.querySelectorAll(".section").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   $("pane-title").textContent = view === "host" ? "HOST" : "INVENTORY";
   // views.js panels (dashboard, storage, console wall, network map) draw into #view-root instead of the grid
   const panel = currentNode()?.panel ?? V().panel;
   $("view-root").hidden = !panel;
   document.querySelector(".grid").hidden = $("search").parentElement.hidden = !!panel;
-  if (panel) panel($("view-root"), rows);
+  if (panel && keep === true) keepFields($("view-root"), () => panel($("view-root"), rows));
+  else if (panel) panel($("view-root"), rows);
   renderTree();
   renderHead();
   renderRows();
@@ -464,11 +481,14 @@ async function openConsole(r) {
 
 // A guest reboot restarts the VM's VNC server and drops the connection: keep reconnecting while the console stays open.
 async function connectConsole(d, r, first) {
+  if (consoles.get(r.id) !== d) return; // closed while a retry waited
   const setTitle = (t) => { d.title = t; if (dock === d) $("dock-title").textContent = t; renderConsoleTabs(); };
+  // why the pane is black, in the pane: the tab only has room for the name
+  const note = (text) => { d.el.querySelector(".vnc-err")?.remove(); if (text) d.el.append(el("div", { className: "vnc-splash idle vnc-err" }, [el("p", { textContent: text })])); };
   try {
     const url = await invoke("vnc_open", { name: r.name });
     if (consoles.get(r.id) !== d) return;
-    d.el.querySelector(".vnc-err")?.remove();
+    note("");
     const scale = d.rfb ? d.rfb.scaleViewport : $("vnc-scale").getAttribute("aria-pressed") === "true"; // a reconnect keeps this console's own setting
     d.rfb = new RFB(d.el, url);
     splash(d);
@@ -478,12 +498,15 @@ async function connectConsole(d, r, first) {
       if (consoles.get(r.id) !== d) return; // closed by the user
       setTitle(`Console: ${r.name} (disconnected)`);
       d.el.querySelector(".vnc-splash")?.remove();
+      note("Disconnected. Reconnecting…");
       setTimeout(() => connectConsole(d, r), 2000);
     });
   } catch (e) {
     if (consoles.get(r.id) !== d) return;
-    if (first) { d.el.append(el("div", { className: "vnc-err", textContent: String(e) })); return; }
-    setTimeout(() => connectConsole(d, r), 2000); // VM still off between stop and start
+    if (first) return note(String(e));
+    // the VM is off (between stop and start of a reboot, or for good) or deleted: say so, and ask less often
+    note(`${e}\nReconnecting when the VM runs again. Close this tab to stop.`);
+    setTimeout(() => connectConsole(d, r), 10000);
   }
 }
 
@@ -507,7 +530,7 @@ function closeConsole(d) {
 function renderConsoleTabs() {
   const tabs = [...consoles.values()].map((c) => {
     const name = c.title.replace(/^Console: /, "").replace(/ \(disconnected\)$/, "");
-    const t = el("button", { className: "ctab", textContent: name, role: "tab", tabIndex: c === dock ? 0 : -1 });
+    const t = el("button", { className: "ctab", textContent: c.title.replace(/^Console: /, ""), role: "tab", tabIndex: c === dock ? 0 : -1 });
     t.setAttribute("aria-selected", c === dock);
     t.onclick = () => showConsole(c);
     const x = el("button", { className: "icon-btn ctab-x", title: `Close console ${name}`, innerHTML: svg("close") });
@@ -602,9 +625,11 @@ function showError(e) {
   $("error").hidden = false;
 }
 
-let loading = 0;
-async function refresh() {
+let loading = 0, inflight = 0;
+// tick: the automatic refresh
+async function refresh(tick) {
   const v = view, ticket = ++loading;
+  inflight++;
   try {
     const data = await VIEWS[v].load();
     if (ticket !== loading || v !== view) return; // a newer load or a view switch won
@@ -613,8 +638,10 @@ async function refresh() {
     if (ticket !== loading) return;
     rows = [];
     showError(e);
+  } finally {
+    inflight--;
   }
-  render();
+  render(tick === true);
   if (dock?.mode === "logs") loadLogs();
 }
 
@@ -700,7 +727,8 @@ $("win-close").addEventListener("click", () => appWindow.close());
 
 render();
 refresh();
-setInterval(() => { if (auto && !document.hidden && !window.rhyperUI?.dragging) refresh(); }, 5000);
+// not while a load runs: a load slower than the interval would be thrown away by the next one, every time
+setInterval(() => { if (auto && !document.hidden && !window.rhyperUI?.dragging && !inflight) refresh(true); }, 5000);
 
 // Add node dialog
 function openAddNode() {

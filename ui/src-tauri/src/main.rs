@@ -336,7 +336,8 @@ impl Daemon {
         for attempt in 0..2 {
             let mut c = match client.take() { Some(c) => c, None => rhyperd::daemon::Client::connect_or_start(&rhyperd_exe())? };
             match c.tool(tool, args.clone()) {
-                Err(e) if attempt == 0 && e.contains("os error") => continue, // dropped connection: retry on a new one
+                // only a broken connection: a tool's own error (a full disk is an "os error" too) must not run the tool twice
+                Err(e) if attempt == 0 && e.starts_with(rhyperd::daemon::CONNECTION) => continue,
                 r => { *lock(&self.0) = Some(c); return r; }
             }
         }
