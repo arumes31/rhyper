@@ -1,0 +1,36 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency: { group: "${{ github.workflow }}-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  rust:
+    # the crates target Windows (Hyper-V, Tauri/WebView2)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [rhyperd, agent, ui/src-tauri]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: "${{ matrix.crate }}" }
+      - name: fmt
+        working-directory: ${{ matrix.crate }}
+        run: cargo fmt --check
+      - name: clippy
+        working-directory: ${{ matrix.crate }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: test
+        working-directory: ${{ matrix.crate }}
+        # rhyperd's e2e suite boots real VMs: unit tests only
+        run: ${{ matrix.crate == 'rhyperd' && 'cargo test --lib --locked' || 'cargo test --locked' }}
+
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: raven-actions/actionlint@v2

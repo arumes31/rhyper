@@ -1,0 +1,36 @@
+name: Security
+on:
+  push: { branches: [main] }
+  pull_request:
+  schedule: [{ cron: "0 5 * * 1" }]
+permissions: { contents: read }
+
+jobs:
+  cargo-deny:
+    # advisories (RustSec), licenses, bans and sources, per deny.toml
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [rhyperd, agent, ui/src-tauri]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: ${{ matrix.crate }}/Cargo.toml
+          command: check
+
+  codeql:
+    runs-on: ubuntu-latest
+    permissions: { security-events: write, contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          config: "{ paths-ignore: [ui/src/vendor] }"
+      - uses: github/codeql-action/analyze@v3
