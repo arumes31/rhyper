@@ -191,9 +191,9 @@ mod tests {
     fn exec_is_killed_with_its_children_at_the_deadline() {
         let t = std::time::Instant::now();
         let mut m = msg("Write-Output before; Start-Process -NoNewWindow -Wait ping.exe '-n 60 127.0.0.1'", "");
-        m.t = 2;
+        m.t = 5; // a cold PowerShell start on a CI runner can take seconds
         let r = run(&m, "S");
-        assert!(t.elapsed().as_secs() < 15 && r["code"] == -1 && r["err"].as_str().unwrap().contains("killed after 2 s"), "{r}");
+        assert!(t.elapsed().as_secs() < 20 && r["code"] == -1 && r["err"].as_str().unwrap().contains("killed after 5 s"), "{r}");
         assert!(r["out"].as_str().unwrap().contains("before"), "{r}");
     }
 

@@ -2,6 +2,7 @@
 //! `rhyperd mcp` and the desktop app talk to it.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+#![allow(clippy::type_complexity)] // tuple-heavy channel and cache types read fine in place
 #![recursion_limit = "256"] // vm_database's schema is one large json! literal
 
 pub mod agent;

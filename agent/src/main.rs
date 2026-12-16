@@ -43,10 +43,8 @@ const MAX_LINE: u64 = 1 << 20;
 
 /// A fresh id for this agent process: unique across boots and restarts (it need not be secret).
 fn new_session() -> String {
-    use std::hash::{BuildHasher, Hash, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    (std::time::SystemTime::now(), std::process::id()).hash(&mut h);
-    let a = h.finish();
+    use std::hash::BuildHasher;
+    let a = std::collections::hash_map::RandomState::new().hash_one((std::time::SystemTime::now(), std::process::id()));
     let b = std::collections::hash_map::RandomState::new().hash_one(a);
     format!("{a:016x}{b:016x}")
 }
@@ -55,7 +53,7 @@ fn new_session() -> String {
 mod windows;
 
 fn hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()

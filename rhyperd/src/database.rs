@@ -376,7 +376,7 @@ pub fn call(store: &Store, a: &Value) -> Result<String, String> {
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 /// A guest command's stdout, or the error.
-fn guest(store: &Store, vm: &str, windows: bool, sh: &str, t: Duration) -> Result<String, String> {
+fn guest(store: &Store, vm: &str, _windows: bool, sh: &str, t: Duration) -> Result<String, String> {
     let (code, so, se) = exec_in(store, vm, sh, t)?;
     if code != 0 { return Err(format!("{vm}: {se}{so}")); }
     Ok(so)
@@ -463,7 +463,7 @@ fn outside_store(store: &Store, host: &str) -> Result<(), String> { outside_root
 fn outside_roots(host: &str, roots: &[std::path::PathBuf]) -> Result<(), String> {
     let p = std::path::Path::new(host);
     let canon = std::fs::canonicalize(p).or_else(|_| p.parent().filter(|d| !d.as_os_str().is_empty()).map(std::fs::canonicalize)
-        .unwrap_or_else(|| std::env::current_dir()).map(|d| d.join(p.file_name().unwrap_or_default())));
+        .unwrap_or_else(std::env::current_dir).map(|d| d.join(p.file_name().unwrap_or_default())));
     let c = canon.map_err(|e| format!("{host}: {e}"))?;
     // every folder VMs live in: the store and the vm_dir host setting
     for r in roots {

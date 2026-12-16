@@ -201,7 +201,7 @@ mod tests {
         build_iso(&[("install.ps1".into(), b"Write-Output hi".to_vec()), ("agent.pub".into(), vec![7; 32])], &iso, "RHYPER_AGENT").unwrap();
         let b = std::fs::read(&iso).unwrap();
         let _ = std::fs::remove_dir_all(&d);
-        assert!(b.len() % 2048 == 0 && &b[0x8001..0x8006] == b"CD001", "ISO 9660 volume descriptor");
+        assert!(b.len().is_multiple_of(2048) && &b[0x8001..0x8006] == b"CD001", "ISO 9660 volume descriptor");
         assert!(b.windows(15).any(|w| w == b"Write-Output hi") && b.windows(32).any(|w| w == [7; 32]));
     }
 }

@@ -10,7 +10,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 fn wsl(args: &[&str]) -> Result<String, String> {
     let out = Command::new(crate::system32("wsl.exe")).args(args).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| format!("wsl.exe: {e}"))?;
     let decode = |b: &[u8]| {
-        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u).replace('\0', "")
     };
     if out.status.success() { Ok(decode(&out.stdout)) } else { Err((decode(&out.stdout) + &decode(&out.stderr)).trim().to_string()) }

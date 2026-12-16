@@ -548,7 +548,7 @@ pub fn pick_edition(names: &[String], want: &str) -> Result<String, String> {
 
 /// `<IMAGE><NAME>` values from the UTF-16LE WIM XML.
 fn wim_names(b: &[u8]) -> Vec<String> {
-    let s = String::from_utf16_lossy(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+    let s = String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
     s.split("<IMAGE ").skip(1).filter_map(|i| i.split("<NAME>").nth(1)?.split("</NAME>").next().map(str::to_string)).collect()
 }
 
