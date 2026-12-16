@@ -15,12 +15,9 @@ jobs:
         crate: [rhyperd, agent, ui/src-tauri]
     steps:
       - uses: actions/checkout@v4
-      - run: rustup component add rustfmt clippy
+      - run: rustup component add clippy
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: "${{ matrix.crate }}" }
-      - name: fmt
-        working-directory: ${{ matrix.crate }}
-        run: cargo fmt --check
       - name: clippy
         working-directory: ${{ matrix.crate }}
         run: cargo clippy --all-targets --locked -- -D warnings

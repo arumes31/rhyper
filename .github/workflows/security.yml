@@ -4,6 +4,8 @@ on:
   pull_request:
   schedule: [{ cron: "0 5 * * 1" }]
 permissions: { contents: read }
+# rust-toolchain.toml pins a Windows toolchain; the Linux jobs use plain stable
+env: { RUSTUP_TOOLCHAIN: stable }
 
 jobs:
   cargo-deny:
