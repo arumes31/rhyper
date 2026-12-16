@@ -32,7 +32,7 @@ fn wsl(args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("wsl.exe: {e}"))?;
     let decode = |b: &[u8]| {
-        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u).replace('\0', "")
     };
     if out.status.success() {
