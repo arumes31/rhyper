@@ -16,6 +16,8 @@ allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# ui/src-tauri uses rhyperd by path; private crates may
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

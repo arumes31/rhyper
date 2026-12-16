@@ -1,5 +1,7 @@
 //! Sets up and runs a real VM through the MCP interface only.
 
+#![allow(clippy::zombie_processes)] // test daemons and agents are ended by pid, not waited on
+
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -306,7 +308,7 @@ fn manage_vms_on_another_node_over_tls() {
     assert_eq!(l[0]["running"], true);
 
     // a remote connection may run VM tools only: no node tools, no hopping on, no shutdown
-    assert!(on_node.tool("node_list", json!({})).1 == false, "locally on the node itself node tools work");
+    assert!(!on_node.tool("node_list", json!({})).1, "locally on the node itself node tools work");
     {
         let rnode = rhyperd::node::Node { name: "n1".into(), address: addr.clone(), fingerprint: fp.clone(), token: token.clone() };
         let mut c = rhyperd::node::connect(&rnode).unwrap();

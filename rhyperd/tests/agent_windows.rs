@@ -1,6 +1,8 @@
 //! The Windows guest agent against rhyperd's agent client on this host: the agent connects out over TCP
 //! (`tcp:` transport) and a relay joins it to the port AgentConn connects to, as OpenVMM's COM2 listener does.
 
+#![allow(clippy::zombie_processes)] // test daemons and agents are ended by pid, not waited on
+
 use ed25519_dalek::SigningKey;
 use std::net::TcpListener;
 use std::path::Path;
