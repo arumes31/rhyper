@@ -833,8 +833,9 @@ impl Store {
         if let Ok(partial) = fs::read_to_string(&mark) {
             // only a file of this VM's checkpoints: the marker names the copy being written (empty once it is complete)
             let p = Path::new(partial.trim());
-            if !partial.trim().is_empty() && p.parent() == Some(dir.join("checkpoints").as_path()) { let _ = fs::remove_file(p); }
-            let _ = fs::write(&mark, "");
+            let ours = !partial.trim().is_empty() && p.parent() == Some(dir.join("checkpoints").as_path());
+            // a copy that could not be deleted stays named, so the next recovery tries again
+            if !ours || fs::remove_file(p).is_ok() || !p.exists() { let _ = fs::write(&mark, ""); }
             lock(&PAUSED).push(name.to_string());
             match self.pause(name, false) {
                 Ok(()) => {
@@ -845,7 +846,9 @@ impl Store {
                 Err(e) => { let _ = fs::write(dir.join(PAUSED_MARK), ""); crate::host::event(true, &format!("VM {name}: resuming after an unfinished live checkpoint: {e}")); }
             }
         } else if dir.join(PAUSED_MARK).exists() {
-            lock(&PAUSED).push(name.to_string());
+            // the marker is saved before the command is sent: send it again, OpenVMM confirms either way
+            // (pause complete, or already paused)
+            if let Err(e) = self.pause(name, true) { crate::host::event(true, &format!("VM {name}: confirming its saved pause: {e}")); }
         }
     }
 
@@ -1171,8 +1174,14 @@ impl Store {
             .and_then(|_| if stamp() == before { Ok(()) } else { Err("the disk changed during the copy; try again".into()) })
             .and_then(|_| saved());
         if r.is_err() { let _ = fs::remove_file(to); }
-        // the copy is complete (or gone): a daemon that ends before the resume must only resume, not delete it
-        if !was { let _ = fs::write(&mark, ""); }
+        // the copy is complete (or gone): a daemon that ends before the resume must only resume, not delete it.
+        // If the marker cannot say so, the copy goes, rather than a marker that names a kept checkpoint
+        let mut r = r;
+        if !was && fs::write(&mark, "").is_err() && fs::remove_file(&mark).is_err() && r.is_ok() {
+            let _ = fs::remove_file(to);
+            let _ = fs::remove_file(to.with_extension("json"));
+            r = Err("the checkpoint's recovery marker could not be updated; the copy was discarded".into());
+        }
         if was { return r.map(|_| String::new()); }
         let resumed = self.pause(&vm.name, false);
         if resumed.is_ok() { let _ = fs::remove_file(&mark); }
@@ -1205,6 +1214,8 @@ impl Store {
             if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
         }
         if !pause {
+            // a resume also ends whatever an unfinished live checkpoint left to resume
+            let _ = fs::remove_file(self.dir(name).join(CHECKPOINTING));
             return match fs::remove_file(&mark) {
                 Err(e) if mark.exists() => Err(format!("{name} resumed, but its saved pause state could not be removed: {e}")),
                 _ => Ok(()),
