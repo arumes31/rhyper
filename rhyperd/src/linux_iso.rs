@@ -304,13 +304,21 @@ fn watch(store: &Store, name: &str, d: Distro, vnc: u16, media: &[String]) -> Re
     let log = std::fs::read(store.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     if !seen || !log.contains("phase=agent-installed") { return Err("the VM stopped before the installer finished (no agent-installed on COM1)".into()); }
     // the installer powered off: boot from the disk, without the ISO and the seed (it holds the password hash)
-    let mut vm = store.load(name)?;
-    vm.settings.drives.retain(|x| !media.contains(&x.path));
-    store.save(&vm)?;
-    let _ = std::fs::remove_file(store.vm_dir(name).join("seed.iso"));
     let mins = started.elapsed().as_secs() / 60;
-    job(format!("installed in {mins} min; booting from the disk"));
-    store.start(name, true)?;
+    {
+        // under the VM's lock, like a client's vm_start or vm_configure: two starts would open the disk twice
+        let op = crate::vm::op_lock(name);
+        let _op = crate::vm::lock(&op);
+        let mut vm = store.load(name)?;
+        vm.settings.drives.retain(|x| !media.contains(&x.path));
+        store.save(&vm)?;
+        // a client may have started it in the meantime, with the installer media still attached: not the boot we
+        // want, and it holds the seed open
+        if crate::vm::running(name) { let _ = store.stop(name); }
+        let _ = std::fs::remove_file(store.vm_dir(name).join("seed.iso"));
+        job(format!("installed in {mins} min; booting from the disk"));
+        store.start(name, true)?;
+    }
     let up = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -365,8 +373,10 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     let dir = store.vm_dir(&name);
     let start = a.get("start").and_then(Value::as_bool).unwrap_or(true);
     let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let made = std::cell::Cell::new(false);
     let r = (|| -> Result<String, String> {
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        store.new_dir(&name)?;
+        made.set(true);
         let disk = dir.join("disk.img").display().to_string();
         crate::disk::create(&disk, gb, "raw", None, "")?;
         let seed = dir.join("seed.iso");
@@ -384,14 +394,14 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         let files = seed_files(d, &o, crate::agent_media::files(store, &name, "linux")?);
         crate::agent_media::build_iso(&files, &seed, match d { Distro::Ubuntu => "cidata", Distro::Fedora | Distro::Rocky => "OEMDRV", _ => "RHYPERSEED" })?;
         crate::agent_media::private(&seed)?; // the password hash
-        if !start { return Ok(format!("created {name}; it installs when vm_install_linux starts it (start: true)")); }
+        if !start { return Ok(format!("created {name}; it does not install by itself: delete it and run vm_install_linux with start: true to install")); }
         store.start_picked_vnc(&name, force, a.get("vnc_port").is_none())?;
         Ok(String::new())
     })();
     // the port the VM really got (start_picked_vnc may have picked another)
     let vnc = if r.is_ok() { store.load(&name).ok().and_then(|v| v.settings.vnc_port).unwrap_or(vnc) } else { vnc };
     let msg = match r {
-        Err(e) => { if !store.exists(&name) { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
+        Err(e) => { if made.get() && !store.exists(&name) { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
         Ok(m) if !m.is_empty() => return Ok(m),
         Ok(_) => format!("{name} started from {iso} ({d:?}, VNC 127.0.0.1:{vnc}); the installer runs unattended and powers off, then the VM boots from its disk. Poll vm_install_status"),
     };

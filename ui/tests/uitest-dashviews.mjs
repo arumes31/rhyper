@@ -71,7 +71,7 @@ try {
   check("Dashboard: top consumers lists running VMs", await until(async () => /uitest-dv-/.test(await tile("TOP CONSUMERS (MEMORY)")), 15000), await tile("TOP CONSUMERS (MEMORY)"));
   check("Dashboard: host CPU sampled", await until(`rhyperUI.views.cpu.length >= 1 && /\\d+%/.test(document.querySelector('#view-root .tile:nth-child(3) .big').textContent)`, 25000));
   check("Dashboard: CPU chart has 60 minute bars and a sample", await until(`document.querySelectorAll('#view-root .chart i').length === 60 && document.querySelectorAll('#view-root .chart i:not(.none)').length >= 1`, 15000));
-  await js(`window.__dvTasks = rhyperUI.views.tasks.length`);
+  await js(`window.__dvTasks = rhyperUI.views.tasks().length`);
   await shot("dv-dashboard.png");
 
   // ---- Network map ----
@@ -165,7 +165,7 @@ try {
   await js(`document.getElementById('dock-close').click()`);
   check("Dock: close clears every console", await js(`consoles.size === 0 && dock === null && document.getElementById('vnc').childElementCount === 0`));
   await section("dashboard");
-  check("Dashboard: recent tasks list this session's actions", await until(`/Move ${VO}.*· done/.test(document.querySelector('#view-root').textContent)`, 10000), await js(`rhyperUI.views.tasks.map(t => t.text + ' ' + t.state)`));
+  check("Dashboard: recent tasks list this session's actions", await until(`/Move ${VO}.*· done/.test(document.querySelector('#view-root').textContent)`, 10000), await js(`rhyperUI.views.tasks().map(t => t.label + ' ' + t.state)`));
   check("no error shown", await js(`document.getElementById('error').hidden`), await js(`document.getElementById('error').textContent`));
 } finally {
   await js(`closeDock()`);

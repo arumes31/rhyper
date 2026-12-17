@@ -279,7 +279,8 @@
       const files = [r.cfg.disk, ...(r.cfg.drives || []).map((d) => d.path)].filter(Boolean);
       if (files.some((f) => f.toLowerCase().startsWith(dir + "\\"))) throw new Error(`${r.name} keeps a disk in its own folder; clone it to the node or use shared storage`);
       if (r.checkpoints) throw new Error(`${r.name} has checkpoints in its folder, which a move would delete; delete them first or clone instead`);
-      await rhyper("vm_create", { ...fullArgs(r), name: r.name, node });
+      // a move keeps the VM's identity (a clone must not): its fixed MAC and its port forwards go along
+      await rhyper("vm_create", { ...fullArgs(r), ...(r.cfg.mac ? { mac: r.cfg.mac } : {}), ...(r.cfg.port_forwards?.length ? { port_forwards: r.cfg.port_forwards } : {}), name: r.name, node });
       await rhyper("vm_delete", { name: r.name });
       selected = vmId(r.name, node);
       say(`Moved ${r.name} to node ${node}`, "success");

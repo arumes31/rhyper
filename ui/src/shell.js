@@ -101,7 +101,8 @@
   gsearch.onclick = UI.search;
   // window listener: a palette bound on document that calls preventDefault wins
   window.addEventListener("keydown", (e) => {
-    if (e.defaultPrevented || !e.ctrlKey || e.altKey || e.key.toLowerCase() !== "k") return;
+    // not over a dialog (the palette would open behind it), and not in a terminal or VM console (the guest's key)
+    if (e.defaultPrevented || !e.ctrlKey || e.altKey || e.key.toLowerCase() !== "k" || document.querySelector("dialog[open]") || e.target.closest?.("#term, #vnc")) return;
     e.preventDefault();
     UI.search();
   });

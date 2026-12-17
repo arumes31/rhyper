@@ -35,8 +35,7 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
     match tool { "vm_windows_role" => Some(run(store, a)), _ => None }
 }
 
-/// PowerShell single-quoted string.
-fn q(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+use crate::windows::q;
 
 fn list(v: &[String]) -> String { format!("@({})", v.iter().map(|s| q(s)).collect::<Vec<_>>().join(",")) }
 
@@ -152,7 +151,7 @@ fn run(store: &Store, a: &Value) -> Result<String, String> {
     // PowerShell error text quotes the failing line, which can hold a password: never return or log one
     let secrets: Vec<String> = ["password", "safe_mode_password"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str))
         .chain(a.get("users").and_then(Value::as_array).into_iter().flatten().filter_map(|u| u.get("password").and_then(Value::as_str)))
-        .filter(|p| !p.is_empty()).flat_map(|p| [p.to_string(), p.replace('\'', "''")]).collect();
+        .filter(|p| !p.is_empty()).flat_map(|p| { let e = q(p); [p.to_string(), e[1..e.len() - 1].to_string()] }).collect(); // as typed, and as the script quotes it
     let redact = |t: &str| secrets.iter().fold(t.to_string(), |t, p| t.replace(p.as_str(), "********"));
     let end = Instant::now() + Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(3600).clamp(60, 4 * 3600));
     let log_path = store.vm_dir(name).join("windows-role.log");
