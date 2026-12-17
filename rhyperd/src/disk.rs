@@ -61,7 +61,7 @@ pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Resul
     let mut cur = path.to_string();
     // by the real path: "./x" under "x" is the same file again
     let key = |p: &str| std::fs::canonicalize(p).map(|c| c.display().to_string()).unwrap_or(p.to_string()).to_lowercase();
-    let mut seen = std::collections::HashSet::from([key(path)]);
+    let mut seen = std::collections::HashSet::new();
     // one image at a time, never --backing-chain: `follow` sees a parent before qemu-img opens it, and says no
     // to stop there (a parent on \\server\share would make this machine log in to that server).
     // shortcut: qemu-img opens a qcow2 data file and VMDK extents together with the image that names them, so
@@ -70,7 +70,8 @@ pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Resul
     // it follows the chain: as the format its child names, or probed; a guest's fake header counts there.
     let mut fmt = forced_format(path).map(str::to_string);
     loop {
-        if !Path::new(&cur).is_file() { break; }
+        // by file and format: the same file read as another format refers to other files
+        if !seen.insert(format!("{}|{fmt:?}", key(&cur))) || !Path::new(&cur).is_file() { break; }
         let mut args = vec!["info"];
         if let Some(f) = &fmt { args.extend(["-f", f]); }
         args.extend(["--output=json", &cur]);
@@ -88,7 +89,7 @@ pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Resul
         }
         fmt = img["backing-filename-format"].as_str().map(str::to_string);
         // a chain that comes back to a file it passed has nothing new
-        match parent { Some(p) if seen.insert(key(&p)) => cur = p, _ => break }
+        match parent { Some(p) => cur = p, None => break }
     }
     Ok(out)
 }
