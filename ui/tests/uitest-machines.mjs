@@ -120,6 +120,19 @@ try {
     [await js(`document.getElementById('status').textContent`), await js(`document.getElementById('error').textContent`)]);
   await js(`document.getElementById('error').hidden = true`);
 
+  // running VM with a disk: Checkpoint and Revert to enabled (live checkpoints), in the menu and the ribbon
+  await js(`rhyper('vm_start', { name: '${B}', force: true }).then(() => refresh())`);
+  await until(async () => (await vmCfg(B))?.running === true, 30000);
+  await until(`${row(B)} && /running/i.test(${row(B)}.textContent)`, 15000);
+  await openMenu(B);
+  check("running disk VM: Checkpoint and Revert to enabled, Start disabled", !(await dis("Checkpoint")) && !(await dis("Revert to")) && (await dis("Start")));
+  await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await js(`${row(B)}.click()`);
+  check("running disk VM: ribbon Checkpoint enabled", await until(`document.querySelector('.rb[data-act=checkpoint]').disabled === false`, 5000));
+  await js(`rhyper('vm_stop', { name: '${B}' }).then(() => refresh())`);
+  await until(async () => (await vmCfg(B))?.running === false, 30000);
+  await until(`!/running/i.test(${row(B)}.textContent)`, 15000);
+
   // stopped VM with a disk: Revert to, Clone
   await openMenu(B);
   check("stopped VM: Start, Checkpoint, Delete, Clone, Open folder enabled", !(await dis("Start")) && !(await dis("Checkpoint")) && !(await dis("Delete")) && !(await dis("Clone")) && !(await dis("Open folder")));

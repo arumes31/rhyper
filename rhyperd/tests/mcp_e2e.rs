@@ -1429,7 +1429,37 @@ fn vm_survives_daemon_restart() {
     assert!(!m.tool("vm_resume", json!({ "name": "keep" })).1);
     let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo resumed" }));
     assert!(!err && t.contains("resumed"), "{t}\n{}", std::fs::read_to_string(home.join("vms").join("keep").join("openvmm.log")).unwrap_or_default().lines().filter(|l| !l.contains("msr") && !l.contains("device io")).collect::<Vec<_>>().join("\n"));
+
+    // a pause outlives the daemon: the next one reports it and can resume it
+    let kill = |m: Mcp| {
+        drop(m);
+        let ep: Value = serde_json::from_str(&std::fs::read_to_string(home.join("run").join("daemon.json")).unwrap()).unwrap();
+        Command::new("taskkill").args(["/PID", &ep["pid"].to_string(), "/F"]).output().unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        Mcp::start(&home)
+    };
+    let is_paused = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_list", json!({})).0).unwrap()[0]["paused"].as_bool();
+    assert!(!m.tool("vm_pause", json!({ "name": "keep" })).1);
+    let mut m = kill(m);
+    assert_eq!(is_paused(&mut m), Some(true), "pause known after a restart");
+    let (t, err) = m.tool("vm_resume", json!({ "name": "keep" }));
+    assert!(!err, "{t}");
+    assert!(m.tool("vm_exec", json!({ "name": "keep", "command": "echo again" })).0.contains("again"));
+
+    // a live checkpoint cut off by the daemon's end: the next daemon resumes the VM and deletes the unfinished copy
+    let dir = home.join("vms").join("keep");
+    let partial = dir.join("checkpoints").join("cut.disk");
+    std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    std::fs::write(&partial, b"half").unwrap();
+    assert!(!m.tool("vm_pause", json!({ "name": "keep" })).1);
+    std::fs::write(dir.join("checkpointing"), partial.display().to_string()).unwrap();
+    let mut m = kill(m);
+    assert_eq!(is_paused(&mut m), Some(false), "resumed after an unfinished checkpoint");
+    assert!(!partial.exists() && !dir.join("checkpointing").exists() && !dir.join("paused").exists());
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo running" }));
+    assert!(!err && t.contains("running"), "{t}");
     assert!(!m.tool("vm_stop", json!({ "name": "keep" })).1);
+    assert!(!dir.join("paused").exists());
     drop(guard);
 }
 
