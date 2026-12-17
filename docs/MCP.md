@@ -175,7 +175,7 @@ Merge a differencing disk's changes into its parent (qemu-img commit). Stop VMs 
 
 ## `vm_checkpoint`
 
-Checkpoints of a VM's disk: op create, restore, delete, rename, notes or list. A running VM is checkpointed live: the VM pauses while the disk is copied and resumes (crash-consistent; its guest is first asked to flush its caches when its agent answers, best effort). Restore replaces the VM's current disk contents; a running VM is turned off for it and started again. list returns name, created (unix seconds) and notes of each. Checkpoints are flat full copies: there is no parent chain.
+Checkpoints of a VM's disk: op create, restore, delete, rename, notes or list. Stored as deduplicated 1 MiB chunks: a checkpoint keeps only the chunks no other one has, and delete frees the chunks no checkpoint uses. A running VM is checkpointed live: the VM pauses while the disk is read and resumes (crash-consistent; its guest is first asked to flush its caches when its agent answers, best effort). Restore replaces the VM's current disk contents; a running VM is turned off for it and started again. list returns name, created (unix seconds) and notes of each. Checkpoints are flat full copies: there is no parent chain.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|

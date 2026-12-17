@@ -508,7 +508,32 @@ fn foreign_disk_formats() {
     // a stopped VM's checkpoint is a plain copy
     let (t, err) = cp(&mut m, "create", "cold");
     assert!(!err && !t.contains("while running"), "{t}");
-    assert!(!cp(&mut m, "delete", "cold").1);
+    // chunk store: an unchanged disk adds nothing, one changed byte adds one chunk; a checkpoint stays whole when
+    // another that shares its chunks is deleted
+    assert!(t.contains("; 0 MB of new data"), "nothing changed since 'before': {t}");
+    { use std::io::Write; let mut f = std::fs::OpenOptions::new().write(true).open(&copy).unwrap(); f.write_all(b"CHUNKED-CHANGE!!").unwrap(); }
+    let (t, err) = cp(&mut m, "create", "warm");
+    assert!(!err && t.contains("; 1 MB of new data"), "{t}");
+    let (t, err) = cp(&mut m, "delete", "cold");
+    assert!(!err && t.contains("0 MB freed"), "its chunks are still used: {t}");
+    assert!(!cp(&mut m, "restore", "before").1);
+    assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"RHYPERDISK-12345");
+    let (t, err) = cp(&mut m, "restore", "warm");
+    assert!(!err, "{t}");
+    assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"CHUNKED-CHANGE!!");
+    let (t, err) = cp(&mut m, "delete", "warm");
+    assert!(!err && t.contains("1 MB freed"), "{t}");
+    assert!(!cp(&mut m, "restore", "before").1);
+    // an older full-copy checkpoint (<cp>.disk) still lists, restores and deletes
+    let cps = home.join("vms").join("dv").join("checkpoints");
+    std::fs::write(cps.join("old.disk"), b"OLD-FULL-COPY---").unwrap();
+    assert!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0.contains("\"old\""), "older checkpoint listed");
+    assert!(cp(&mut m, "create", "old").0.contains("already exists"));
+    assert!(!cp(&mut m, "restore", "old").1);
+    assert_eq!(std::fs::read(&copy).unwrap(), b"OLD-FULL-COPY---");
+    assert!(!cp(&mut m, "delete", "old").1);
+    assert!(!cp(&mut m, "restore", "before").1);
+    assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"RHYPERDISK-12345");
     let list = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0).unwrap();
     let l = list(&mut m);
     assert_eq!(l[0]["name"], "before");

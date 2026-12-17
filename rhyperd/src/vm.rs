@@ -116,6 +116,9 @@ static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// `checkpointing` (a live checkpoint copy runs; holds the path of the file being written).
 const PAUSED_MARK: &str = "paused";
 const CHECKPOINTING: &str = "checkpointing";
+/// A checkpoint's name from its file name: `<cp>.chunks`, or `<cp>.disk` (older full copies).
+fn cp_name(file: &str) -> Option<&str> { file.strip_suffix(".chunks").or_else(|| file.strip_suffix(".disk")) }
+
 
 pub fn paused(name: &str) -> bool { lock(&PAUSED).iter().any(|n| n == name) }
 
@@ -829,27 +832,39 @@ impl Store {
     /// unfinished copy deleted.
     fn recover_pause(&self, name: &str) {
         let dir = self.dir(name);
-        let mark = dir.join(CHECKPOINTING);
-        if let Ok(partial) = fs::read_to_string(&mark) {
-            // only a file of this VM's checkpoints: the marker names the copy being written (empty once it is complete)
-            let p = Path::new(partial.trim());
-            let ours = !partial.trim().is_empty() && p.parent() == Some(dir.join("checkpoints").as_path());
-            // a copy that could not be deleted stays named, so the next recovery tries again
-            if !ours || fs::remove_file(p).is_ok() || !p.exists() { let _ = fs::write(&mark, ""); }
+        if dir.join(CHECKPOINTING).exists() {
+            self.clear_partial(name);
             lock(&PAUSED).push(name.to_string());
             match self.pause(name, false) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&mark);
-                    crate::host::event(false, &format!("VM {name}: resumed after a live checkpoint the previous daemon did not finish"));
-                }
+                Ok(()) => crate::host::event(false, &format!("VM {name}: resumed after a live checkpoint the previous daemon did not finish")),
                 // still paused: the markers stay, so vm_resume (or the next daemon) can resume it
                 Err(e) => { let _ = fs::write(dir.join(PAUSED_MARK), ""); crate::host::event(true, &format!("VM {name}: resuming after an unfinished live checkpoint: {e}")); }
             }
         } else if dir.join(PAUSED_MARK).exists() {
-            // the marker is saved before the command is sent: send it again, OpenVMM confirms either way
-            // (pause complete, or already paused)
-            if let Err(e) = self.pause(name, true) { crate::host::event(true, &format!("VM {name}: confirming its saved pause: {e}")); }
+            // known paused (its marker is kept whatever happens next); the command is sent again in case the
+            // earlier daemon ended before sending it: OpenVMM answers "already paused" otherwise
+            lock(&PAUSED).push(name.to_string());
+            if let Err(e) = self.send_console(name, "pause") { crate::host::event(true, &format!("VM {name}: confirming its saved pause: {e}")); }
         }
+    }
+
+    /// Deletes the unfinished checkpoint copy the `checkpointing` marker names (only a file of this VM's
+    /// checkpoints), and empties the marker once it is gone; a copy that could not be deleted stays named.
+    fn clear_partial(&self, name: &str) {
+        let dir = self.dir(name);
+        let mark = dir.join(CHECKPOINTING);
+        let Ok(partial) = fs::read_to_string(&mark) else { return };
+        let p = Path::new(partial.trim());
+        let ours = !partial.trim().is_empty() && p.parent() == Some(dir.join("checkpoints").as_path());
+        if !ours || fs::remove_file(p).is_ok() || !p.exists() { let _ = fs::write(&mark, ""); }
+    }
+
+    /// Writes a command to a VM's OpenVMM console.
+    fn send_console(&self, name: &str, cmd: &str) -> Result<(), String> {
+        use std::io::Write;
+        let mut g = lock(&VMS);
+        let stdin = g.as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()).ok_or("VM console not available")?;
+        writeln!(stdin, "{cmd}").and_then(|_| stdin.flush()).map_err(|e| e.to_string())
     }
 
     /// Stops every VM this daemon runs (daemon shutdown).
@@ -1051,8 +1066,10 @@ impl Store {
 
 /// Checkpoints of a VM's disk (Hyper-V's standard checkpoints, without memory state).
     /// A running VM is checkpointed live (see live_copy) and restarted to restore one; rename and notes only touch metadata.
-    // shortcut: full copies, the VM paused for the whole copy and no memory state; use differencing disks and OpenVMM save-state to shorten the pause and keep RAM.
-    // Checkpoints are flat (no parent chain), so there is no subtree delete.
+    // Stored as chunks (see chunks.rs): a checkpoint keeps only the 1 MiB chunks no other checkpoint has, so each
+    // stays whole on its own (no parent chain, no merge). Older checkpoints are full copies (<cp>.disk) and still work.
+    // shortcut: the VM pauses while its whole disk is read and no memory state is kept; OpenVMM change tracking and
+    // save-state would shorten the pause and keep RAM.
     pub fn checkpoint(&self, name: &str, op: &str, cp: Option<&str>, new_name: Option<&str>, notes: Option<&str>) -> Result<String, String> {
         let vm = self.load(name)?;
         let dir = self.dir(name).join("checkpoints");
@@ -1061,19 +1078,24 @@ impl Store {
             fs::read_to_string(dir.join(format!("{cp}.json"))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}))
         };
         let write_meta = |cp: &str, m: &serde_json::Value| fs::write(dir.join(format!("{cp}.json")), m.to_string()).map_err(|e| e.to_string());
+        let store = dir.join("chunks");
+        // a checkpoint's file: chunk manifest, or an older full copy
+        let find = |cp: &str| [".chunks", ".disk"].iter().map(|x| dir.join(format!("{cp}{x}"))).find(|p| p.exists());
         if op == "list" {
-            let mut v: Vec<serde_json::Value> = fs::read_dir(&dir).map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".disk").map(|n| {
+            let mut v: Vec<serde_json::Value> = fs::read_dir(&dir).map(|d| d.flatten().filter_map(|e| { let f = e.file_name().to_str()?.to_string(); cp_name(&f).map(str::to_string) }).map(|n| {
+                let n = n.as_str();
                 let m = meta(n);
                 serde_json::json!({ "name": n, "created": m["created"].as_u64().unwrap_or(0), "notes": m["notes"].as_str().unwrap_or("") })
-            })).collect()).unwrap_or_default();
+            }).collect()).unwrap_or_default();
             v.sort_by(|a, b| (a["created"].as_u64(), a["name"].as_str()).cmp(&(b["created"].as_u64(), b["name"].as_str())));
             return Ok(serde_json::to_string(&v).unwrap());
         }
         let cp = cp.ok_or("missing argument: checkpoint")?;
         valid_name(cp).map_err(|e| e.replace("VM name", "checkpoint name"))?;
-        let file = dir.join(format!("{cp}.disk"));
+        let found = find(cp);
+        let file = found.clone().unwrap_or_else(|| dir.join(format!("{cp}.chunks")));
         if op == "rename" || op == "notes" {
-            if !file.exists() { return Err(format!("no checkpoint {cp}")); }
+            if found.is_none() { return Err(format!("no checkpoint {cp}")); }
             let mut m = meta(cp);
             if op == "notes" {
                 let n = notes.ok_or("missing argument: notes")?;
@@ -1084,8 +1106,8 @@ impl Store {
             }
             let new = new_name.ok_or("missing argument: new_name")?;
             valid_name(new).map_err(|e| e.replace("VM name", "checkpoint name"))?;
-            let to = dir.join(format!("{new}.disk"));
-            if to.exists() { return Err(format!("checkpoint {new} already exists")); }
+            if find(new).is_some() { return Err(format!("checkpoint {new} already exists")); }
+            let to = dir.join(format!("{new}.{}", file.extension().and_then(|x| x.to_str()).unwrap_or("chunks")));
             fs::rename(&file, &to).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(dir.join(format!("{cp}.json")));
             write_meta(new, &m)?;
@@ -1095,26 +1117,30 @@ impl Store {
         let live = running(name);
         match op {
             "create" => {
-                if file.exists() { return Err(format!("checkpoint {cp} already exists")); }
+                if found.is_some() { return Err(format!("checkpoint {cp} already exists")); }
                 fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let stored = std::cell::Cell::new(0u64);
+                let save = || crate::chunks::save(Path::new(disk), &store, &file).map(|s| stored.set(s.new_bytes));
+                let size = || format!("; {} MB of new data stored", stored.get().div_ceil(1 << 20));
                 // the copy keeps the disk's mtime, so the time is stored explicitly
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let meta = serde_json::json!({ "created": now, "notes": notes.unwrap_or(""), "live": live });
                 if !live {
-                    fs::copy(disk, &file).map_err(|e| e.to_string())?;
-                    write_meta(cp, &meta)?;
-                    return Ok(format!("checkpoint {cp} created"));
+                    save().and_then(|_| write_meta(cp, &meta)).inspect_err(|_| { let _ = fs::remove_file(&file); })?;
+                    return Ok(format!("checkpoint {cp} created{}", size()));
                 }
-                let resumed = self.live_copy(&vm, disk, &file, || write_meta(cp, &meta))?;
-                Ok(format!("checkpoint {cp} created while running (the VM paused while its disk was copied){resumed}"))
+                let resumed = self.live_copy(&vm, disk, &file, save, || write_meta(cp, &meta))?;
+                Ok(format!("checkpoint {cp} created while running (the VM paused while its disk was read){}{resumed}", size()))
             }
             "restore" => {
-                if !file.exists() { return Err(format!("no checkpoint {cp}")); }
+                if found.is_none() { return Err(format!("no checkpoint {cp}")); }
                 // a running VM is turned off first: what it holds in memory belongs to the disk being replaced
                 if live { self.stop(name)?; }
                 // copy to a temp file first, so a failed copy never leaves a half-written disk
                 let tmp = PathBuf::from(format!("{disk}.restoring"));
-                let r = fs::copy(&file, &tmp).map_err(|e| e.to_string()).and_then(|_| {
+                let built = if file.extension().is_some_and(|x| x == "disk") { fs::copy(&file, &tmp).map(|_| ()).map_err(|e| e.to_string()) }
+                    else { crate::chunks::restore(&file, &store, &tmp) };
+                let r = built.and_then(|_| {
                     // OpenVMM's vm worker may hold the disk a moment after the VM process ended
                     let mut tries = 0;
                     loop {
@@ -1136,9 +1162,18 @@ impl Store {
                 }
             }
             "delete" => {
-                fs::remove_file(&file).map_err(|_| format!("no checkpoint {cp}"))?;
+                if found.is_none() { return Err(format!("no checkpoint {cp}")); }
+                fs::remove_file(&file).map_err(|e| e.to_string())?;
                 let _ = fs::remove_file(dir.join(format!("{cp}.json")));
-                Ok(format!("checkpoint {cp} deleted"))
+                // the manifest went first: the chunks only it used are now free
+                // every remaining manifest, or no sweep at all: a chunk is freed only when nothing can use it
+                let left: Result<Vec<PathBuf>, String> = fs::read_dir(&dir).map_err(|e| e.to_string())
+                    .and_then(|d| d.map(|e| e.map(|e| e.path()).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>())
+                    .map(|v| v.into_iter().filter(|p| p.extension().is_some_and(|x| x == "chunks")).collect());
+                match left.and_then(|left| crate::chunks::sweep(&store, &left)) {
+                    Ok(freed) => Ok(format!("checkpoint {cp} deleted; {} MB freed", freed.div_ceil(1 << 20))),
+                    Err(e) => Ok(format!("checkpoint {cp} deleted; its chunks were kept, as another checkpoint could not be read: {e}")),
+                }
             }
             _ => Err(format!("unknown checkpoint operation {op}")),
         }
@@ -1147,7 +1182,7 @@ impl Store {
 /// Copies a running VM's disk: the guest flushes its write caches (agent, best effort), the VM pauses for the
     /// copy and resumes after it. Crash-consistent, like pulling the power at that moment, minus the guest's cache.
     /// `saved` runs once the copy is good, before the resume; the result is a note for the reply.
-    fn live_copy(&self, vm: &VmConfig, disk: &str, to: &Path, saved: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
+    fn live_copy(&self, vm: &VmConfig, disk: &str, to: &Path, copy: impl FnOnce() -> Result<(), String>, saved: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
         let t = std::time::Duration::from_secs(30);
         let was = paused(&vm.name);
         // a paused guest cannot answer: no flush then
@@ -1168,7 +1203,7 @@ impl Store {
         }
         let stamp = || fs::metadata(disk).ok().map(|m| (m.len(), m.modified().ok()));
         let before = stamp();
-        let r = fs::copy(disk, to).map_err(|e| e.to_string())
+        let r = copy()
             // a write during the copy would make it neither the old disk nor the new one
             // a cheap second guard (NTFS may update the time lazily): a disk that visibly changed is no checkpoint
             .and_then(|_| if stamp() == before { Ok(()) } else { Err("the disk changed during the copy; try again".into()) })
@@ -1194,7 +1229,6 @@ impl Store {
 
     /// Pause (`true`) or resume a running VM through OpenVMM's REPL on its stdin.
     pub fn pause(&self, name: &str, pause: bool) -> Result<(), String> {
-        use std::io::Write;
         self.load(name)?;
         if !running(name) { return Err(format!("{name} is not running")); }
         if paused(name) == pause { return Err(format!("{name} is {}", if pause { "already paused" } else { "not paused" })); }
@@ -1203,23 +1237,18 @@ impl Store {
         // the pause is saved before it is sent: a daemon that ends in between still knows the VM may be paused
         let mark = self.dir(name).join(PAUSED_MARK);
         if pause { fs::write(&mark, "").map_err(|e| format!("{name}: saving its pause state: {e}"))?; }
-        let sent = {
-            let mut g = lock(&VMS);
-            g.as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()).ok_or_else(|| "VM console not available".to_string())
-                .and_then(|stdin| writeln!(stdin, "{}", if pause { "pause" } else { "resume" }).and_then(|_| stdin.flush()).map_err(|e| e.to_string()))
-        };
-        if let Err(e) = sent { if pause { let _ = fs::remove_file(&mark); } return Err(e); }
+        if let Err(e) = self.send_console(name, if pause { "pause" } else { "resume" }) { if pause { let _ = fs::remove_file(&mark); } return Err(e); }
         {
             let mut p = lock(&PAUSED);
             if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
         }
         if !pause {
-            // a resume also ends whatever an unfinished live checkpoint left to resume
-            let _ = fs::remove_file(self.dir(name).join(CHECKPOINTING));
-            return match fs::remove_file(&mark) {
-                Err(e) if mark.exists() => Err(format!("{name} resumed, but its saved pause state could not be removed: {e}")),
-                _ => Ok(()),
-            };
+            if let Err(e) = fs::remove_file(&mark) { if mark.exists() { return Err(format!("{name} resumed, but its saved pause state could not be removed: {e}")); } }
+            // then the resume an unfinished live checkpoint asked for is done; a copy it could not delete stays named
+            self.clear_partial(name);
+            let cp = self.dir(name).join(CHECKPOINTING);
+            if fs::read_to_string(&cp).is_ok_and(|s| s.trim().is_empty()) { let _ = fs::remove_file(&cp); }
+            return Ok(());
         }
         // the REPL answers at once and pauses in the background: OpenVMM logs when its processors and devices
         // (in-flight disk I/O included) have stopped, and only then is the VM paused
@@ -1234,7 +1263,7 @@ impl Store {
 
     /// Number of checkpoints of a VM (vm_list).
     pub fn checkpoint_count(&self, name: &str) -> usize {
-        fs::read_dir(self.dir(name).join("checkpoints")).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".disk")).count()).unwrap_or(0)
+        fs::read_dir(self.dir(name).join("checkpoints")).map(|d| d.flatten().filter(|e| cp_name(&e.file_name().to_string_lossy()).is_some()).count()).unwrap_or(0)
     }
 
     /// Copies a stopped VM to `new_name`. Full: every writable disk is copied into the new VM's folder.
