@@ -59,7 +59,9 @@ pub fn info(path: &str) -> Result<Value, String> {
 pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = path.to_string();
-    let mut seen = std::collections::HashSet::from([path.to_lowercase()]);
+    // by the real path: "./x" under "x" is the same file again
+    let key = |p: &str| std::fs::canonicalize(p).map(|c| c.display().to_string()).unwrap_or(p.to_string()).to_lowercase();
+    let mut seen = std::collections::HashSet::from([key(path)]);
     // one image at a time, never --backing-chain: `follow` sees a parent before qemu-img opens it, and says no
     // to stop there (a parent on \\server\share would make this machine log in to that server).
     // shortcut: qemu-img opens a qcow2 data file and VMDK extents together with the image that names them, so
@@ -86,7 +88,7 @@ pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Resul
         }
         fmt = img["backing-filename-format"].as_str().map(str::to_string);
         // a chain that comes back to a file it passed has nothing new
-        match parent { Some(p) if seen.insert(p.to_lowercase()) => cur = p, _ => break }
+        match parent { Some(p) if seen.insert(key(&p)) => cur = p, _ => break }
     }
     Ok(out)
 }

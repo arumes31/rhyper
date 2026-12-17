@@ -492,7 +492,10 @@ fn remote_check(store: &Store, tool: &str, a: &Value) -> Result<(), String> {
         // a differencing disk, qcow2 data file or VMDK extent makes qemu-img open more files: those count too.
         // A file qemu-img cannot read at all has none it could follow. Each is checked before it is opened.
         let mut bad = None;
-        let _ = crate::disk::external_files(p, &mut |f| { bad = remote_path_ok(f, &roots).err(); bad.is_none() });
+        let _ = crate::disk::external_files(p, &mut |f| { // a file, not an address: qemu-img takes "nbd:host:port" as a parent too
+            bad = remote_path_ok(f, &roots).err().or_else(|| (!std::path::Path::new(f).is_file()).then(|| format!("{f} is not a file")));
+            bad.is_none()
+        });
         if let Some(e) = bad { return Err(format!("{p} refers to another file: {e}")); }
     }
     if let Some(port) = a.get("ssh_port").and_then(Value::as_u64) {

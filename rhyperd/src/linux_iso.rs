@@ -312,10 +312,11 @@ fn watch(store: &Store, name: &str, d: Distro, vnc: u16, media: &[String]) -> Re
         let mut vm = store.load(name)?;
         vm.settings.drives.retain(|x| !media.contains(&x.path));
         store.save(&vm)?;
+        // a client may have started it in the meantime, with the installer media still attached: not the boot we
+        // want, and it holds the seed open
+        if crate::vm::running(name) { let _ = store.stop(name); }
         let _ = std::fs::remove_file(store.vm_dir(name).join("seed.iso"));
         job(format!("installed in {mins} min; booting from the disk"));
-        // a client may have started it in the meantime, with the installer media still attached: not the boot we want
-        if crate::vm::running(name) { store.stop(name)?; }
         store.start(name, true)?;
     }
     let up = Instant::now();

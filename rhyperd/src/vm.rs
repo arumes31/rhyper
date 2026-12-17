@@ -1223,7 +1223,12 @@ impl Store {
         loop {
             let tail = fs::read(&log).ok().and_then(|b| b.get(from as usize..).map(|t| String::from_utf8_lossy(t).into_owned())).unwrap_or_default();
             if tail.contains("pause complete") || tail.contains("already paused") { remember(); return Ok(()); }
-            if std::time::Instant::now() > end || !running(name) { return Err(format!("{name}: OpenVMM did not confirm the pause within 30 s")); }
+            if std::time::Instant::now() > end || !running(name) {
+                // not paused as far as anyone knows: a live checkpoint must not take this VM for one whose disk rests
+                lock(&PAUSED).retain(|n| n != name);
+                if let Some(stdin) = lock(&VMS).as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()) { let _ = writeln!(stdin, "resume").and_then(|_| stdin.flush()); }
+                return Err(format!("{name}: OpenVMM did not confirm the pause within 30 s"));
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
