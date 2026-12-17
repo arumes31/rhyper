@@ -38,7 +38,10 @@ pub static VM_DISK: std::sync::OnceLock<Box<dyn Fn(&Path) -> bool + Send + Sync>
 fn forced_format(path: &str) -> Option<&'static str> {
     // a fixed VHD has only a trailing footer, which qemu-img's format probe misses (it says raw)
     if fixed_vhd_footer(path) { return Some("vpc"); }
-    VM_DISK.get().is_some_and(|f| f(Path::new(path))).then_some("raw")
+    // a .vhd or .vhdx drive goes through the Windows VHD driver, so its guest writes inside the container, never
+    // its header: those may be dynamic or VHDX and are probed. Every other file a VM uses is handed over raw.
+    let container = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("vhd") || e.eq_ignore_ascii_case("vhdx"));
+    (!container && VM_DISK.get().is_some_and(|f| f(Path::new(path)))).then_some("raw")
 }
 
 /// qemu-img's view of a disk: format, virtual size, and for VHD whether it is fixed.
