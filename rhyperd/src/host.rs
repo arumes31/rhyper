@@ -150,7 +150,7 @@ pub fn settings() -> HostSettings {
     std::fs::read_to_string(settings_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn set_settings(a: &Value) -> Result<String, String> {
+fn set_settings(store: &Store, a: &Value) -> Result<String, String> {
     let mut v = serde_json::to_value(settings()).unwrap();
     for (k, val) in v.as_object_mut().unwrap().iter_mut() { if let Some(x) = a.get(k) { *val = x.clone(); } }
     let s: HostSettings = serde_json::from_value(v).map_err(|e| format!("invalid host settings: {e}"))?;
@@ -162,8 +162,11 @@ fn set_settings(a: &Value) -> Result<String, String> {
     // the daemon finds VMs in RHYPER_HOME and the current vm_dir only: VMs left in the old folder would vanish
     // from every tool, running ones included
     let old = settings().vm_dir;
-    if !old.is_empty() && Path::new(&old) != Path::new(&s.vm_dir) {
-        let left: Vec<String> = std::fs::read_dir(&old).into_iter().flatten().flatten().filter(|e| e.path().join("vm.json").is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    // RHYPER_HOME is searched whatever vm_dir says; a folder that is gone holds nothing; one that cannot be read
+    // (a drive that is away for now) may hold VMs
+    // shortcut: a vm_create that runs at this very moment can still land in the old folder; a store-wide lock if that ever happens
+    if !old.is_empty() && Path::new(&old) != Path::new(&s.vm_dir) && Path::new(&old) != store.root && Path::new(&old).exists() {
+        let left: Vec<String> = std::fs::read_dir(&old).map_err(|e| format!("vm_dir {old} cannot be checked for VMs: {e}"))?.flatten().filter(|e| e.path().join("vm.json").is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         if !left.is_empty() { return Err(format!("vm_dir {old} still holds VMs ({}): delete them or move their folders to the VM store first", left.join(", "))); }
     }
     for d in [&s.vm_dir, &s.disk_dir] {
@@ -270,7 +273,7 @@ fn diagnostics(store: &Store) -> Result<String, String> {
 /// Host tools, handled by the local daemon only.
 pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, String>> {
     Some(match tool {
-        "host_settings" => set_settings(a),
+        "host_settings" => set_settings(store, a),
         "host_health" => Ok(serde_json::to_string_pretty(&health(store)).unwrap()),
         "host_diagnostics" => diagnostics(store),
         "host_storage" => Ok(serde_json::to_string_pretty(&storage(store)).unwrap()),

@@ -36,12 +36,13 @@ pub static VM_DISK: std::sync::OnceLock<Box<dyn Fn(&Path) -> bool + Send + Sync>
 // shortcut: a disk file no VM refers to any more (its VM was deleted) is probed like any imported file; treat
 // leftover guest disks as untrusted imports if that ever matters.
 fn forced_format(path: &str) -> Option<&'static str> {
-    // a fixed VHD has only a trailing footer, which qemu-img's format probe misses (it says raw)
-    if fixed_vhd_footer(path) { return Some("vpc"); }
     // a .vhd or .vhdx drive goes through the Windows VHD driver, so its guest writes inside the container, never
-    // its header: those may be dynamic or VHDX and are probed. Every other file a VM uses is handed over raw.
+    // its header: those may be dynamic or VHDX and are probed. Every other file a VM uses is handed over raw,
+    // whatever its bytes say (its guest can write a VHD footer at its end too).
     let container = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("vhd") || e.eq_ignore_ascii_case("vhdx"));
-    (!container && VM_DISK.get().is_some_and(|f| f(Path::new(path)))).then_some("raw")
+    if !container && VM_DISK.get().is_some_and(|f| f(Path::new(path))) { return Some("raw"); }
+    // a fixed VHD has only a trailing footer, which qemu-img's format probe misses (it says raw)
+    fixed_vhd_footer(path).then_some("vpc")
 }
 
 /// qemu-img's view of a disk: format, virtual size, and for VHD whether it is fixed.
@@ -55,26 +56,32 @@ pub fn info(path: &str) -> Result<Value, String> {
 
 /// Every other file qemu-img would open for this image: the parents of a differencing disk (the whole chain),
 /// a qcow2 external data file and VMDK extents, as absolute paths. Empty for raw and fixed-VHD disks.
-pub fn external_files(path: &str) -> Result<Vec<String>, String> {
-    if !Path::new(path).is_file() { return Ok(vec![]); }
-    let mut args = vec!["info"];
-    if let Some(f) = forced_format(path) { args.extend(["-f", f]); }
-    args.extend(["--backing-chain", "--output=json", path]);
-    let chain: Value = serde_json::from_str(&run(&args)?).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for (i, img) in chain.as_array().into_iter().flatten().enumerate() {
-        let file = img["filename"].as_str().unwrap_or(path);
-        let dir = Path::new(file).parent().unwrap_or(Path::new(""));
+pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = path.to_string();
+    // one image at a time, never --backing-chain: `follow` sees a parent before qemu-img opens it, and says no
+    // to stop there (a parent on \\server\share would make this machine log in to that server).
+    // shortcut: qemu-img opens a qcow2 data file and VMDK extents together with the image that names them, so
+    // those are opened before `follow` sees them; read those two headers here if that open ever matters.
+    for _ in 0..64 {
+        if !Path::new(&cur).is_file() { break; }
+        let mut args = vec!["info"];
+        if let Some(f) = forced_format(&cur) { args.extend(["-f", f]); }
+        args.extend(["--output=json", &cur]);
+        let img: Value = serde_json::from_str(&run(&args)?).map_err(|e| e.to_string())?;
+        let dir = Path::new(&cur).parent().unwrap_or(Path::new(""));
         let abs = |f: &str| if Path::new(f).is_absolute() { f.to_string() } else { dir.join(f).display().to_string() };
-        if i > 0 { out.push(abs(file)); }
-        // the last image's parent is listed even when qemu-img could not open it
-        if let Some(b) = img["full-backing-filename"].as_str().or(img["backing-filename"].as_str()) { out.push(abs(b)); }
         let data = &img["format-specific"]["data"];
-        if let Some(f) = data["data-file"].as_str() { out.push(abs(f)); }
-        out.extend(data["extents"].as_array().into_iter().flatten().filter_map(|e| e["filename"].as_str()).map(abs));
+        let parent = img["full-backing-filename"].as_str().or(img["backing-filename"].as_str()).map(abs);
+        let mut found: Vec<String> = data["data-file"].as_str().into_iter().chain(data["extents"].as_array().into_iter().flatten().filter_map(|e| e["filename"].as_str())).map(abs).collect();
+        found.extend(parent.clone());
+        for f in found {
+            if Path::new(&f) == Path::new(path) || out.contains(&f) { continue; }
+            out.push(f.clone());
+            if !follow(&f) { return Ok(out); }
+        }
+        match parent { Some(p) => cur = p, None => break }
     }
-    out.retain(|f| Path::new(f) != Path::new(path));
-    out.dedup();
     Ok(out)
 }
 
@@ -203,11 +210,11 @@ mod tests {
         std::fs::write(p("secret.raw"), vec![b'S'; 65536]).unwrap();
         if super::run(&["create", "-q", "-f", "qcow2", "-b", &p("secret.raw"), "-F", "raw", &p("disk.img")]).is_err() { let _ = std::fs::remove_dir_all(&d); return; }
         // an imported file: probed, and its parent is reported for the path checks
-        assert_eq!(super::external_files(&p("disk.img")).unwrap(), [p("secret.raw")]);
+        assert_eq!(super::external_files(&p("disk.img"), &mut |_| true).unwrap(), [p("secret.raw")]);
         // a VM's own disk: raw whatever its first bytes say
         let _ = super::VM_DISK.set(Box::new(|f| f.file_name().is_some_and(|n| n == "disk.img")));
         assert_eq!(super::info(&p("disk.img")).unwrap()["format"], "raw");
-        assert!(super::external_files(&p("disk.img")).unwrap().is_empty());
+        assert!(super::external_files(&p("disk.img"), &mut |_| true).unwrap().is_empty());
         assert!(super::merge(&p("disk.img")).is_err());
         super::convert(&p("disk.img"), &p("out.raw"), "raw").unwrap();
         assert!(!std::fs::read(p("out.raw")).unwrap().starts_with(b"SSSS"), "the parent's contents were copied");

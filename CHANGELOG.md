@@ -8,7 +8,7 @@ grouped by date from `git log`, newest first.
 
 ### Fixed
 
-- Security: a VM's own disks are never format-probed by `qemu-img`, and remote clients' paths are checked through
+- Security: a VM's plain image files are always handed to `qemu-img` as raw, never format-probed (`.vhd` and `.vhdx` files still are: their guest cannot write the container's header), and remote clients' paths are checked through
   a disk's whole parent chain (a guest could make the host read or overwrite any file); remote connections no
   longer use up the local login queue; the SSH agent install stages its files in the VM's folder.
 - Nodes: a reply is matched to its request and a broken connection is dropped (answers could shift by one after a

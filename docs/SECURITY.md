@@ -31,7 +31,8 @@ their disks and use the host files the tools accept. The model below says who ca
   and inside the store, `vm_dir`, `disk_dir` or a folder in the `remote_roots` host setting (set locally with
   `host_settings`). `ssh_port` must be one of the VM's own port forwards.
   The same goes for every file a disk image refers to (the parents of a differencing disk, a qcow2 data file, VMDK extents).
-- A VM's own disks are raw or fixed VHD and are never format-probed: a guest that writes another format's header
+- A VM's plain image files are always read as raw, never format-probed (`.vhd` and `.vhdx` containers still are:
+  their guest writes inside the container, not its header): a guest that writes another format's header
   (one that names a host file as its parent) onto its disk gets nothing read or written outside that disk.
 - Exposing `--listen` beyond a trusted network is not recommended; put it behind a VPN or firewall rule.
 

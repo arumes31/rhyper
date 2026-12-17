@@ -625,11 +625,12 @@ function showError(e) {
   $("error").hidden = false;
 }
 
-let loading = 0, inflight = 0;
+let loading = 0, inflight = 0, inflightSince = 0;
 // tick: the automatic refresh
 async function refresh(tick) {
   const v = view, ticket = ++loading;
   inflight++;
+  inflightSince = Date.now();
   try {
     const data = await VIEWS[v].load();
     if (ticket !== loading || v !== view) return; // a newer load or a view switch won
@@ -727,8 +728,9 @@ $("win-close").addEventListener("click", () => appWindow.close());
 
 render();
 refresh();
-// not while a load runs: a load slower than the interval would be thrown away by the next one, every time
-setInterval(() => { if (auto && !document.hidden && !window.rhyperUI?.dragging && !inflight) refresh(true); }, 5000);
+// not while a load runs: a load slower than the interval would be thrown away by the next one, every time.
+// A load that hangs (of a view left since, say) holds the refresh back for 30 s only.
+setInterval(() => { if (auto && !document.hidden && !window.rhyperUI?.dragging && (!inflight || Date.now() - inflightSince > 30000)) refresh(true); }, 5000);
 
 // Add node dialog
 function openAddNode() {

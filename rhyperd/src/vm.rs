@@ -600,7 +600,8 @@ impl Store {
         // the folder may be the caller's (an installer put the disk there first): only one made here is removed here
         let dir = self.dir(&name);
         let prepared = { let mut g = lock(&NEW_DIRS); let n = g.len(); g.retain(|d| *d != dir); g.len() != n };
-        let made = !prepared;
+        // a caller that gave its folder up again leaves its note behind: no folder, nothing prepared
+        let made = !(prepared && dir.is_dir());
         if made { self.new_dir(&name)?; lock(&NEW_DIRS).retain(|d| *d != dir); }
         let undo = || if made { let _ = fs::remove_dir_all(self.dir(&name)); };
         if let Some(src) = &convert_from {
@@ -1115,11 +1116,12 @@ impl Store {
                     // a copy that was cut short must not list as a checkpoint
                     let tmp = dir.join(format!("{cp}.disk.tmp"));
                     fs::copy(disk, &tmp).and_then(|_| fs::rename(&tmp, &file)).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
-                    write_meta(cp, &meta)?;
+                    // a disk without its record would list as a checkpoint and block a retry under this name
+                    write_meta(cp, &meta).inspect_err(|_| { let _ = fs::remove_file(&file); })?;
                     return Ok(format!("checkpoint {cp} created"));
                 }
                 let tmp = dir.join(format!("{cp}.disk.tmp"));
-                let resumed = self.live_copy(&vm, disk, &tmp, || fs::rename(&tmp, &file).map_err(|e| e.to_string()).and_then(|_| write_meta(cp, &meta)))?;
+                let resumed = self.live_copy(&vm, disk, &tmp, || fs::rename(&tmp, &file).map_err(|e| e.to_string()).and_then(|_| write_meta(cp, &meta).inspect_err(|_| { let _ = fs::remove_file(&file); })))?;
                 Ok(format!("checkpoint {cp} created while running (the VM paused while its disk was copied){resumed}"))
             }
             "restore" => {
@@ -1208,18 +1210,19 @@ impl Store {
             let mut p = lock(&PAUSED);
             if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
         }
-        // kept in vm.json too: the VM stays frozen across a daemon restart
-        if let Ok(mut vm) = self.load(name) {
+        // kept in vm.json too: the VM stays frozen across a daemon restart. "Paused" is written only once OpenVMM
+        // confirmed it: a live checkpoint trusts that flag.
+        let remember = || if let Ok(mut vm) = self.load(name) {
             if let Some(r) = vm.run.as_mut() { r.paused = pause; }
             if let Err(e) = self.save(&vm) { crate::host::event(true, &format!("VM {name}: saving its pause state: {e}")); }
-        }
-        if !pause { return Ok(()); }
+        };
+        if !pause { remember(); return Ok(()); }
         // the REPL answers at once and pauses in the background: OpenVMM logs when its processors and devices
         // (in-flight disk I/O included) have stopped, and only then is the VM paused
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let tail = fs::read(&log).ok().and_then(|b| b.get(from as usize..).map(|t| String::from_utf8_lossy(t).into_owned())).unwrap_or_default();
-            if tail.contains("pause complete") || tail.contains("already paused") { return Ok(()); }
+            if tail.contains("pause complete") || tail.contains("already paused") { remember(); return Ok(()); }
             if std::time::Instant::now() > end || !running(name) { return Err(format!("{name}: OpenVMM did not confirm the pause within 30 s")); }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }

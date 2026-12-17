@@ -243,7 +243,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
         "disk_merge" => {
             let p = s("path").ok_or("missing argument: path")?;
             // the parent as an absolute path: the image may name it relative to its own folder
-            let mut files = crate::disk::external_files(&p)?;
+            let mut files = crate::disk::external_files(&p, &mut |_| true)?;
             files.push(p.clone());
             store.refuse_if_in_use(&files.iter().map(String::as_str).collect::<Vec<_>>())?;
             crate::disk::merge(&p).map(|_| format!("merged {p} into its parent"))
@@ -382,10 +382,11 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
             // node and WSL tools act on this machine only and are never forwarded or served remotely
             let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_") || tool == "vm_open_folder";
             let forwarded = local && args.get("node").is_some();
-            // per-VM operation locks, taken by the daemon that owns the VM
-            let locks: Vec<_> = if forwarded { vec![] } else { all_locks(store, tool, &args).iter().map(|n| crate::vm::op_lock(n)).collect() };
-            let _held: Vec<_> = locks.iter().map(|l| crate::vm::lock(l)).collect();
+            // before the locks: finding them reads the disk a remote caller named, which must be an allowed one
             let checked = check_keys(tool, &args).and_then(|_| if local { Ok(()) } else { remote_check(store, tool, &args) });
+            // per-VM operation locks, taken by the daemon that owns the VM
+            let locks: Vec<_> = if forwarded || checked.is_err() { vec![] } else { all_locks(store, tool, &args).iter().map(|n| crate::vm::op_lock(n)).collect() };
+            let _held: Vec<_> = locks.iter().map(|l| crate::vm::lock(l)).collect();
             let result = if let Err(e) = checked { Err(e) } else { match (local, args.get("node").and_then(Value::as_str)) {
                 (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
                 (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
@@ -419,7 +420,7 @@ fn all_locks(store: &Store, tool: &str, a: &Value) -> Vec<String> {
     let mut v = vm_locks(tool, a);
     if matches!(tool, "disk_compact" | "disk_resize" | "disk_merge") {
         if let Some(p) = a.get("path").and_then(Value::as_str) {
-            let mut files = if tool == "disk_merge" { crate::disk::external_files(p).unwrap_or_default() } else { vec![] };
+            let mut files = if tool == "disk_merge" { crate::disk::external_files(p, &mut |_| true).unwrap_or_default() } else { vec![] };
             files.push(p.to_string());
             v.extend(store.vms_using(&files));
         }
@@ -489,10 +490,10 @@ fn remote_check(store: &Store, tool: &str, a: &Value) -> Result<(), String> {
     for p in &paths {
         remote_path_ok(p, &roots)?;
         // a differencing disk, qcow2 data file or VMDK extent makes qemu-img open more files: those count too.
-        // A file qemu-img cannot read at all has none it could follow.
-        for f in crate::disk::external_files(p).unwrap_or_default() {
-            remote_path_ok(&f, &roots).map_err(|e| format!("{p} refers to another file: {e}"))?;
-        }
+        // A file qemu-img cannot read at all has none it could follow. Each is checked before it is opened.
+        let mut bad = None;
+        let _ = crate::disk::external_files(p, &mut |f| { bad = remote_path_ok(f, &roots).err(); bad.is_none() });
+        if let Some(e) = bad { return Err(format!("{p} refers to another file: {e}")); }
     }
     if let Some(port) = a.get("ssh_port").and_then(Value::as_u64) {
         let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;

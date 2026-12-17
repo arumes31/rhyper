@@ -330,18 +330,21 @@ struct Daemon(std::sync::Arc<Mutex<Option<rhyperd::daemon::Client>>>);
 const TOOLS: [&str; 36] = ["vm_database", "vm_databases", "vm_install_linux", "vm_install_status", "vm_list", "vm_guest_info", "vm_clone", "vm_open_folder", "vm_create", "vm_configure", "vm_start", "vm_stop", "vm_pause", "vm_resume", "vm_shutdown", "vm_checkpoint", "vm_delete", "vm_serial", "disk_create", "disk_convert", "disk_info", "node_list", "node_add", "node_remove", "node_info", "switch_create", "switch_list", "switch_delete", "host_health", "host_settings", "host_storage", "wsl_list", "disk_compact", "disk_resize", "disk_check", "disk_orphans"];
 
 impl Daemon {
-    /// Calls a tool; reconnects (starting the daemon) once if the connection dropped.
+    /// Calls a tool; reconnects (starting the daemon) first when the kept connection is dead.
     fn call(&self, tool: &str, args: &serde_json::Value) -> Result<String, String> {
-        let mut client = lock(&self.0).take();
-        for attempt in 0..2 {
-            let mut c = match client.take() { Some(c) => c, None => rhyperd::daemon::Client::connect_or_start(&rhyperd_exe())? };
-            match c.tool(tool, args.clone()) {
-                // only a broken connection: a tool's own error (a full disk is an "os error" too) must not run the tool twice
-                Err(e) if attempt == 0 && e.starts_with(rhyperd::daemon::CONNECTION) => continue,
-                r => { *lock(&self.0) = Some(c); return r; }
-            }
+        use rhyperd::daemon::{Client, CONNECTION};
+        // a kept connection may be dead (the daemon restarted): a ping finds out. The tool itself is sent once:
+        // when its reply is lost nobody knows whether it ran, and sending it again could delete or write twice.
+        let kept = lock(&self.0).take().and_then(|mut c| {
+            let dead = matches!(c.request("ping", serde_json::json!({})), Err(e) if e.starts_with(CONNECTION));
+            (!dead).then_some(c)
+        });
+        let mut c = match kept { Some(c) => c, None => Client::connect_or_start(&rhyperd_exe())? };
+        let r = c.tool(tool, args.clone());
+        match r {
+            Err(e) if e.starts_with(CONNECTION) => Err(format!("rhyperd stopped answering during {tool}; check whether it took effect ({e})")),
+            r => { *lock(&self.0) = Some(c); r }
         }
-        Err("rhyperd connection lost".into())
     }
 }
 

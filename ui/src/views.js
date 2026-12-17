@@ -247,6 +247,7 @@
             if (first) screen.append(h("p", { className: "note", textContent: String(e) }));
             else setTimeout(connect, 10000); // the VM is off: no need to ask often
           });
+          wall.set(r.name, t); // before the first connect: it only connects a tile that is on the wall
           connect(true);
         }
         else screen.append(t.pre = h("pre", { className: "serial" }));

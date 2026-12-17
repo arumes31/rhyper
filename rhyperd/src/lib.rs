@@ -45,8 +45,9 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}-{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
+    // synced before the rename: a rename alone can outlive a power cut that the data does not
+    let r = std::fs::File::create(&tmp).and_then(|mut f| { std::io::Write::write_all(&mut f, data)?; f.sync_all() }).and_then(|_| std::fs::rename(&tmp, path));
+    r.inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
 }
 
 /// `name` beside the running exe, where the installer puts rhyperd.exe, openvmm.exe and the guest agent.
