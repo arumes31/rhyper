@@ -162,8 +162,8 @@ fn set_settings(store: &Store, a: &Value) -> Result<String, String> {
     // the daemon finds VMs in RHYPER_HOME and the current vm_dir only: VMs left in the old folder would vanish
     // from every tool, running ones included
     let old = settings().vm_dir;
-    // RHYPER_HOME is searched whatever vm_dir says; a folder that is gone holds nothing; one that cannot be read
-    // (a drive that is away for now) may hold VMs
+    // RHYPER_HOME is searched whatever vm_dir says; a folder that is gone (or whose drive is away) is not
+    // checked, or vm_dir could never be changed again; one that is there but cannot be read may hold VMs
     // shortcut: a vm_create that runs at this very moment can still land in the old folder; a store-wide lock if that ever happens
     if !old.is_empty() && Path::new(&old) != Path::new(&s.vm_dir) && Path::new(&old) != store.root && Path::new(&old).exists() {
         let left: Vec<String> = std::fs::read_dir(&old).map_err(|e| format!("vm_dir {old} cannot be checked for VMs: {e}"))?.flatten().filter(|e| e.path().join("vm.json").is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();

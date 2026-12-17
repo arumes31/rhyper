@@ -625,11 +625,11 @@ function showError(e) {
   $("error").hidden = false;
 }
 
-let loading = 0, inflight = 0, inflightSince = 0;
+let loading = 0, inflight = false, inflightSince = 0;
 // tick: the automatic refresh
 async function refresh(tick) {
   const v = view, ticket = ++loading;
-  inflight++;
+  inflight = true; // the newest load only: one left hanging by a view switch does not count
   inflightSince = Date.now();
   try {
     const data = await VIEWS[v].load();
@@ -640,7 +640,7 @@ async function refresh(tick) {
     rows = [];
     showError(e);
   } finally {
-    inflight--;
+    if (ticket === loading) inflight = false;
   }
   render(tick === true);
   if (dock?.mode === "logs") loadLogs();
@@ -729,7 +729,7 @@ $("win-close").addEventListener("click", () => appWindow.close());
 render();
 refresh();
 // not while a load runs: a load slower than the interval would be thrown away by the next one, every time.
-// A load that hangs (of a view left since, say) holds the refresh back for 30 s only.
+// A load that hangs holds the refresh back for 30 s only.
 setInterval(() => { if (auto && !document.hidden && !window.rhyperUI?.dragging && (!inflight || Date.now() - inflightSince > 30000)) refresh(true); }, 5000);
 
 // Add node dialog

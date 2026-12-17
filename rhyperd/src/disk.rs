@@ -59,14 +59,18 @@ pub fn info(path: &str) -> Result<Value, String> {
 pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = path.to_string();
+    let mut seen = std::collections::HashSet::from([path.to_lowercase()]);
     // one image at a time, never --backing-chain: `follow` sees a parent before qemu-img opens it, and says no
     // to stop there (a parent on \\server\share would make this machine log in to that server).
     // shortcut: qemu-img opens a qcow2 data file and VMDK extents together with the image that names them, so
     // those are opened before `follow` sees them; read those two headers here if that open ever matters.
-    for _ in 0..64 {
+    // the top image is read the way the disk tools read it. A parent is read the way qemu-img will read it when
+    // it follows the chain: as the format its child names, or probed; a guest's fake header counts there.
+    let mut fmt = forced_format(path).map(str::to_string);
+    loop {
         if !Path::new(&cur).is_file() { break; }
         let mut args = vec!["info"];
-        if let Some(f) = forced_format(&cur) { args.extend(["-f", f]); }
+        if let Some(f) = &fmt { args.extend(["-f", f]); }
         args.extend(["--output=json", &cur]);
         let img: Value = serde_json::from_str(&run(&args)?).map_err(|e| e.to_string())?;
         let dir = Path::new(&cur).parent().unwrap_or(Path::new(""));
@@ -80,7 +84,9 @@ pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Resul
             out.push(f.clone());
             if !follow(&f) { return Ok(out); }
         }
-        match parent { Some(p) => cur = p, None => break }
+        fmt = img["backing-filename-format"].as_str().map(str::to_string);
+        // a chain that comes back to a file it passed has nothing new
+        match parent { Some(p) if seen.insert(p.to_lowercase()) => cur = p, _ => break }
     }
     Ok(out)
 }
@@ -218,6 +224,13 @@ mod tests {
         assert!(super::merge(&p("disk.img")).is_err());
         super::convert(&p("disk.img"), &p("out.raw"), "raw").unwrap();
         assert!(!std::fs::read(p("out.raw")).unwrap().starts_with(b"SSSS"), "the parent's contents were copied");
+        // an imported image on top of that VM disk: qemu-img would follow the guest's header from there, so it is reported
+        super::run(&["create", "-q", "-f", "qcow2", "-b", &p("disk.img"), "-F", "qcow2", &p("top.qcow2")]).unwrap();
+        assert_eq!(super::external_files(&p("top.qcow2"), &mut |_| true).unwrap(), [p("disk.img"), p("secret.raw")]);
+        // a parent is reported before anything opens it: one that is refused, or gone, is still named
+        std::fs::remove_file(p("secret.raw")).unwrap();
+        assert_eq!(super::external_files(&p("top.qcow2"), &mut |f| !f.ends_with("secret.raw")).unwrap(), [p("disk.img"), p("secret.raw")]);
+        assert_eq!(super::external_files(&p("top.qcow2"), &mut |_| false).unwrap(), [p("disk.img")]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
