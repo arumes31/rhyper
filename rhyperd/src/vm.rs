@@ -829,15 +829,21 @@ impl Store {
     /// unfinished copy deleted.
     fn recover_pause(&self, name: &str) {
         let dir = self.dir(name);
-        if let Ok(partial) = fs::read_to_string(dir.join(CHECKPOINTING)) {
-            let _ = fs::remove_file(partial.trim());
-            let _ = fs::remove_file(dir.join(PAUSED_MARK));
+        let mark = dir.join(CHECKPOINTING);
+        if let Ok(partial) = fs::read_to_string(&mark) {
+            // only a file of this VM's checkpoints: the marker names the copy being written (empty once it is complete)
+            let p = Path::new(partial.trim());
+            if !partial.trim().is_empty() && p.parent() == Some(dir.join("checkpoints").as_path()) { let _ = fs::remove_file(p); }
+            let _ = fs::write(&mark, "");
             lock(&PAUSED).push(name.to_string());
             match self.pause(name, false) {
-                Ok(()) => crate::host::event(false, &format!("VM {name}: resumed after a live checkpoint the previous daemon did not finish")),
-                Err(e) => crate::host::event(true, &format!("VM {name}: resuming after an unfinished live checkpoint: {e}")),
+                Ok(()) => {
+                    let _ = fs::remove_file(&mark);
+                    crate::host::event(false, &format!("VM {name}: resumed after a live checkpoint the previous daemon did not finish"));
+                }
+                // still paused: the markers stay, so vm_resume (or the next daemon) can resume it
+                Err(e) => { let _ = fs::write(dir.join(PAUSED_MARK), ""); crate::host::event(true, &format!("VM {name}: resuming after an unfinished live checkpoint: {e}")); }
             }
-            let _ = fs::remove_file(dir.join(CHECKPOINTING));
         } else if dir.join(PAUSED_MARK).exists() {
             lock(&PAUSED).push(name.to_string());
         }
@@ -994,6 +1000,7 @@ impl Store {
         lock(&AGENTS).get_or_insert_with(HashMap::new).remove(name);
         lock(&PAUSED).retain(|n| n != name);
         let _ = fs::remove_file(self.dir(name).join(PAUSED_MARK));
+        let _ = fs::remove_file(self.dir(name).join(CHECKPOINTING));
         if let Ok(mut vm) = self.load(name) {
             let media = self.dir(name).join("install");
             let done = media.exists() && fs::read(self.serial_log(name)).is_ok_and(|b| b.windows(17).any(|w| w == b"RHYPER-SETUP-DONE"));
@@ -1151,7 +1158,10 @@ impl Store {
         if !was {
             fs::write(&mark, to.display().to_string()).map_err(|e| e.to_string())?;
             // returns once OpenVMM confirms: processors and in-flight disk I/O stopped
-            if let Err(e) = self.pause(&vm.name, true) { let _ = self.pause(&vm.name, false); let _ = fs::remove_file(&mark); return Err(e); }
+            if let Err(e) = self.pause(&vm.name, true) {
+                if !paused(&vm.name) || self.pause(&vm.name, false).is_ok() { let _ = fs::remove_file(&mark); }
+                return Err(e);
+            }
         }
         let stamp = || fs::metadata(disk).ok().map(|m| (m.len(), m.modified().ok()));
         let before = stamp();
@@ -1161,6 +1171,8 @@ impl Store {
             .and_then(|_| if stamp() == before { Ok(()) } else { Err("the disk changed during the copy; try again".into()) })
             .and_then(|_| saved());
         if r.is_err() { let _ = fs::remove_file(to); }
+        // the copy is complete (or gone): a daemon that ends before the resume must only resume, not delete it
+        if !was { let _ = fs::write(&mark, ""); }
         if was { return r.map(|_| String::new()); }
         let resumed = self.pause(&vm.name, false);
         if resumed.is_ok() { let _ = fs::remove_file(&mark); }
@@ -1179,18 +1191,25 @@ impl Store {
         if paused(name) == pause { return Err(format!("{name} is {}", if pause { "already paused" } else { "not paused" })); }
         let log = self.dir(name).join("openvmm.log");
         let from = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        {
+        // the pause is saved before it is sent: a daemon that ends in between still knows the VM may be paused
+        let mark = self.dir(name).join(PAUSED_MARK);
+        if pause { fs::write(&mark, "").map_err(|e| format!("{name}: saving its pause state: {e}"))?; }
+        let sent = {
             let mut g = lock(&VMS);
-            let stdin = g.as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()).ok_or("VM console not available")?;
-            writeln!(stdin, "{}", if pause { "pause" } else { "resume" }).and_then(|_| stdin.flush()).map_err(|e| e.to_string())?;
-        }
+            g.as_mut().and_then(|m| m.get_mut(name)).and_then(|c| c.stdin.as_mut()).ok_or_else(|| "VM console not available".to_string())
+                .and_then(|stdin| writeln!(stdin, "{}", if pause { "pause" } else { "resume" }).and_then(|_| stdin.flush()).map_err(|e| e.to_string()))
+        };
+        if let Err(e) = sent { if pause { let _ = fs::remove_file(&mark); } return Err(e); }
         {
             let mut p = lock(&PAUSED);
             if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
         }
-        let mark = self.dir(name).join(PAUSED_MARK);
-        let _ = if pause { fs::write(&mark, "") } else { fs::remove_file(&mark) };
-        if !pause { return Ok(()); }
+        if !pause {
+            return match fs::remove_file(&mark) {
+                Err(e) if mark.exists() => Err(format!("{name} resumed, but its saved pause state could not be removed: {e}")),
+                _ => Ok(()),
+            };
+        }
         // the REPL answers at once and pauses in the background: OpenVMM logs when its processors and devices
         // (in-flight disk I/O included) have stopped, and only then is the VM paused
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);

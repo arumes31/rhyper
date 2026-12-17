@@ -213,6 +213,7 @@ try {
 } finally {
   await js(`localStorage.clear(); document.getElementById('vmmenu')?.remove()`).catch(() => {});
   await js(`rhyper('vm_stop', { name: '${A}' }).catch(() => {})`).catch(() => {});
+  await js(`rhyper('vm_stop', { name: '${B}' }).catch(() => {})`).catch(() => {});
   for (const n of [A, B, "uitm-db2"]) await js(`rhyper('vm_delete', { name: '${n}' }).catch(() => {})`).catch(() => {});
   await js(`location.reload()`).catch(() => {});
 }
