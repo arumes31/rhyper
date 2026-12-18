@@ -893,7 +893,8 @@ impl Store {
     /// (or unplugs) it in 2 MB blocks. The device keeps the target across guest reboots.
     fn resize_memory(&self, mut vm: VmConfig, memory_mb: Option<u32>, settings: Settings) -> Result<(), String> {
         vm.settings = settings;
-        // sent even when vm.json already has this size: a save that failed after an earlier resize left them apart
+        // sent even when vm.json already has this size: a save that failed after an earlier resize left them apart.
+        // Only VMs this code started get here (max_memory_mb in their run state), and those write openvmm.out
         let (Some(m), Some(r)) = (memory_mb, vm.run.as_ref().filter(|r| r.max_memory_mb > 0)) else { return self.save(&vm) };
         let (boot, max) = (r.boot_mb, r.max_memory_mb);
         if !(boot..=max).contains(&m) || !(m - boot).is_multiple_of(2) {
