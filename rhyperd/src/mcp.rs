@@ -456,7 +456,7 @@ const PATH_KEYS: [&str; 12] = ["host_path", "disk", "kernel", "initrd", "iso", "
 
 /// Folders a remote client's file paths must be in: the VM store, the vm_dir and disk_dir host settings and the
 /// remote_roots host setting, as canonical paths.
-fn remote_roots(store: &Store) -> Vec<std::path::PathBuf> {
+pub(crate) fn remote_roots(store: &Store) -> Vec<std::path::PathBuf> {
     let s = crate::host::settings();
     std::iter::once(store.root.display().to_string()).chain([s.vm_dir, s.disk_dir]).chain(s.remote_roots)
         .filter(|r| !r.is_empty()).filter_map(|r| std::fs::canonicalize(r).ok()).collect()

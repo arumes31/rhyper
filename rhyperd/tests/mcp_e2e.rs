@@ -1729,11 +1729,15 @@ fn replicate_and_fail_over() {
     let info: Value = serde_json::from_str(&on_node.tool("node_info", json!({})).0).unwrap();
     let mut m = Mcp::start(&local);
     assert!(!m.tool("node_add", json!({ "name": "n1", "address": addr, "fingerprint": info["fingerprint"], "token": info["token"] })).1);
+    // the replica's kernel and initrd must be files the node lets remote nodes use
+    assert!(!on_node.tool("host_settings", json!({ "remote_roots": [PKG] })).1);
 
     let d = local.join("disks");
     std::fs::create_dir_all(&d).unwrap();
     let mut img = b"REPLICA-ORIGINAL".to_vec();
-    img.resize(8 << 20, 0);
+    img.resize(16 << 20, 0);
+    // ten more distinct data chunks: the first sync goes out in several batches
+    for i in 1..=10 { img[i << 20..(i + 1) << 20].fill(i as u8); }
     let disk = |n: &str| { let p = d.join(format!("{n}.img")); std::fs::write(&p, &img).unwrap(); p.display().to_string() };
     let create = |m: &mut Mcp, n: &str| m.tool("vm_create", json!({ "name": n, "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true, "disk": disk(n) }));
     let (t, err) = create(&mut m, "rp");
@@ -1743,7 +1747,7 @@ fn replicate_and_fail_over() {
     assert!(!err, "{t}");
     assert!(!m.tool("vm_start", json!({ "name": "rp", "force": true })).1);
     let (t, err) = m.tool("vm_replicate", json!({ "name": "rp", "op": "now" }));
-    assert!(!err && t.contains("1 MB sent"), "first sync, a running VM (zeros are not sent): {t}");
+    assert!(!err && t.contains("11 MB sent"), "first sync, a running VM (zeros are not sent): {t}");
     let (t, _) = m.tool("vm_exec", json!({ "name": "rp", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; printf REPLICA-CHANGED! > /dev/sda; sync; head -c 16 /dev/sda" }));
     assert!(t.contains("REPLICA-CHANGED!"), "{t}");
     let (t, err) = m.tool("vm_replicate", json!({ "name": "rp", "op": "now" }));

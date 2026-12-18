@@ -67,11 +67,25 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
                     let node = conf["node"].as_str().unwrap_or("").to_string();
                     if crate::vm::running(&name) { store.shutdown(&name, std::time::Duration::from_secs(300))?; }
                     sync(store, &name)?;
-                    let r = crate::node::forward(&node, "replica_receive", &json!({ "op": "activate", "name": name, "start": true }))?;
+                    // this copy stops being startable before the other one starts: never both
                     let mut vm = store.load(&name)?;
+                    let auto = vm.settings.auto_start;
                     vm.settings.auto_start = false;
                     store.save(&vm)?;
                     fs::write(store.vm_dir(&name).join(REPLICA), json!({ "source": node }).to_string()).map_err(|e| e.to_string())?;
+                    let r = match crate::node::forward(&node, "replica_receive", &json!({ "op": "activate", "name": name, "start": true })) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            // taken back only when the node says the VM is still a replica there (not started)
+                            let still = crate::node::forward(&node, "vm_replicate", &json!({ "name": name, "op": "status" })).ok()
+                                .and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some_and(|v| v["replica_of"].is_string());
+                            if !still { return Err(format!("failover of {name} to {node}: {e}; it may run there: this copy stays a replica (check {node}, then vm_failover unplanned there if needed)")); }
+                            let _ = fs::remove_file(store.vm_dir(&name).join(REPLICA));
+                            vm.settings.auto_start = auto;
+                            let _ = store.save(&vm);
+                            return Err(format!("failover of {name} to {node}: {e}; {name} stays here"));
+                        }
+                    };
                     let _ = fs::remove_file(store.vm_dir(&name).join(CONF));
                     let _ = fs::remove_dir_all(rdir(store, &name));
                     Ok(format!("{name} failed over to {node} ({r}); here it is now a replica: replicate it back from {node} with vm_replicate"))
@@ -93,14 +107,16 @@ pub fn sync(store: &Store, name: &str) -> Result<String, String> {
     let r = sync_once(store, name, conf["node"].as_str().unwrap_or(""));
     conf["last_try"] = now().into();
     match &r {
-        Ok(b) => { conf["last_ok"] = now().into(); conf["last_bytes"] = (*b).into(); conf["last_error"] = Value::Null; }
+        // a VM that did not resume after its disk was read is an error to see, though the sync worked
+        Ok((b, note)) => { conf["last_ok"] = now().into(); conf["last_bytes"] = (*b).into(); conf["last_error"] = if note.is_empty() { Value::Null } else { note.clone().into() }; }
         Err(e) => conf["last_error"] = e.clone().into(),
     }
     let _ = fs::write(&conf_path, conf.to_string());
-    r.map(|b| format!("{name} synced: {} MB sent", b.div_ceil(1 << 20)))
+    if let Ok((_, note)) = &r { if !note.is_empty() { crate::host::event(true, &format!("VM {name}: replication{note}")); } }
+    r.map(|(b, note)| format!("{name} synced: {} MB sent{note}", b.div_ceil(1 << 20)))
 }
 
-fn sync_once(store: &Store, name: &str, node: &str) -> Result<u64, String> {
+fn sync_once(store: &Store, name: &str, node: &str) -> Result<(u64, String), String> {
     let vm = store.load(name)?;
     let disk = vm.disk.clone().ok_or(format!("{name} has no disk"))?;
     let rd = rdir(store, name);
@@ -109,7 +125,7 @@ fn sync_once(store: &Store, name: &str, node: &str) -> Result<u64, String> {
     // chunks the replica got last time are not stored here again (this side keeps only what is unsent)
     let known = if last.exists() { crate::chunks::hashes(&last)? } else { HashSet::new() };
     let save = || crate::chunks::save_with(Path::new(&disk), &chunks, &next, &known).map(|_| ());
-    if crate::vm::running(name) { store.live_copy(&vm, &disk, &next, save, || Ok(()))?; } else { save()?; }
+    let note = if crate::vm::running(name) { store.live_copy(&vm, &disk, &next, save, || Ok(()))? } else { save()?; String::new() };
     let all: Vec<[u8; 32]> = crate::chunks::hashes(&next)?.into_iter().collect();
     let mut missing = Vec::new();
     for batch in all.chunks(4096) {
@@ -118,7 +134,8 @@ fn sync_once(store: &Store, name: &str, node: &str) -> Result<u64, String> {
         missing.extend(v.iter().filter_map(|h| crate::chunks::from_hex(h)));
     }
     let mut sent = 0u64;
-    for batch in missing.chunks(8) {
+    // 4 chunks: 5.6 MB of base64, under the daemon's 8 MiB request limit
+    for batch in missing.chunks(4) {
         let mut items = Vec::new();
         for h in batch {
             let Ok(data) = crate::chunks::read_chunk(&chunks, h) else {
@@ -139,7 +156,7 @@ fn sync_once(store: &Store, name: &str, node: &str) -> Result<u64, String> {
     fs::rename(&next, &last).map_err(|e| e.to_string())?;
     // all sent: nothing needs to stay here
     let _ = crate::chunks::sweep(&chunks, &[]);
-    Ok(sent)
+    Ok((sent, note))
 }
 
 /// The replica side of a sync, and failover (activate).
@@ -150,6 +167,8 @@ fn receive(store: &Store, a: &Value) -> Result<String, String> {
     let chunks = dir.join("replica").join("chunks");
     // never written over a VM of this node that is not a replica
     if store.exists(&name) && !dir.join(REPLICA).exists() { return Err(format!("{name} exists on this node and is not a replica of it")); }
+    // nor into a folder of that name that is something else (a library, a deleted VM's leftovers)
+    if dir.exists() && !dir.join(REPLICA).exists() && !dir.join("replica").exists() { return Err(format!("{} exists on this node and is not a replica's folder", dir.display())); }
     let op = a.get("op").and_then(Value::as_str).unwrap_or("");
     if op != "activate" && crate::vm::running(&name) { return Err(format!("{name} is running here")); }
     match op {
@@ -170,30 +189,47 @@ fn receive(store: &Store, a: &Value) -> Result<String, String> {
         "commit" => {
             let m = B64.decode(a.get("manifest").and_then(Value::as_str).ok_or("missing argument: manifest")?).map_err(|e| e.to_string())?;
             crate::chunks::check_manifest(&m)?;
-            let latest = dir.join("replica").join("latest.chunks");
-            let tmp = latest.with_extension("tmp");
-            fs::create_dir_all(&chunks).map_err(|e| e.to_string())?;
-            fs::write(&tmp, &m).map_err(|e| e.to_string())?;
-            if let Some(h) = crate::chunks::hashes(&tmp)?.into_iter().find(|h| !crate::chunks::has(&chunks, h)) {
-                let _ = fs::remove_file(&tmp);
+            // a generation (manifest, configuration, agent key) is staged whole, then swapped in by renames: a
+            // failover never mixes one sync's disk with another's configuration or key
+            let rep = dir.join("replica");
+            let stage = rep.join("gen.tmp");
+            let _ = fs::remove_dir_all(&stage);
+            fs::create_dir_all(&stage).and_then(|_| fs::create_dir_all(&chunks)).map_err(|e| e.to_string())?;
+            let manifest = stage.join("latest.chunks");
+            fs::write(&manifest, &m).map_err(|e| e.to_string())?;
+            if let Some(h) = crate::chunks::hashes(&manifest)?.into_iter().find(|h| !crate::chunks::has(&chunks, h)) {
+                let _ = fs::remove_dir_all(&stage);
                 return Err(format!("chunk {} was not sent", crate::chunks::to_hex(&h)));
             }
             let mut vm: VmConfig = serde_json::from_value(a.get("config").cloned().ok_or("missing argument: config")?).map_err(|e| format!("config: {e}"))?;
             vm.name = name.clone();
-            let file = vm.disk.as_deref().and_then(|d| Path::new(d).file_name()).map(|f| f.to_owned()).ok_or("config has no disk")?;
-            vm.disk = Some(dir.join(file).display().to_string());
+            // the disk is always disk.<ext> in this VM's folder: a sent name never picks the file
+            let ext = vm.disk.as_deref().and_then(|d| Path::new(d).extension()).and_then(|x| x.to_str()).filter(|x| x.len() <= 8 && x.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("img").to_string();
+            if vm.disk.is_none() { return Err("config has no disk".into()); }
+            vm.disk = Some(dir.join(format!("disk.{ext}")).display().to_string());
+            // files of this node the replica would use follow the rules for remote clients: in the store or a remote root
+            let roots = crate::mcp::remote_roots(store);
+            for p in [&vm.kernel, &vm.initrd].into_iter().flatten() { crate::mcp::remote_path_ok(p, &roots).map_err(|e| format!("replica of {name}: {e}"))?; }
             vm.pid = None;
             vm.run = None;
             vm.settings.auto_start = false;
             // ISOs and data disks of the source that this node lacks are left out
-            vm.settings.drives.retain(|d| Path::new(&d.path).exists());
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            vm.settings.drives.retain(|d| Path::new(&d.path).exists() && crate::mcp::remote_path_ok(&d.path, &roots).is_ok());
+            let staged = fs::write(stage.join("vm.json"), serde_json::to_string(&vm).map_err(|e| e.to_string())?)
+                .and_then(|_| match a.get("agent_key").and_then(Value::as_str) {
+                    Some(k) => fs::write(stage.join("agent.key"), B64.decode(k).map_err(std::io::Error::other)?),
+                    None => Ok(()),
+                });
+            if let Err(e) = staged { let _ = fs::remove_dir_all(&stage); return Err(e.to_string()); }
+            let (gen, old) = (rep.join("gen"), rep.join("gen.old"));
+            let _ = fs::remove_dir_all(&old);
+            if gen.exists() { fs::rename(&gen, &old).map_err(|e| e.to_string())?; }
+            fs::rename(&stage, &gen).map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(&old);
             fs::write(dir.join(REPLICA), json!({ "source": a.get("from").and_then(Value::as_str).unwrap_or(""), "synced": now() }).to_string()).map_err(|e| e.to_string())?;
+            // the VM as vm_list shows it; failover applies the generation again
             store.save(&vm)?;
-            if let Some(k) = a.get("agent_key").and_then(Value::as_str) { fs::write(dir.join("agent.key"), B64.decode(k).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?; }
-            store.rebuild_agent_initrd(&vm)?;
-            fs::rename(&tmp, &latest).map_err(|e| e.to_string())?;
-            crate::chunks::sweep(&chunks, &[latest])?;
+            crate::chunks::sweep(&chunks, &[gen.join("latest.chunks")])?;
             Ok(format!("replica of {name} updated"))
         }
         "activate" => activate(store, &name, a.get("start").and_then(Value::as_bool).unwrap_or(true)),
@@ -205,9 +241,18 @@ fn receive(store: &Store, a: &Value) -> Result<String, String> {
 fn activate(store: &Store, name: &str, start: bool) -> Result<String, String> {
     let dir = store.vm_dir(name);
     if !dir.join(REPLICA).exists() { return Err(format!("{name} is not a replica on this node")); }
-    let latest = dir.join("replica").join("latest.chunks");
-    if !latest.exists() { return Err(format!("{name}: no complete sync arrived yet")); }
-    let vm = store.load(name)?;
+    // the last generation swapped in (gen.old when a swap was cut off between its renames)
+    let gen = ["gen", "gen.old"].iter().map(|g| dir.join("replica").join(g)).find(|g| g.join("latest.chunks").exists())
+        .ok_or(format!("{name}: no complete sync arrived yet"))?;
+    let latest = gen.join("latest.chunks");
+    let vm: VmConfig = serde_json::from_str(&fs::read_to_string(gen.join("vm.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if vm.name != name { return Err("replica generation is for another VM".into()); }
+    store.save(&vm)?;
+    match fs::read(gen.join("agent.key")) {
+        Ok(k) => fs::write(dir.join("agent.key"), k).map_err(|e| e.to_string())?,
+        Err(_) => { let _ = fs::remove_file(dir.join("agent.key")); }
+    }
+    store.rebuild_agent_initrd(&vm)?;
     let disk = vm.disk.clone().ok_or("replica has no disk")?;
     let tmp = PathBuf::from(format!("{disk}.restoring"));
     crate::chunks::restore(&latest, &dir.join("replica").join("chunks"), &tmp).and_then(|_| fs::rename(&tmp, &disk).map_err(|e| e.to_string()))
