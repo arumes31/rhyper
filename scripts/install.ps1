@@ -68,7 +68,8 @@ $vmmRelease = @(if (-not $DebugOpenVmm) { '--release' })   # an array: splatted 
 Remove-Item Env:CARGO_TARGET_DIR
 if (-not $env:PROTOC) { $env:PROTOC = "$OpenVmm\.packages\Google.Protobuf.Tools\tools\protoc.exe" }
 # OpenSSL (TPM) builds need Perl and NASM (CONTRIBUTING.md); add the usual install folders when not on PATH
-foreach ($d in 'C:\Strawberry\perl\bin', "$env:ProgramFiles\NASM", "$env:ProgramFiles\LLVM\bin") { if ((Test-Path $d) -and $env:PATH -notlike "*$d*") { $env:PATH += ";$d" } }
+# (Strawberry Perl ships nasm.exe in c\bin)
+foreach ($d in 'C:\Strawberry\perl\bin', 'C:\Strawberry\c\bin', "$env:ProgramFiles\NASM", "$env:ProgramFiles\LLVM\bin") { if ((Test-Path $d) -and $env:PATH -notlike "*$d*") { $env:PATH += ";$d" } }
 # from the OpenVMM tree: its .cargo\config.toml and toolchain apply by working directory
 Push-Location $NestedOpenVmm
 # OpenVMM has no rust-toolchain.toml: without this, rustup's global default (possibly windows-gnu) builds it, and
