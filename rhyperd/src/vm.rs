@@ -1010,8 +1010,15 @@ impl Store {
             let (file, json) = (self.pxe_nvram(name), crate::pxe::nvram_json());
             // the entry is rewritten at every start: never over a file some VM uses as its disk or a drive
             if self.is_vm_disk(&file) { return Err(format!("{} is a VM disk or drive; the network boot entry cannot be written there", file.display())); }
-            fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).and_then(|_| fs::write(&file, json))
-                .map_err(|e| format!("cannot write the network boot entry: {e}"))?;
+            // and only over rhyper's own entry (JSON): a file made a drive after the check above keeps its bytes
+            let old = fs::read(&file).ok();
+            if old.as_ref().is_some_and(|b| serde_json::from_slice::<serde_json::Value>(b).is_err()) {
+                return Err(format!("{} is not a network boot entry; move it away so rhyper can write one there", file.display()));
+            }
+            if old.as_deref() != Some(json.as_bytes()) {
+                fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).and_then(|_| fs::write(&file, &json))
+                    .map_err(|e| format!("cannot write the network boot entry: {e}"))?;
+            }
         }
         // shortcut: OpenVMM holds these open while the VM runs, so they rotate only at start; rotate live via OpenVMM if long runs fill disks.
         crate::host::rotate(&self.serial_log(name));
