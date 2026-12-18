@@ -10,6 +10,9 @@ Whatever is laid out otherwise in a firmware is left as it is, with a warning.
 #>
 param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference = 'Stop'
+# .NET resolves relative paths against the process folder, not PowerShell's location
+$Source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Source)
+$Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 $fd = [IO.File]::ReadAllBytes($Source)
 $latin1 = [Text.Encoding]::GetEncoding(28591)   # one char per byte: IndexOf finds byte sequences
 $text = $latin1.GetString($fd)
@@ -41,5 +44,5 @@ $at = & $find $old 0
 if ($at -ge 0) { [Array]::Copy([Text.Encoding]::Unicode.GetBytes('rhyper    '), 0, $fd, $at + 1, 20) }
 else { Write-Warning "$Source`: no ""Project MU"" title, left as it is" }
 
-New-Item -ItemType Directory -Force (Split-Path $Destination) | Out-Null
+New-Item -ItemType Directory -Force (Split-Path $Destination) | Out-Null   # absolute: there is always a parent
 [IO.File]::WriteAllBytes($Destination, $fd)
