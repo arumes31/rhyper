@@ -6,6 +6,11 @@ grouped by date from `git log`, newest first.
 
 ## [Unreleased]
 
+### Changed
+
+- UEFI VMs boot with the rhyper logo instead of Project Mu's light bulb, and the firmware's own screens (Boot
+  Summary, settings) say rhyper: the installer patches its copy of the firmware.
+
 ### Fixed
 
 - Security: a VM's plain image files are always handed to `qemu-img` as raw, never format-probed (`.vhd` and `.vhdx` files still are: their guest cannot write the container's header), and remote clients' paths are checked through
