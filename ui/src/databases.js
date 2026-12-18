@@ -244,8 +244,12 @@
     const act = (label, action, args) => run(`${label} ${ENGINES[r.engine]} on ${r.vm}`, () => db(r, action, args));
     const show = async (what) => {
       st.busy = true; render();
-      try { st.sub = { what, data: JSON.parse(await db(r, what)) }; st.out = ""; } catch (e) { st.sub = null; st.out = pretty(String(e)); }
-      st.busy = false; render();
+      let sub = null, out = "";
+      try { sub = { what, data: JSON.parse(await db(r, what)) }; } catch (e) { out = pretty(String(e)); }
+      st.busy = false;
+      // another server was picked meanwhile: this list is not its list, and Drop or Restore under it would hit the wrong one
+      if (st.sel === r.id) { st.sub = sub; st.out = out; }
+      render();
     };
     const sub = [];
     if (st.sub?.what === "databases") {

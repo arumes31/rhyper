@@ -82,6 +82,9 @@ pub struct RunState {
     /// The guest agent's serial port (agent VMs).
     #[serde(default)]
     pub agent_port: Option<u16>,
+    /// Paused through vm_pause: a restarted daemon must know, or vm_resume refuses a frozen VM.
+    #[serde(default)]
+    pub paused: bool,
 }
 /// Agent serial port and open connection of each running VM that has the agent.
 static AGENTS: Mutex<Option<HashMap<String, (u16, Option<crate::agent::AgentConn>)>>> = Mutex::new(None);
@@ -112,13 +115,15 @@ fn winsxs_scan(prefix: &str, file: &str) -> Option<String> {
 static IPS: Mutex<Option<HashMap<String, (Option<std::time::Instant>, Vec<String>, bool)>>> = Mutex::new(None);
 static AGENT_CALLS: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
 static PAUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// Marker files in a VM's folder, so a restarted daemon knows its pause: `paused` (vm_pause), and
-/// `checkpointing` (a live checkpoint copy runs; holds the path of the file being written).
-const PAUSED_MARK: &str = "paused";
+/// Marker file in a VM's folder while a live checkpoint has the VM paused, so a restarted daemon resumes it; holds
+/// the path of the file being written (empty once it is complete). vm_pause's own pause is kept in vm.json.
 const CHECKPOINTING: &str = "checkpointing";
 /// A checkpoint's name from its file name: `<cp>.chunks`, or `<cp>.disk` (older full copies).
 fn cp_name(file: &str) -> Option<&str> { file.strip_suffix(".chunks").or_else(|| file.strip_suffix(".disk")) }
 
+
+/// Folders new_dir made for VMs that create() has not seen yet: create() fills only these, or one it makes itself.
+static NEW_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 pub fn paused(name: &str) -> bool { lock(&PAUSED).iter().any(|n| n == name) }
 
@@ -519,7 +524,36 @@ impl Store {
     pub fn load(&self, name: &str) -> Result<VmConfig, String> {
         valid_name(name)?;
         let s = fs::read_to_string(self.cfg_path(name)).map_err(|_| format!("no VM named {name}"))?;
-        serde_json::from_str(&s).map_err(|e| format!("{name}: corrupt vm.json: {e}"))
+        let vm: VmConfig = serde_json::from_str(&s).map_err(|e| format!("{name}: corrupt vm.json: {e}"))?;
+        // Windows opens Web\vm.json for "web" too, but the locks and the running state go by the exact name
+        if vm.name != name { return Err(format!("no VM named {name} (there is {})", vm.name)); }
+        Ok(vm)
+    }
+
+    /// Makes the folder of a new VM. Fails when it exists: a folder that was there before (an ISO library, a
+    /// VM's leftovers) is not ours to fill, or to delete again when the create fails.
+    pub fn new_dir(&self, name: &str) -> Result<PathBuf, String> {
+        valid_name(name)?;
+        let d = self.dir(name);
+        if let Some(p) = d.parent() { fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?; }
+        fs::create_dir(&d).map_err(|e| format!("cannot create the VM folder {}: {e}", d.display()))?;
+        lock(&NEW_DIRS).push(d.clone());
+        Ok(d)
+    }
+
+    /// True if a VM of this store uses the file as its disk or a drive.
+    pub fn is_vm_disk(&self, path: &Path) -> bool {
+        let c = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.disk_refs().iter().any(|(r, _, _)| *r == c)
+    }
+
+    /// Names of the VMs that use any of the files (sorted).
+    pub fn vms_using(&self, paths: &[String]) -> Vec<String> {
+        let canon: Vec<PathBuf> = paths.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))).collect();
+        let mut v: Vec<String> = self.disk_refs().into_iter().filter(|(r, _, _)| canon.contains(r)).map(|(_, n, _)| n).collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     pub fn save(&self, vm: &VmConfig) -> Result<(), String> {
@@ -569,23 +603,32 @@ impl Store {
         let mut vm = vm;
         // VMDK, QCOW2, VDI, VHDX, dynamic VHD...: a fixed-VHD copy in the VM's folder; the original stays as it is
         let convert_from = match &vm.disk { Some(d) if !crate::disk::openvmm_native(d)? => Some(d.clone()), _ => None };
+        // the folder may be the caller's (an installer put the disk there first): only one made here is removed here
+        let dir = self.dir(&name);
+        let prepared = { let mut g = lock(&NEW_DIRS); let n = g.len(); g.retain(|d| *d != dir); g.len() != n };
+        // a caller that gave its folder up again leaves its note behind: no folder, nothing prepared
+        let made = !(prepared && dir.is_dir());
+        if made { self.new_dir(&name)?; lock(&NEW_DIRS).retain(|d| *d != dir); }
+        let undo = || if made { let _ = fs::remove_dir_all(self.dir(&name)); };
         if let Some(src) = &convert_from {
-            fs::create_dir_all(self.dir(&name)).map_err(|e| e.to_string())?;
             let dest = self.dir(&name).join("disk.vhd").display().to_string();
+            if Path::new(&dest).exists() { return Err(format!("{dest} already exists")); }
             if let Err(e) = crate::disk::convert(src, &dest, "vhd") {
-                let _ = fs::remove_dir_all(self.dir(&name));
+                undo();
                 return Err(format!("converting {src}: {e}"));
             }
             vm.disk = Some(dest);
         }
-        self.save(&VmConfig { pid: None, run: None, ..vm.clone() })?;
+        self.save(&VmConfig { pid: None, run: None, ..vm.clone() }).inspect_err(|_| undo())?;
         if vm.agent {
             let r = crate::agent::vm_key(&self.dir(&name), true).and_then(|key| match &vm.kernel {
                 Some(_) => crate::agent::build_initrd(Path::new(original.as_deref().unwrap()), &self.agent_initrd(&name), &key),
                 None => Ok(()),
             });
             if let Err(e) = r {
-                let _ = fs::remove_dir_all(self.dir(&name));
+                // without its key and initrd the VM is unusable: take the definition back, and the folder if made here
+                let _ = fs::remove_file(self.cfg_path(&name));
+                undo();
                 return Err(e);
             }
         }
@@ -768,7 +811,7 @@ impl Store {
     pub fn orphan_disks(&self) -> Vec<String> {
         let refs: std::collections::HashSet<PathBuf> = self.disk_refs().into_iter().map(|(p, _, _)| p).collect();
         let mut out = Vec::new();
-        let mut todo = vec![self.root.clone()];
+        let mut todo = self.roots();
         while let Some(d) = todo.pop() {
             for e in fs::read_dir(&d).into_iter().flatten().flatten() {
                 let p = e.path();
@@ -791,7 +834,9 @@ impl Store {
                 return Err(format!("{name} is running; stop it first (only tags and folder change while it runs)"));
             }
         }
-        settings.validate(vm.kernel.is_some())?;
+        // a running VM holds its own forwarded ports (and only its tags and folder change): do not test them
+        let run = running(name);
+        Settings { port_forwards: if run { vec![] } else { settings.port_forwards.clone() }, ..settings.clone() }.validate(vm.kernel.is_some())?;
         if settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         if vm.agent && settings.uefi_console == "com2" { return Err("the guest agent uses COM2: pick another uefi_console".into()); }
         self.mac_unique(name, &settings.mac)?;
@@ -812,6 +857,7 @@ impl Store {
                     if let Some(port) = vm.run.as_ref().and_then(|r| r.agent_port) {
                         lock(&AGENTS).get_or_insert_with(HashMap::new).insert(vm.name.clone(), (port, None));
                     }
+                    if vm.run.as_ref().is_some_and(|r| r.paused) { lock(&PAUSED).push(vm.name.clone()); }
                     watch_for_halt(self, vm.name.clone(), self.dir(&vm.name).join("openvmm.log"), pid);
                     lock(&VMS).get_or_insert_with(HashMap::new).insert(vm.name.clone(), p);
                     self.recover_pause(&vm.name);
@@ -827,24 +873,17 @@ impl Store {
         out
     }
 
-    /// An adopted VM's pause, kept in marker files because the earlier daemon's memory is gone: a VM paused by
-    /// vm_pause stays paused (and can be resumed); one caught in a live checkpoint copy is resumed and the
-    /// unfinished copy deleted.
+    /// An adopted VM caught in a live checkpoint by the earlier daemon's end is resumed and the unfinished copy deleted.
     fn recover_pause(&self, name: &str) {
-        let dir = self.dir(name);
-        if dir.join(CHECKPOINTING).exists() {
-            self.clear_partial(name);
-            lock(&PAUSED).push(name.to_string());
-            match self.pause(name, false) {
-                Ok(()) => crate::host::event(false, &format!("VM {name}: resumed after a live checkpoint the previous daemon did not finish")),
-                // still paused: the markers stay, so vm_resume (or the next daemon) can resume it
-                Err(e) => { let _ = fs::write(dir.join(PAUSED_MARK), ""); crate::host::event(true, &format!("VM {name}: resuming after an unfinished live checkpoint: {e}")); }
-            }
-        } else if dir.join(PAUSED_MARK).exists() {
-            // known paused (its marker is kept whatever happens next); the command is sent again in case the
-            // earlier daemon ended before sending it: OpenVMM answers "already paused" otherwise
-            lock(&PAUSED).push(name.to_string());
-            if let Err(e) = self.send_console(name, "pause") { crate::host::event(true, &format!("VM {name}: confirming its saved pause: {e}")); }
+        if !self.dir(name).join(CHECKPOINTING).exists() { return; }
+        self.clear_partial(name);
+        // paused or not (the earlier daemon may have ended before OpenVMM confirmed), it is resumed: a resume of a
+        // running VM does nothing
+        if !paused(name) { lock(&PAUSED).push(name.to_string()); }
+        match self.pause(name, false) {
+            Ok(()) => crate::host::event(false, &format!("VM {name}: resumed after a live checkpoint the previous daemon did not finish")),
+            // still paused: the marker stays, so vm_resume (or the next daemon) can resume it
+            Err(e) => crate::host::event(true, &format!("VM {name}: resuming after an unfinished live checkpoint: {e}")),
         }
     }
 
@@ -983,7 +1022,7 @@ impl Store {
         }
         let pid = child.id();
         let proc = { use std::os::windows::io::{FromRawHandle, IntoRawHandle}; Proc { h: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(child.into_raw_handle()) }, pid, stdin: Some(fs::File::from(std::os::windows::io::OwnedHandle::from(stdin_w))) } };
-        vm.run = Some(RunState { created: proc.created(), stdin_handle, agent_port });
+        vm.run = Some(RunState { created: proc.created(), stdin_handle, agent_port, paused: false });
         watch_for_halt(self, name.to_string(), self.dir(name).join("openvmm.log"), pid);
         lock(&VMS).get_or_insert_with(HashMap::new).insert(name.to_string(), proc);
         if let Some(port) = agent_port {
@@ -1017,7 +1056,6 @@ impl Store {
     pub(crate) fn stopped(&self, name: &str) {
         lock(&AGENTS).get_or_insert_with(HashMap::new).remove(name);
         lock(&PAUSED).retain(|n| n != name);
-        let _ = fs::remove_file(self.dir(name).join(PAUSED_MARK));
         let _ = fs::remove_file(self.dir(name).join(CHECKPOINTING));
         if let Ok(mut vm) = self.load(name) {
             let media = self.dir(name).join("install");
@@ -1234,17 +1272,20 @@ impl Store {
         if paused(name) == pause { return Err(format!("{name} is {}", if pause { "already paused" } else { "not paused" })); }
         let log = self.dir(name).join("openvmm.log");
         let from = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        // the pause is saved before it is sent: a daemon that ends in between still knows the VM may be paused
-        let mark = self.dir(name).join(PAUSED_MARK);
-        if pause { fs::write(&mark, "").map_err(|e| format!("{name}: saving its pause state: {e}"))?; }
-        if let Err(e) = self.send_console(name, if pause { "pause" } else { "resume" }) { if pause { let _ = fs::remove_file(&mark); } return Err(e); }
+        self.send_console(name, if pause { "pause" } else { "resume" })?;
         {
             let mut p = lock(&PAUSED);
             if pause { p.push(name.to_string()) } else { p.retain(|n| n != name) }
         }
+        // kept in vm.json too: the VM stays frozen across a daemon restart. "Paused" is written only once OpenVMM
+        // confirmed it: a live checkpoint trusts that flag.
+        let remember = || if let Ok(mut vm) = self.load(name) {
+            if let Some(r) = vm.run.as_mut() { r.paused = pause; }
+            if let Err(e) = self.save(&vm) { crate::host::event(true, &format!("VM {name}: saving its pause state: {e}")); }
+        };
         if !pause {
-            if let Err(e) = fs::remove_file(&mark) { if mark.exists() { return Err(format!("{name} resumed, but its saved pause state could not be removed: {e}")); } }
-            // then the resume an unfinished live checkpoint asked for is done; a copy it could not delete stays named
+            remember();
+            // the resume an unfinished live checkpoint asked for is done; a copy it could not delete stays named
             self.clear_partial(name);
             let cp = self.dir(name).join(CHECKPOINTING);
             if fs::read_to_string(&cp).is_ok_and(|s| s.trim().is_empty()) { let _ = fs::remove_file(&cp); }
@@ -1255,8 +1296,13 @@ impl Store {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let tail = fs::read(&log).ok().and_then(|b| b.get(from as usize..).map(|t| String::from_utf8_lossy(t).into_owned())).unwrap_or_default();
-            if tail.contains("pause complete") || tail.contains("already paused") { return Ok(()); }
-            if std::time::Instant::now() > end || !running(name) { return Err(format!("{name}: OpenVMM did not confirm the pause within 30 s")); }
+            if tail.contains("pause complete") || tail.contains("already paused") { remember(); return Ok(()); }
+            if std::time::Instant::now() > end || !running(name) {
+                // not paused as far as anyone knows: a live checkpoint must not take this VM for one whose disk rests
+                lock(&PAUSED).retain(|n| n != name);
+                let _ = self.send_console(name, "resume");
+                return Err(format!("{name}: OpenVMM did not confirm the pause within 30 s"));
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
@@ -1277,8 +1323,7 @@ impl Store {
         let writable = src.disk.is_some() || src.settings.drives.iter().any(|d| !d.dvd && !d.read_only);
         // shortcut: no linked clones of disks: OpenVMM cannot boot a differencing chain (disk_create flattens them)
         if linked && writable { return Err("a linked clone would share writable disks, and OpenVMM cannot boot differencing disks; make a full copy".into()); }
-        let dir = self.vm_dir(new_name);
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dir = self.new_dir(new_name)?;
         let mut vm = VmConfig { name: new_name.to_string(), pid: None, run: None, ..src.clone() };
         vm.settings.mac.clear();
         vm.settings.port_forwards.clear();
@@ -1375,7 +1420,7 @@ pub(crate) fn tail_lines(path: &Path, lines: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = fs::File::open(path) else { return String::new() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut want = (lines as u64 + 1) * 256;
+    let mut want = (lines as u64).saturating_add(1).saturating_mul(256);
     loop {
         let from = len.saturating_sub(want);
         let mut b = Vec::new();
@@ -1384,7 +1429,7 @@ pub(crate) fn tail_lines(path: &Path, lines: usize) -> String {
         let all: Vec<&str> = s.lines().collect();
         // the first line read may be cut: only use it when the read started at the beginning
         if from == 0 || all.len() > lines { return all[all.len().saturating_sub(lines)..].join("\n"); }
-        want *= 4;
+        want = want.saturating_mul(4);
     }
 }
 
@@ -1396,6 +1441,32 @@ fn no_comma(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_goes_by_the_exact_name_and_a_folder_that_exists_is_left_alone() {
+        let root = std::env::temp_dir().join(format!("rhyper-names-{}", std::process::id()));
+        let store = Store { root: root.clone(), openvmm: "openvmm.exe".into() };
+        if store.roots().len() != 1 { return; } // this machine's vm_dir setting would take the new folders
+        fs::create_dir_all(root.join("Web")).unwrap();
+        store.save(&VmConfig { name: "Web".into(), ..Default::default() }).unwrap();
+        assert!(store.load("Web").is_ok());
+        assert!(store.load("web").unwrap_err().contains("no VM named web"), "another case is another name");
+        // an ISO library that happens to sit where a new VM would go
+        fs::create_dir_all(root.join("ISO")).unwrap();
+        fs::write(root.join("ISO").join("a.iso"), b"x").unwrap();
+        assert!(store.new_dir("ISO").is_err());
+        let kernel = root.join("ISO").join("a.iso").display().to_string();
+        let r = store.create(VmConfig { name: "ISO".into(), cpus: 1, memory_mb: 512, kernel: Some(kernel), ..Default::default() });
+        assert!(r.is_err() && root.join("ISO").join("a.iso").is_file() && !root.join("ISO").join("vm.json").exists(), "{r:?}");
+        // a folder new_dir made is create's to fill, and a failed create takes its own folder back
+        let k2 = root.join("ISO").join("a.iso").display().to_string();
+        store.new_dir("ok").unwrap();
+        store.create(VmConfig { name: "ok".into(), cpus: 1, memory_mb: 512, kernel: Some(k2.clone()), ..Default::default() }).unwrap();
+        assert!(store.create(VmConfig { name: "bad".into(), cpus: 1, memory_mb: 512, kernel: Some(k2), agent: true, initrd: Some(root.join("missing").display().to_string()), ..Default::default() }).is_err());
+        assert!(!root.join("bad").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn nested_runs_gen1_without_vmbus() {
         let store = Store { root: std::env::temp_dir(), openvmm: PathBuf::from(r"C:\x\openvmm.exe") };
@@ -1433,6 +1504,7 @@ mod tests {
         assert_eq!(tail_lines(&f, 2), "line 4998\nline 4999");
         assert_eq!(tail_lines(&f, 10_000).lines().count(), 5000);
         assert_eq!(tail_lines(&f, 0), "");
+        assert_eq!(tail_lines(&f, usize::MAX).lines().count(), 5000, "a huge count must not wrap to zero and loop");
         let _ = fs::remove_file(f);
         assert_eq!(tail_lines(Path::new("does-not-exist"), 3), "");
     }

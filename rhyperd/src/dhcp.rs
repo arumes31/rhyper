@@ -48,7 +48,7 @@ fn with_table<T>(file: &Path, f: impl FnOnce(&mut Table) -> T) -> T {
 
 fn save(file: &Path, t: &Table) {
     let disk: BTreeMap<&String, Entry> = t.leases.iter().map(|(m, (ip, e))| (m, Entry::Lease { ip: ip.clone(), expires: *e })).collect();
-    if let Err(e) = std::fs::write(file, serde_json::to_string_pretty(&disk).unwrap_or_default()) {
+    if let Err(e) = crate::write_atomic(file, serde_json::to_string_pretty(&disk).unwrap_or_default().as_bytes()) {
         crate::host::event(true, &format!("DHCP: cannot save leases to {}: {e}", file.display()));
     }
 }

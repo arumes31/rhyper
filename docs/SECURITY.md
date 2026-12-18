@@ -9,7 +9,8 @@ their disks and use the host files the tools accept. The model below says who ca
   `%ProgramData%\rhyper\runtime\daemon.json` (ACL: SYSTEM, Administrators, the installing user; token sealed with
   machine-scope DPAPI so the user's app can read it). Local clients are trusted with every tool, including host
   paths and UNC paths.
-- Before the token is checked, a connection has 10 s and one 512-byte line; at most 64 connections may wait.
+- Before the token is checked, a connection has 10 s and one 512-byte line; at most 64 connections may wait. Remote
+  connections wait in a queue of their own (64 too), so clients on the `--listen` port cannot keep local ones out.
   After it, a request line is capped at 8 MiB.
 - One daemon per store: `rhyperd serve` holds `.rhyperd.lock` in the store; a second daemon on the same store exits.
 - VM consoles (VNC) and the guest agent channel (COM2) listen on 127.0.0.1 ports. The VNC console has no password:
@@ -29,6 +30,10 @@ their disks and use the host files the tools accept. The model below says who ca
   shutdown tools, and no forwarding to further nodes. File paths they pass must be absolute, without `..`, not UNC,
   and inside the store, `vm_dir`, `disk_dir` or a folder in the `remote_roots` host setting (set locally with
   `host_settings`). `ssh_port` must be one of the VM's own port forwards.
+  The same goes for every file a disk image refers to (the parents of a differencing disk, a qcow2 data file, VMDK extents).
+- A VM's plain image files are always read as raw, never format-probed (`.vhd` and `.vhdx` containers still are:
+  their guest writes inside the container, not its header): a guest that writes another format's header
+  (one that names a host file as its parent) onto its disk gets nothing read or written outside that disk.
 - Exposing `--listen` beyond a trusted network is not recommended; put it behind a VPN or firewall rule.
 
 ## Secrets at rest

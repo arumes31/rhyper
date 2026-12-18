@@ -59,6 +59,8 @@ const MAX_REQUEST: u64 = 8 * 1024 * 1024;
 const MAX_PENDING: usize = 64;
 const MAX_REMOTE: usize = 256;
 static PENDING: AtomicUsize = AtomicUsize::new(0);
+/// Remote connections wait in their own queue: strangers on the --listen port must not use up the local one.
+static PENDING_REMOTE: AtomicUsize = AtomicUsize::new(0);
 static REMOTE: AtomicUsize = AtomicUsize::new(0);
 
 /// Decrements a counter when dropped.
@@ -110,6 +112,8 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     let ep = json!({ "port": port, "token": sealed, "pid": std::process::id() });
     std::fs::write(endpoint_file(), ep.to_string()).unwrap_or_else(|e| fail(&format!("write endpoint file: {e}")));
     let store = Arc::new(store);
+    let st = store.clone();
+    let _ = crate::disk::VM_DISK.set(Box::new(move |p| st.is_vm_disk(p)));
     crate::host::STARTED.get_or_init(Instant::now);
     crate::host::event(false, &format!("rhyperd {} started (pid {})", env!("CARGO_PKG_VERSION"), std::process::id()));
     crate::switch::ensure_all(); // HNS networks do not survive a reboot
@@ -136,7 +140,7 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
             for conn in remote.incoming().flatten() {
                 let peer = conn.peer_addr().map(|a| a.to_string()).unwrap_or_default();
                 let Some(total) = Slot::take(&REMOTE, MAX_REMOTE) else { continue };
-                let Some(pending) = Slot::take(&PENDING, MAX_PENDING) else { continue };
+                let Some(pending) = Slot::take(&PENDING_REMOTE, MAX_PENDING) else { continue };
                 let (store, cfg, rtoken) = (store.clone(), cfg.clone(), rtoken.clone());
                 std::thread::spawn(move || {
                     let _total = total;
@@ -159,7 +163,7 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
 }
 
 /// Read-only tools that are polled: not worth a log line each.
-fn quiet(tool: &str) -> bool {
+pub(crate) fn quiet(tool: &str) -> bool {
     matches!(tool, "vm_list" | "vm_serial" | "vm_screenshot" | "vm_guest_info" | "vm_install_status" | "switch_list" | "node_list" | "node_info" | "disk_info" | "disk_orphans" | "vm_checkpoint" | "wsl_list")
         || tool.starts_with("host_")
 }
@@ -216,6 +220,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
+
+/// Starts every error of the connection itself (not of the tool that ran): the call may be sent again on a new
+/// connection, and this connection must not be used again.
+pub const CONNECTION: &str = "connection: ";
 
 /// An authenticated connection to the daemon.
 pub struct Client {
@@ -304,8 +312,10 @@ impl Client {
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.id += 1;
         let line = json!({ "jsonrpc": "2.0", "id": self.id, "method": method, "params": params }).to_string();
-        let reply = self.raw(&line).map_err(|e| e.to_string())?.ok_or("no reply")?;
-        let v: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+        let reply = self.raw(&line).map_err(|e| format!("{CONNECTION}{e}"))?.ok_or_else(|| format!("{CONNECTION}no reply"))?;
+        let v: Value = serde_json::from_str(&reply).map_err(|e| format!("{CONNECTION}{e}"))?;
+        // a reply to an earlier request (one that timed out here) would shift every later answer by one
+        if v["id"] != self.id { return Err(format!("{CONNECTION}reply {} does not answer request {}", v["id"], self.id)); }
         match v.get("error") {
             Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
             None => Ok(v["result"].clone()),
@@ -319,5 +329,28 @@ impl Client {
         // keep a remote node's screenshot: mcp.rs makes image content of it again
         if let Some(png) = r["content"][1]["data"].as_str() { text = format!("{}{png}\n{text}", crate::screen::IMAGE); }
         if r["isError"].as_bool().unwrap_or(false) { Err(text) } else { Ok(text) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers every request with the same canned line.
+    struct Canned(std::io::Cursor<Vec<u8>>);
+    impl Read for Canned { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read(b) } }
+    impl Write for Canned { fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) } fn flush(&mut self) -> std::io::Result<()> { Ok(()) } }
+
+    #[test]
+    fn a_reply_to_another_request_is_a_connection_error() {
+        let replies = "{\"id\":1,\"result\":{}}\n{\"id\":1,\"result\":{\"content\":[{\"text\":\"stale\"}]}}\n{\"id\":3,\"result\":{\"content\":[{\"text\":\"no such VM\"}],\"isError\":true}}\n";
+        let mut c = Client::over(Box::new(Canned(std::io::Cursor::new(replies.as_bytes().to_vec()))), "t").unwrap();
+        assert!(c.request("ping", json!({})).is_ok());
+        // the answer of an earlier call that timed out must not pass as this call's result
+        assert!(c.tool("vm_list", json!({})).unwrap_err().starts_with(CONNECTION));
+        // a tool's own error is not a connection error: the caller must not run the tool again
+        assert_eq!(c.tool("vm_start", json!({})).unwrap_err(), "no such VM");
+        // the connection closed
+        assert!(c.request("ping", json!({})).unwrap_err().starts_with(CONNECTION));
     }
 }

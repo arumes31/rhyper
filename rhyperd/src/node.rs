@@ -103,7 +103,10 @@ pub struct Node {
 }
 
 /// Opens an authenticated TLS connection to a node.
-pub fn connect(n: &Node) -> Result<Client, String> {
+pub fn connect(n: &Node) -> Result<Client, String> { connect_sock(n).map(|(c, _)| c) }
+
+/// connect(), with the connection's socket (to set how long a reply may take).
+fn connect_sock(n: &Node) -> Result<(Client, TcpStream), String> {
     let p = provider();
     let cfg = rustls::ClientConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| e.to_string())?
@@ -112,10 +115,11 @@ pub fn connect(n: &Node) -> Result<Client, String> {
     let addr = n.address.to_socket_addrs().map_err(|e| format!("{}: {e}", n.address))?.next().ok_or("address did not resolve")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("{UNREACHABLE} {}: {e}", n.address))?;
     tcp.set_read_timeout(Some(Duration::from_secs(120))).ok();
+    let sock = tcp.try_clone().map_err(|e| e.to_string())?;
     let conn = rustls::ClientConnection::new(Arc::new(cfg), ServerName::try_from("rhyper").map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let mut c = Client::over(Box::new(rustls::StreamOwned::new(conn, tcp)), &n.token).map_err(|e| format!("{}: {e}", n.address))?;
     c.request("ping", json!({})).map_err(|e| format!("node {}: {e}", n.name))?;
-    Ok(c)
+    Ok((c, sock))
 }
 
 fn registry() -> std::path::PathBuf { runtime_dir().join("nodes.json") }
@@ -178,7 +182,14 @@ pub fn call(tool: &str, a: &Value) -> Option<Result<String, String>> {
 }
 
 /// Open connections to nodes, reused by forward(): a TLS handshake and token check per call is slow.
-static POOL: Mutex<Option<HashMap<String, Client>>> = Mutex::new(None);
+static POOL: Mutex<Option<HashMap<String, (Client, TcpStream)>>> = Mutex::new(None);
+
+/// How long a node may take to answer a tool: listings and status are polled and must not hang on a dead node;
+/// tools that copy disks, install or wait for a guest run for as long as they need.
+fn reply_timeout(tool: &str, args: &Value) -> Duration {
+    let reads = crate::daemon::quiet(tool) && (tool != "vm_checkpoint" || args["op"] == "list");
+    Duration::from_secs(if reads { 120 } else { 6 * 3600 })
+}
 
 /// Runs a VM tool on a node, over a pooled connection when one is open and still answers.
 pub fn forward(node: &str, tool: &str, args: &Value) -> Result<String, String> {
@@ -187,31 +198,47 @@ pub fn forward(node: &str, tool: &str, args: &Value) -> Result<String, String> {
     let n = get(node)?;
     let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(node);
     // a connection that does not answer a ping is dropped, so the call itself is never sent twice
-    let mut c = match pooled.and_then(|mut c| c.request("ping", json!({})).ok().map(|_| c)) {
+    let (mut c, sock) = match pooled.and_then(|(mut c, s)| { s.set_read_timeout(Some(Duration::from_secs(120))).ok()?; c.request("ping", json!({})).ok().map(|_| (c, s)) }) {
         Some(c) => c,
         None => connect_retry(&n)?,
     };
+    let wait = reply_timeout(tool, &args);
+    sock.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
     let r = c.tool(tool, args);
-    POOL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(node.to_string(), c);
-    r
+    match r {
+        // the reply may still come: this connection is out of step and is dropped, never reused
+        Err(e) if e.starts_with(crate::daemon::CONNECTION) => Err(format!("node {node} did not answer {tool} within {} s, or the connection broke; the tool may still be running there ({})", wait.as_secs(), &e[crate::daemon::CONNECTION.len()..])),
+        r => {
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(node.to_string(), (c, sock));
+            r
+        }
+    }
 }
 
 const UNREACHABLE: &str = "unreachable:";
 
 /// Connects, retrying after 0.5, 1 and 2 s when the node cannot be reached
 /// (not on fingerprint or token failures, which a retry cannot fix).
-fn connect_retry(n: &Node) -> Result<Client, String> {
-    let mut r = connect(n);
+fn connect_retry(n: &Node) -> Result<(Client, TcpStream), String> {
+    let mut r = connect_sock(n);
     for ms in [500, 1000, 2000] {
         if !r.as_ref().is_err_and(|e| e.starts_with(UNREACHABLE)) { break; }
         std::thread::sleep(Duration::from_millis(ms));
-        r = connect(n);
+        r = connect_sock(n);
     }
     r
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn polled_tools_get_a_short_wait() {
+        use serde_json::json;
+        let secs = |t: &str, a| super::reply_timeout(t, &a).as_secs();
+        assert_eq!((secs("vm_list", json!({})), secs("vm_checkpoint", json!({ "op": "list" }))), (120, 120));
+        assert!(secs("vm_checkpoint", json!({ "op": "create" })) > 3600 && secs("disk_convert", json!({})) > 3600);
+    }
+
     #[test]
     fn fingerprint_is_sha256_hex() {
         assert_eq!(super::fingerprint(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

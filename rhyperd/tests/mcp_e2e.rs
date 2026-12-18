@@ -1480,7 +1480,7 @@ fn vm_survives_daemon_restart() {
     std::fs::write(dir.join("checkpointing"), partial.display().to_string()).unwrap();
     let mut m = kill(m);
     assert_eq!(is_paused(&mut m), Some(false), "resumed after an unfinished checkpoint");
-    assert!(!partial.exists() && !dir.join("checkpointing").exists() && !dir.join("paused").exists());
+    assert!(!partial.exists() && !dir.join("checkpointing").exists());
     let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo running" }));
     assert!(!err && t.contains("running"), "{t}");
     // a marker naming a file outside the VM's checkpoints is never followed: the VM is resumed, the file kept
@@ -1492,7 +1492,7 @@ fn vm_survives_daemon_restart() {
     assert_eq!(is_paused(&mut m), Some(false));
     assert!(outside.exists(), "a file outside the checkpoints folder survives");
     assert!(!m.tool("vm_stop", json!({ "name": "keep" })).1);
-    assert!(!dir.join("paused").exists() && !dir.join("checkpointing").exists());
+    assert!(!dir.join("checkpointing").exists());
     drop(guard);
 }
 
