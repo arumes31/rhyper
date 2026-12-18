@@ -1008,6 +1008,8 @@ impl Store {
         args.extend(self.settings_args(&vm)?);
         if vm.settings.pxe {
             let (file, json) = (self.pxe_nvram(name), crate::pxe::nvram_json());
+            // the entry is rewritten at every start: never over a file some VM uses as its disk or a drive
+            if self.is_vm_disk(&file) { return Err(format!("{} is a VM disk or drive; the network boot entry cannot be written there", file.display())); }
             fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).and_then(|_| fs::write(&file, json))
                 .map_err(|e| format!("cannot write the network boot entry: {e}"))?;
         }
@@ -1489,6 +1491,21 @@ mod tests {
         store.create(VmConfig { name: "ok".into(), cpus: 1, memory_mb: 512, kernel: Some(k2.clone()), ..Default::default() }).unwrap();
         assert!(store.create(VmConfig { name: "bad".into(), cpus: 1, memory_mb: 512, kernel: Some(k2), agent: true, initrd: Some(root.join("missing").display().to_string()), ..Default::default() }).is_err());
         assert!(!root.join("bad").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_drive_counts_as_a_vm_disk_so_the_pxe_entry_is_not_written_over_it() {
+        let root = std::env::temp_dir().join(format!("rhyper-pxe-alias-{}", std::process::id()));
+        let store = Store { root: root.clone(), openvmm: "openvmm.exe".into() };
+        if store.roots().len() != 1 { return; } // this machine's vm_dir setting would list other folders
+        fs::create_dir_all(root.join("a")).unwrap();
+        let entry = root.join("b.json");
+        fs::write(&entry, b"data").unwrap();
+        let mut vm = VmConfig { name: "a".into(), ..Default::default() };
+        vm.settings.drives.push(Drive { path: entry.display().to_string(), bus: "scsi".into(), ..Default::default() });
+        store.save(&vm).unwrap();
+        assert!(store.is_vm_disk(&entry) && !store.is_vm_disk(&root.join("other.json")));
         fs::remove_dir_all(&root).unwrap();
     }
 
