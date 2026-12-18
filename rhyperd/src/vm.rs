@@ -528,8 +528,9 @@ impl Store {
     pub fn vm_dir(&self, name: &str) -> PathBuf { self.dir(name) }
     pub fn exists(&self, name: &str) -> bool { self.cfg_path(name).exists() }
     pub fn serial_log(&self, name: &str) -> PathBuf { self.dir(name).join("serial.log") }
-    /// The NVRAM file with the network boot entry (`pxe`), written at each start.
-    fn pxe_nvram(&self, name: &str) -> PathBuf { self.dir(name).join("uefi-pxe.json") }
+    /// The NVRAM file with the network boot entry (`pxe`), written at each start. In rhyper's runtime folder, not the
+    /// VM folder, so it can never overwrite a file the VM's settings point at.
+    fn pxe_nvram(&self, name: &str) -> PathBuf { crate::daemon::runtime_dir().join("uefi-pxe").join(format!("{name}.json")) }
     fn agent_initrd(&self, name: &str) -> PathBuf { self.dir(name).join("initrd.rhyper") }
     /// Builds a direct-boot agent VM's initrd from its key again (a replica arrives with the key only).
     pub(crate) fn rebuild_agent_initrd(&self, vm: &VmConfig) -> Result<(), String> {
@@ -610,7 +611,7 @@ impl Store {
         if let Some(d) = &vm.disk { no_comma(d)?; }
         vm.settings.validate(vm.kernel.is_some())?;
         if vm.settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
-        self.mac_unique(&vm.name, &vm.settings.mac)?;
+        self.mac_unique(&vm.name, &vm.settings.boot_mac(&vm.name).unwrap_or_default())?;
         if vm.agent && vm.kernel.is_some() && vm.initrd.is_none() {
             return Err("agent with Linux direct boot needs an initrd".into());
         }
@@ -763,9 +764,10 @@ impl Store {
     }
 
     /// Refuses a static MAC another VM in this store already has.
+    /// Refuses a MAC another VM uses, static or generated for network boot (one switch hands one lease per MAC).
     fn mac_unique(&self, name: &str, mac: &str) -> Result<(), String> {
         if mac.is_empty() { return Ok(()); }
-        match self.list().into_iter().find(|(o, _)| o.name != name && o.settings.mac.eq_ignore_ascii_case(mac)) {
+        match self.list().into_iter().find(|(o, _)| o.name != name && o.settings.boot_mac(&o.name).is_some_and(|m| m.eq_ignore_ascii_case(mac))) {
             Some((o, _)) => Err(format!("MAC {mac} is already used by VM {}", o.name)),
             None => Ok(()),
         }
@@ -859,7 +861,7 @@ impl Store {
         Settings { port_forwards: if run { vec![] } else { settings.port_forwards.clone() }, ..settings.clone() }.validate(vm.kernel.is_some())?;
         if settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         if vm.agent && settings.uefi_console == "com2" { return Err("the guest agent uses COM2: pick another uefi_console".into()); }
-        self.mac_unique(name, &settings.mac)?;
+        self.mac_unique(name, &settings.boot_mac(name).unwrap_or_default())?;
         if let Some(c) = cpus { if !(1..=64).contains(&c) { return Err("cpus must be 1-64".into()); } vm.cpus = c; }
         if let Some(m) = memory_mb { if !(128..=1_048_576).contains(&m) { return Err("memory_mb must be 128-1048576".into()); } vm.memory_mb = m; }
         vm.settings = settings;
@@ -1010,7 +1012,9 @@ impl Store {
         args.extend(self.settings_args(&vm)?);
         if vm.settings.pxe {
             let mac = vm.settings.boot_mac(name).unwrap_or_default();
-            fs::write(self.pxe_nvram(name), crate::pxe::nvram_json(&mac)?).map_err(|e| format!("cannot write the network boot entry: {e}"))?;
+            let (file, json) = (self.pxe_nvram(name), crate::pxe::nvram_json(&mac)?);
+            fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).and_then(|_| fs::write(&file, json))
+                .map_err(|e| format!("cannot write the network boot entry: {e}"))?;
         }
         // shortcut: OpenVMM holds these open while the VM runs, so they rotate only at start; rotate live via OpenVMM if long runs fill disks.
         crate::host::rotate(&self.serial_log(name));
@@ -1467,6 +1471,22 @@ fn no_comma(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mac_generated_for_network_boot_counts_as_used() {
+        let root = std::env::temp_dir().join(format!("rhyper-pxe-mac-{}", std::process::id()));
+        let store = Store { root: root.clone(), openvmm: "openvmm.exe".into() };
+        if store.roots().len() != 1 { return; } // this machine's vm_dir setting would take the new folders
+        fs::create_dir_all(root.join("pxe-27859")).unwrap();
+        let pxe = |name: &str| VmConfig { name: name.into(), settings: Settings { pxe: true, switch: "s".into(), ..Default::default() }, ..Default::default() };
+        store.save(&pxe("pxe-27859")).unwrap();
+        assert_eq!(crate::pxe::mac_for("pxe-27859"), crate::pxe::mac_for("pxe-51924"), "these names hash to one MAC");
+        let mac = pxe("pxe-51924").settings.boot_mac("pxe-51924").unwrap();
+        assert!(store.mac_unique("pxe-51924", &mac).unwrap_err().contains("pxe-27859"), "a generated MAC is in use");
+        assert!(store.mac_unique("pxe-27859", &mac).is_ok(), "a VM does not collide with itself");
+        assert!(store.mac_unique("other", "00-15-5D-00-00-01").is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn load_goes_by_the_exact_name_and_a_folder_that_exists_is_left_alone() {
