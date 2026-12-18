@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title description">
+<title id="title">A first VM in rhyper</title><desc id="description">Create an isolated VM, start it, then view the guest in Console.</desc>
+<style>
+@keyframes pulse{0%,100%{opacity:.55}50%{opacity:1}}
+.pulse{animation:pulse 8s ease-in-out infinite}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<rect width="1280" height="320" rx="26" fill="#15243a"/>
+<g font-family="system-ui, -apple-system, Segoe UI, sans-serif" fill="#f7fbff">
+<text x="44" y="61" font-size="35" font-weight="700">A first VM in rhyper</text>
+<g><rect x="44" y="91" width="365" height="185" rx="17" fill="#213954"/><text x="70" y="142" font-size="30" font-weight="700">1. New VM</text><text x="70" y="189" font-size="23">Name the machine, size its disk,</text><text x="70" y="224" font-size="23">and attach installation media.</text></g>
+<g><rect x="457" y="91" width="365" height="185" rx="17" fill="#213954"/><text x="483" y="142" font-size="30" font-weight="700">2. Start</text><text x="483" y="189" font-size="23">rhyperd starts the guest on</text><text x="483" y="224" font-size="23">OpenVMM over WHP.</text></g>
+<g><rect x="870" y="91" width="365" height="185" rx="17" fill="#213954"/><text x="896" y="142" font-size="30" font-weight="700">3. Console</text><text x="896" y="189" font-size="23">Follow the guest boot and</text><text x="896" y="224" font-size="23">complete the installation.</text></g>
+</g><path class="pulse" d="M420 180h23m-9-8l9 8-9 8m401-8h23m-9-8l9 8-9 8" fill="none" stroke="#8ac3ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

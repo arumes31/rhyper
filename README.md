@@ -19,6 +19,19 @@ rhyper is a local VM manager that replaces the Hyper-V *role* but keeps the Wind
 [OpenVMM](https://github.com/microsoft/openvmm) over the Windows Hypervisor Platform (WHP), owned by the
 `rhyperd` Windows service and driven from a desktop app or over MCP.
 
+### A first VM, from creation to console
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/first-vm-dark.svg">
+  <img alt="Workflow: install rhyper, start its service, create a VM, then run it on OpenVMM" src=".github/assets/first-vm-light.svg" width="100%">
+</picture>
+
+1. In the desktop app, choose **New VM** and supply a name, resources and installer media.
+2. Start the new VM and open its console; the service keeps the VM lifecycle separate from the desktop app.
+3. Before testing an unattended install, check host setup and ISO requirements in the [Windows lab guide](docs/WINDOWS-LAB.md) or [Linux installer ISO guide](docs/LINUX-ISO.md).
+
+This is a workflow illustration, not a recording of an installation.
+
 <details>
 <summary><b>Table of contents</b></summary>
 
@@ -88,7 +101,8 @@ Requirements: Windows 11 with `HypervisorPlatform` enabled, the MSVC Rust toolch
 ```powershell
 git clone https://github.com/arumes31/rhyper; cd rhyper
 Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
-scripts\install.ps1
+# If Windows asks for a restart, restart, open an elevated shell and cd back into rhyper.
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
 Then open **rhyper** from the Start menu, or register `rhyperd mcp` as an MCP server in your client.
@@ -98,7 +112,7 @@ Then open **rhyper** from the Start menu, or register `rhyperd mcp` as an MCP se
 <details>
 <summary><b>Installer script (recommended)</b></summary>
 
-From an elevated PowerShell in the repo: `scripts\install.ps1`. Run it again after building a new version.
+From an elevated PowerShell in the repo: `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1`. Run it again after building a new version.
 It builds the release installer (`target-int\release\bundle\nsis\rhyper_<version>_x64-setup.exe`) and installs
 it silently into `C:\Program Files\rhyper`: a Start menu entry, an Apps & features entry with an uninstaller, and
 the Windows service `rhyper` (LocalSystem, delayed automatic start), so rhyperd runs from boot without a login
