@@ -112,8 +112,8 @@
             <p class="rx-hint full" data-kernel>Linux direct boot has no Secure Boot or TPM.</p>
           </section>
           <section data-sec="memory" data-title="Memory">
-            ${fld("Memory (MB)", `<input name="memory_mb" type="number" min="128" step="128" required>`)}
-            ${fld("Maximum memory (MB)", `<input name="max_memory_mb" type="number" min="0" step="128" placeholder="off">`)}
+            ${fld("Memory (MB)", `<input name="memory_mb" type="number" min="128" step="2" required>`)}
+            ${fld("Maximum memory (MB)", `<input name="max_memory_mb" type="number" min="0" step="2" placeholder="off">`)}
             <p class="rx-hint full">With a maximum, memory can be raised while the VM runs, up to it (hot-add). The host reserves the whole maximum at start. The guest needs a virtio-mem driver: Linux 5.8 or later, Windows the virtio-win viomem driver. Not with nested virtualization.</p>
           </section>
           <section data-sec="processor" data-title="Processor">

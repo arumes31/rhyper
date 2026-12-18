@@ -44,9 +44,9 @@ if (-not (Test-Path $NestedOpenVmm)) {
 }
 if (-not (Test-WorkTreeRoot $NestedOpenVmm)) { throw "$NestedOpenVmm is not the top folder of a git work tree: remove it (it is made again), or give another -NestedOpenVmm" }
 if ((git -C $NestedOpenVmm rev-parse HEAD) -ne $pin) {
-  # an older patched tree: drop the old patch (tracked changes and the files it added; not -x: the ignored .packages
-  # junction and target stay) and move to the pin
-  Invoke-Step "openvmm-nested to $($pin.Substring(0, 7))" { git -C $NestedOpenVmm reset --hard --quiet; if (-not $LASTEXITCODE) { git -C $NestedOpenVmm clean -fd --quiet }; if (-not $LASTEXITCODE) { git -C $NestedOpenVmm checkout --detach --quiet $pin } }
+  # an older patched tree: its changes (the old patch, and anything else) go to a stash, not away (-u, not -a: the
+  # ignored .packages junction and target stay), then it moves to the pin
+  Invoke-Step "openvmm-nested to $($pin.Substring(0, 7))" { git -C $NestedOpenVmm stash push --include-untracked --quiet -m "rhyper install.ps1: before moving to $pin"; if (-not $LASTEXITCODE) { git -C $NestedOpenVmm checkout --detach --quiet $pin } }
 }
 # an expected failure (patch not applied yet): Windows PowerShell 5.1 would stop on its stderr under 'Stop'
 $ErrorActionPreference = 'Continue'

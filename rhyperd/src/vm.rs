@@ -5,7 +5,7 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Locks a static map, also after a panic in another thread poisoned it (the maps stay consistent: every
@@ -98,7 +98,7 @@ const VIRTIO_MEM: &str = "pcie:mem0-virtio";
 fn memory_ok(memory_mb: u32, max: u32) -> Result<(), String> {
     if !(128..=1_048_576).contains(&memory_mb) { return Err("memory_mb must be 128-1048576".into()); }
     if max == 0 { return Ok(()); }
-    if max <= memory_mb || max > 1_048_576 { return Err(format!("max_memory_mb must be above memory_mb ({memory_mb}) and at most 1048576")); }
+    if max < memory_mb || max > 1_048_576 { return Err(format!("max_memory_mb must be at least memory_mb ({memory_mb}) and at most 1048576")); }
     if !memory_mb.is_multiple_of(2) || !max.is_multiple_of(2) { return Err("with max_memory_mb, memory_mb and max_memory_mb must be even (2 MB blocks)".into()); }
     Ok(())
 }
@@ -893,13 +893,25 @@ impl Store {
     /// (or unplugs) it in 2 MB blocks. The device keeps the target across guest reboots.
     fn resize_memory(&self, mut vm: VmConfig, memory_mb: Option<u32>, settings: Settings) -> Result<(), String> {
         vm.settings = settings;
-        let (Some(m), Some(r)) = (memory_mb.filter(|&m| m != vm.memory_mb), vm.run.as_ref()) else { return self.save(&vm) };
+        // sent even when vm.json already has this size: a save that failed after an earlier resize left them apart
+        let (Some(m), Some(r)) = (memory_mb, vm.run.as_ref().filter(|r| r.max_memory_mb > 0)) else { return self.save(&vm) };
         let (boot, max) = (r.boot_mb, r.max_memory_mb);
         if !(boot..=max).contains(&m) || !(m - boot).is_multiple_of(2) {
             return Err(format!("{} is running: memory_mb must be an even number of MB from its boot RAM {boot} to its max_memory_mb {max}", vm.name));
         }
-        // shortcut: the REPL's reply (and the guest's plugged size) is not read back; read OpenVMM's stdout if callers need it
-        self.send_console(&vm.name, &format!("inspect vm/{VIRTIO_MEM}/device/worker/requested_size -u {}", u64::from(m - boot) << 20))?;
+        let bytes = (u64::from(m - boot) << 20).to_string();
+        let out = self.dir(&vm.name).join("openvmm.out");
+        let from = fs::metadata(&out).map(|x| x.len()).unwrap_or(0);
+        self.send_console(&vm.name, &format!("inspect vm/{VIRTIO_MEM}/device/worker/requested_size -u {bytes}"))?;
+        // OpenVMM's console prints the new value, or "error: ..." (it gives the device 1 s)
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let tail = fs::read(&out).ok().and_then(|b| b.get(from as usize..).map(|t| String::from_utf8_lossy(t).into_owned())).unwrap_or_default();
+            if let Some(e) = tail.lines().find(|l| l.contains("error:")) { return Err(format!("{}: OpenVMM refused the new memory size: {}", vm.name, e.trim())); }
+            if tail.lines().any(|l| l.trim().ends_with(&bytes)) { break; }
+            if std::time::Instant::now() > end { return Err(format!("{}: OpenVMM did not confirm the new memory size within 5 s", vm.name)); }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         vm.memory_mb = m;
         self.save(&vm)
     }
@@ -1016,9 +1028,10 @@ impl Store {
             if Proc::adopt(run, pid).is_some() { return Err(format!("{name} is running under another rhyperd (openvmm pid {pid})")); }
         }
         // hot-add: the next boot starts with memory_mb, and OpenVMM commits the host memory up to the maximum at start
-        let max = vm.settings.max_memory_mb;
-        memory_ok(vm.memory_mb, max)?;
-        let needs = vm.memory_mb.max(max);
+        memory_ok(vm.memory_mb, vm.settings.max_memory_mb)?;
+        // a VM grown to its maximum boots with all of it: no room to grow, so no virtio-mem device
+        let max = if vm.settings.max_memory_mb > vm.memory_mb { vm.settings.max_memory_mb } else { 0 };
+        let needs = vm.memory_mb.max(vm.settings.max_memory_mb);
         if !force {
             let (reserve, avail) = (crate::host::reserve_mb(), crate::host::avail_mb());
             if needs as u64 + reserve > avail {
@@ -1076,13 +1089,15 @@ impl Store {
         // shortcut: OpenVMM holds these open while the VM runs, so they rotate only at start; rotate live via OpenVMM if long runs fill disks.
         crate::host::rotate(&self.serial_log(name));
         crate::host::rotate(&self.dir(name).join("openvmm.log"));
+        crate::host::rotate(&self.dir(name).join("openvmm.out"));
         args.extend(["--com1".into(), format!("file={}", self.serial_log(name).display())]);
         let (stdin_r, stdin_w) = std::io::pipe().map_err(|e| e.to_string())?;
         let child = Command::new(&self.openvmm)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(stdin_r)
-            .stdout(Stdio::null())
+            // the console's replies (memory hot-add reads them); a file, not a pipe, so it outlives a daemon restart
+            .stdout(fs::File::create(self.dir(name).join("openvmm.out")).map_err(|e| e.to_string())?)
             .stderr(fs::File::create(self.dir(name).join("openvmm.log")).map_err(|e| e.to_string())?)
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.openvmm.display()));
@@ -1532,7 +1547,8 @@ mod tests {
     #[test]
     fn memory_ceiling() {
         assert!(memory_ok(1024, 0).is_ok() && memory_ok(1025, 0).is_ok() && memory_ok(1024, 4096).is_ok());
-        assert!(memory_ok(1024, 1024).is_err() && memory_ok(4096, 1024).is_err(), "max must be above memory_mb");
+        assert!(memory_ok(1024, 1024).is_ok(), "a VM grown to its maximum starts again");
+        assert!(memory_ok(4096, 1024).is_err(), "max below memory_mb");
         assert!(memory_ok(1025, 4096).is_err() && memory_ok(1024, 4095).is_err(), "2 MB blocks");
         assert!(memory_ok(64, 0).is_err() && memory_ok(1024, 2_000_000).is_err());
         assert!(Settings { max_memory_mb: 4096, nested_virt: true, firmware: "bios".into(), ..Default::default() }.validate(false).is_err());

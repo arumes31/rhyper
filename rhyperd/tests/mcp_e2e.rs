@@ -256,6 +256,8 @@ fn memory_hot_add_over_mcp() {
     let (t, err) = m.tool("vm_create", json!({ "name": "ha", "memory_mb": 512, "max_memory_mb": 1536, "kernel": k, "initrd": i, "agent": true }));
     assert!(!err, "{t}");
     let (t, err) = m.tool("vm_start", json!({ "name": "ha" }));
+    // an OpenVMM without the nested patch has the flag but allows dynamic RAM only on Linux hosts
+    if err && t.contains("RAM reclaim") { eprintln!("skipped: this OpenVMM has no dynamic RAM on Windows (scripts/openvmm-nested.patch)"); return; }
     assert!(!err, "{t}");
     let total = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_guest_info", json!({ "name": "ha" })).0).ok().and_then(|g| g["mem_total_mb"].as_u64());
     let boot = until("guest agent", 120, || total(&mut m));
@@ -271,6 +273,12 @@ fn memory_hot_add_over_mcp() {
     // lower again: the guest gives the blocks back
     assert!(!m.tool("vm_configure", json!({ "name": "ha", "memory_mb": 1024 })).1);
     until("guest unplugs", 60, || total(&mut m).filter(|&t| t < grown - 400));
+    // grown to its maximum, it starts again with all of it
+    assert!(!m.tool("vm_configure", json!({ "name": "ha", "memory_mb": 1536 })).1);
+    assert!(!m.tool("vm_stop", json!({ "name": "ha" })).1);
+    let (t, err) = m.tool("vm_start", json!({ "name": "ha" }));
+    assert!(!err, "{t}");
+    until("restart with the whole maximum", 120, || total(&mut m).filter(|&t| t > 1400));
     assert!(!m.tool("vm_stop", json!({ "name": "ha" })).1);
     assert!(!m.tool("vm_delete", json!({ "name": "ha" })).1);
     assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
