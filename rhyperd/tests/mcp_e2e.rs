@@ -240,6 +240,53 @@ fn guest_agent_exec_over_mcp() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Memory hot-add: a VM started with max_memory_mb grows (and shrinks) while it runs. Needs an OpenVMM with
+/// virtio-mem (RHYPER_OPENVMM, else the dev build).
+#[test]
+fn memory_hot_add_over_mcp() {
+    let agent = agent_path();
+    let vmm = std::env::var("RHYPER_OPENVMM").unwrap_or_else(|_| r"D:\BUILD\openvmm\target\debug\openvmm.exe".into());
+    let help = Command::new(&vmm).arg("--help").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() || !help.contains("--virtio-mem") { eprintln!("skipped: test kernel, agent or an OpenVMM with virtio-mem missing"); return; }
+    let home = std::env::temp_dir().join(format!("rhyperd-hotadd-{}", std::process::id()));
+    let _guard = DaemonGuard(home.clone());
+    let mut m = Mcp::start(&home);
+    let (k, i) = (format!(r"{PKG}\vmlinux"), format!(r"{PKG}\initrd"));
+    assert!(m.tool("vm_create", json!({ "name": "odd", "memory_mb": 513, "max_memory_mb": 1536, "kernel": k })).0.contains("even"));
+    let (t, err) = m.tool("vm_create", json!({ "name": "ha", "memory_mb": 512, "max_memory_mb": 1536, "kernel": k, "initrd": i, "agent": true }));
+    assert!(!err, "{t}");
+    let (t, err) = m.tool("vm_start", json!({ "name": "ha" }));
+    // an OpenVMM without the nested patch has the flag but allows dynamic RAM only on Linux hosts
+    if err && t.contains("RAM reclaim") { eprintln!("skipped: this OpenVMM has no dynamic RAM on Windows (scripts/openvmm-nested.patch)"); return; }
+    assert!(!err, "{t}");
+    let total = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_guest_info", json!({ "name": "ha" })).0).ok().and_then(|g| g["mem_total_mb"].as_u64());
+    let boot = until("guest agent", 120, || total(&mut m));
+    assert!(boot <= 512, "boots with memory_mb: {boot}");
+    for (bad, why) in [(json!({ "memory_mb": 2048 }), "max_memory_mb"), (json!({ "memory_mb": 1025 }), "even"), (json!({ "memory_mb": 256 }), "boot RAM"), (json!({ "cpus": 3 }), "stop it first")] {
+        let mut a = bad.clone(); a["name"] = json!("ha");
+        let (t, err) = m.tool("vm_configure", a);
+        assert!(err && t.contains(why), "{bad}: {t}");
+    }
+    let (t, err) = m.tool("vm_configure", json!({ "name": "ha", "memory_mb": 1536 }));
+    assert!(!err, "{t}");
+    let grown = until("hot-added memory in the guest", 60, || total(&mut m).filter(|&t| t > boot + 900));
+    // lower again: the guest gives the blocks back
+    assert!(!m.tool("vm_configure", json!({ "name": "ha", "memory_mb": 1024 })).1);
+    until("guest unplugs", 60, || total(&mut m).filter(|&t| t < grown - 400));
+    // grown to its maximum, it starts again with all of it
+    assert!(!m.tool("vm_configure", json!({ "name": "ha", "memory_mb": 1536 })).1);
+    assert!(!m.tool("vm_stop", json!({ "name": "ha" })).1);
+    let (t, err) = m.tool("vm_start", json!({ "name": "ha" }));
+    assert!(!err, "{t}");
+    until("restart with the whole maximum", 120, || total(&mut m).filter(|&t| t > 1400));
+    assert!(!m.tool("vm_stop", json!({ "name": "ha" })).1);
+    assert!(!m.tool("vm_delete", json!({ "name": "ha" })).1);
+    assert!(m.rpc("rhyper/shutdown", json!({}))["result"].is_object());
+    drop(m);
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A second daemon on this machine, with its own store, plays the remote node (TLS on 127.0.0.1).
 #[test]
 fn manage_vms_on_another_node_over_tls() {

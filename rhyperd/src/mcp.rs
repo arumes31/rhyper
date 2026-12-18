@@ -50,6 +50,7 @@ fn settings_schema(name: &Value) -> Value {
     json!({
         "name": name,
         "cpus": { "type": "integer", "minimum": 1, "maximum": 64 }, "memory_mb": { "type": "integer", "minimum": 128 },
+        "max_memory_mb": { "type": "integer", "description": "Memory hot-add: memory_mb may then grow up to this (MB) while the VM runs (vm_configure memory_mb; even MB values). 0: off. The host commits the whole maximum at start; the guest needs a virtio-mem driver (Linux 5.8+, Windows: virtio-win viomem). Not with nested_virt" },
         "firmware": { "type": "string", "enum": ["uefi", "bios"], "description": "uefi = Generation 2, bios = Generation 1 (disk-booted VMs)" },
         "secure_boot": b, "secure_boot_template": { "type": "string", "enum": ["windows", "uefi-ca"] }, "tpm": b,
         "nested_virt": { "type": "boolean", "description": "Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows Server 2022 Setup did not get past its boot logo without VMBus in tests. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch)" },
@@ -123,7 +124,7 @@ fn vm_tools(name: &Value) -> Value {
         { "name": "vm_resume", "description": "Resume a paused VM.", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": name } } },
         { "name": "vm_clone", "description": "Copy a stopped VM to a new name. Full (default): its writable disks are copied into the new VM's folder; DVDs and read-only drives are shared. linked: share the source's files instead, only for VMs without writable disks (Linux direct boot), as OpenVMM cannot boot differencing disks. The clone gets no static MAC and no port forwards, and a new VNC port if the source has one.",
           "inputSchema": { "type": "object", "required": ["name", "new_name"], "properties": { "name": name, "new_name": name, "linked": { "type": "boolean", "default": false } } } },
-        { "name": "vm_configure", "description": "Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what changes; returns all settings. The same fields are accepted by vm_create.",
+        { "name": "vm_configure", "description": "Change a stopped VM's settings, like Hyper-V's Settings dialog. A running VM changes only tags, folder and, when it started with max_memory_mb, memory_mb (hot-add). Give only what changes; returns all settings. The same fields are accepted by vm_create.",
           "inputSchema": { "type": "object", "required": ["name"], "properties": settings_schema(name) } },
         { "name": "switch_create", "description": "Create a virtual switch like Hyper-V's: private (VMs only), internal (VMs and this host), nat (DHCP, DNS and NAT, like the Default Switch) or external (bridged to a physical adapter; the host's connection on it is shared). Attach VMs with the switch setting.",
           "inputSchema": { "type": "object", "required": ["name", "type"], "properties": { "name": name, "type": { "type": "string", "enum": ["private", "internal", "nat", "external"] },

@@ -41,7 +41,7 @@ Feasibility: `now` = buildable on today's OpenVMM CLI over WHP; `needs-openvmm-w
 
 31. **Dynamic memory**: grow and shrink guest RAM between a minimum and maximum. [source: HyperV] [feasibility: needs-openvmm-work] [size: L]
 32. **Memory ballooning**: reclaim guest memory through a balloon driver. [source: PVE] [feasibility: needs-openvmm-work] [size: L]
-33. **Memory hot-add**: add RAM to a running VM. [source: ESX] [feasibility: needs-openvmm-work] [size: L]
+33. **Memory hot-add**: add RAM to a running VM. Done: `max_memory_mb` (virtio-mem). [source: ESX] [feasibility: now] [size: L]
 34. **Memory hot-remove**: remove RAM from a running VM. [source: ESX] [feasibility: needs-openvmm-work] [size: L]
 35. **Memory weight**: prioritise memory between VMs under pressure. [source: HyperV] [feasibility: needs-openvmm-work] [size: M]
 36. **Memory buffer**: Hyper-V style buffer percentage once dynamic memory exists. [source: HyperV] [feasibility: needs-openvmm-work] [size: S]
