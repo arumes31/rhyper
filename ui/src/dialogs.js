@@ -113,6 +113,8 @@
           </section>
           <section data-sec="memory" data-title="Memory">
             ${fld("Memory (MB)", `<input name="memory_mb" type="number" min="128" step="128" required>`)}
+            ${fld("Maximum memory (MB)", `<input name="max_memory_mb" type="number" min="0" step="128" placeholder="off">`)}
+            <p class="rx-hint full">With a maximum, memory can be raised while the VM runs, up to it (hot-add). The host reserves the whole maximum at start. The guest needs a virtio-mem driver: Linux 5.8 or later, Windows the virtio-win viomem driver. Not with nested virtualization.</p>
           </section>
           <section data-sec="processor" data-title="Processor">
             ${fld("Processors", `<input name="cpus" type="number" min="1" max="64" required>`)}
@@ -399,7 +401,7 @@
     const list = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
     const num = (v) => (v === "" ? null : +v);
     const a = {
-      cpus: +sf.cpus.value, memory_mb: +sf.memory_mb.value, nested_virt: sf.nested_virt.checked, network: sf.network.checked, switch: sf.switch.value,
+      cpus: +sf.cpus.value, memory_mb: +sf.memory_mb.value, max_memory_mb: +sf.max_memory_mb.value || 0, nested_virt: sf.nested_virt.checked, network: sf.network.checked, switch: sf.switch.value,
       auto_start: sf.auto_start.checked, mac: sf.mac.value.trim(), port_forwards: [...$("vmset-fwd").children].map(fwdText), notes: sf.notes.value,
       on_guest_reset: sf.on_guest_reset.value, vnc_port: num(sf.vnc_port.value), start_order: +sf.start_order.value || 0,
       auto_start_delay_s: +sf.auto_start_delay_s.value || 0, auto_stop_action: sf.auto_stop_action.value,
@@ -415,7 +417,7 @@
   }
   const changed = () => { const v = values(); return Object.keys(v).filter((k) => JSON.stringify(v[k]) !== JSON.stringify(orig[k])); };
   // which keys each section edits, to mark the tree
-  const SEC_KEYS = { firmware: ["firmware", "boot_order"], security: ["secure_boot", "secure_boot_template", "tpm"], memory: ["memory_mb"], processor: ["cpus", "nested_virt"],
+  const SEC_KEYS = { firmware: ["firmware", "boot_order"], security: ["secure_boot", "secure_boot_template", "tpm"], memory: ["memory_mb", "max_memory_mb"], processor: ["cpus", "nested_virt"],
     drives: ["drives"], network: ["network", "switch", "mac", "port_forwards"], console: ["vnc_port"], notes: ["notes"], auto: ["auto_start", "start_order", "auto_start_delay_s", "auto_stop_action", "on_guest_reset"] };
   function marks() {
     if (!orig) return;
@@ -426,8 +428,11 @@
     for (const id of ["vmset-drives", "vmset-fwd"]) $(id).classList.toggle("rx-changed", ch.has(id === "vmset-drives" ? "drives" : "port_forwards"));
     $("vmset-tree").querySelectorAll("button[data-sec]").forEach((b) => b.classList.toggle("rx-changed", (SEC_KEYS[b.dataset.sec] || []).some((k) => ch.has(k))));
     $("vmset-revert").disabled = !ch.size;
-    $("vmset-apply").disabled = !ch.size || setVm.running;
+    $("vmset-save").disabled = setVm.running && !hotAdd(ch);   // OK with no changes just closes
+    $("vmset-apply").disabled = !ch.size || $("vmset-save").disabled;
   }
+  // a VM that started with a maximum memory changes its memory while it runs, and nothing else
+  const hotAdd = (ch) => setVm.cfg.max_memory_mb > 0 && ch.size === 1 && ch.has("memory_mb");
   function renderTree() {
     const drives = [...$("vmset-drives").children];
     const items = TREE.flatMap(([k, lvl]) => {
@@ -456,7 +461,7 @@
   function fill() {
     const v = setVm, c = v.cfg;
     sf.reset();
-    sf.cpus.value = c.cpus; sf.memory_mb.value = c.memory_mb;
+    sf.cpus.value = c.cpus; sf.memory_mb.value = c.memory_mb; sf.max_memory_mb.value = c.max_memory_mb || "";
     for (const k of ["nested_virt", "secure_boot", "tpm", "network", "auto_start"]) sf[k].checked = !!c[k];
     for (const k of ["firmware", "secure_boot_template", "mac", "on_guest_reset", "notes", "auto_stop_action"]) sf[k].value = c[k] ?? "";
     sf.boot_order.value = (c.boot_order || []).join(",");
@@ -484,7 +489,7 @@
     err("vmset-error");
     $("vmset-title").textContent = `Settings: ${v.name}`;
     $("vmset-running").hidden = !v.running;
-    $("vmset-save").disabled = v.running;
+    $("vmset-running").textContent = `● The VM is running: changes can be applied only after it is stopped${v.cfg.max_memory_mb > 0 ? ", except its memory (up to its maximum)" : ""}.`;
     sf.switch.replaceChildren(el("option", { value: "", textContent: "None" }));
     fill();
     $("vmset").showModal();
@@ -511,7 +516,6 @@
       err("vmset-error", x);
       return false;
     } finally {
-      $("vmset-save").disabled = setVm.running;
       marks();
     }
   }
@@ -525,7 +529,6 @@
   $("vmset-cp").addEventListener("click", () => { const v = setVm; $("vmset").close(); openCheckpoints(v); });
   sf.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (setVm.running) return;
     if (await apply()) $("vmset").close();
   });
 

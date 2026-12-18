@@ -85,7 +85,24 @@ pub struct RunState {
     /// Paused through vm_pause: a restarted daemon must know, or vm_resume refuses a frozen VM.
     #[serde(default)]
     pub paused: bool,
+    /// Memory hot-add: the RAM the VM booted with (MB) and its ceiling. memory_mb above boot_mb is hot-added.
+    #[serde(default)]
+    pub boot_mb: u32,
+    #[serde(default)]
+    pub max_memory_mb: u32,
 }
+/// OpenVMM's inspect name of the hot-add device on the root port `rc0:mem0` (start_once).
+const VIRTIO_MEM: &str = "pcie:mem0-virtio";
+
+/// VM memory in MB, and with hot-add (max > 0) its ceiling: virtio-mem plugs 2 MB blocks above the boot RAM.
+fn memory_ok(memory_mb: u32, max: u32) -> Result<(), String> {
+    if !(128..=1_048_576).contains(&memory_mb) { return Err("memory_mb must be 128-1048576".into()); }
+    if max == 0 { return Ok(()); }
+    if max <= memory_mb || max > 1_048_576 { return Err(format!("max_memory_mb must be above memory_mb ({memory_mb}) and at most 1048576")); }
+    if memory_mb % 2 != 0 || max % 2 != 0 { return Err("with max_memory_mb, memory_mb and max_memory_mb must be even (2 MB blocks)".into()); }
+    Ok(())
+}
+
 /// Agent serial port and open connection of each running VM that has the agent.
 static AGENTS: Mutex<Option<HashMap<String, (u16, Option<crate::agent::AgentConn>)>>> = Mutex::new(None);
 
@@ -373,6 +390,9 @@ pub struct Settings {
     pub auto_start_delay_s: u32,
     /// When the daemon stops: "turn_off" (default) or "shut_down" (through the guest agent, then turn off).
     pub auto_stop_action: String,
+    /// Memory hot-add: memory_mb may grow up to this (MB) while the VM runs; 0: off. The host commits it all at
+    /// start, and the guest needs a virtio-mem driver (Linux 5.8+, Windows: virtio-win's viomem).
+    pub max_memory_mb: u32,
     /// Free labels for grouping and filtering in the UI, e.g. "prod", "web".
     pub tags: Vec<String>,
     /// Inventory folder, "/" between levels, e.g. "Production/Web"; empty: none.
@@ -402,6 +422,8 @@ impl Settings {
             if linux { return Err("nested_virt needs a disk-booted VM with firmware bios, not a direct kernel boot".into()); }
             if self.firmware != "bios" { return Err("nested_virt needs firmware bios: without VMBus only the BIOS chipset has a display (VGA) and IDE disks".into()); }
         }
+        // virtio-mem sits on a PCIe root port, which the nested BIOS chipset lacks
+        if self.max_memory_mb > 0 && self.nested_virt { return Err("max_memory_mb (memory hot-add) is not possible with nested_virt".into()); }
         if self.virtio_root && !self.virtio_root_disk() { return Err("virtio_root is for nested_virt VMs with firmware bios".into()); }
         one_of(&self.secure_boot_template, &["windows", "uefi-ca"], "secure_boot_template")?;
         one_of(&self.on_guest_reset, &["reset", "halt"], "on_guest_reset")?;
@@ -598,7 +620,7 @@ impl Store {
         valid_name(&vm.name)?;
         if self.cfg_path(&vm.name).exists() { return Err(format!("VM {} already exists", vm.name)); }
         if !(1..=64).contains(&vm.cpus) { return Err("cpus must be 1-64".into()); }
-        if !(128..=1_048_576).contains(&vm.memory_mb) { return Err("memory_mb must be 128-1048576".into()); }
+        memory_ok(vm.memory_mb, vm.settings.max_memory_mb)?;
         if vm.kernel.is_none() && vm.disk.is_none() {
             return Err("give kernel (Linux direct boot) or disk (UEFI boot); with both, the disk is attached to the Linux VM".into());
         }
@@ -848,8 +870,9 @@ impl Store {
         if running(name) {
             // tags and folder are inventory labels: they may change while the VM runs
             let rest = Settings { tags: vm.settings.tags.clone(), folder: vm.settings.folder.clone(), ..settings.clone() };
-            if rest != vm.settings || cpus.is_some_and(|c| c != vm.cpus) || memory_mb.is_some_and(|m| m != vm.memory_mb) {
-                return Err(format!("{name} is running; stop it first (only tags and folder change while it runs)"));
+            let hot_add = vm.run.as_ref().is_some_and(|r| r.max_memory_mb > 0);
+            if rest != vm.settings || cpus.is_some_and(|c| c != vm.cpus) || (memory_mb.is_some_and(|m| m != vm.memory_mb) && !hot_add) {
+                return Err(format!("{name} is running; stop it first (only tags, folder and, with max_memory_mb, memory_mb change while it runs)"));
             }
         }
         // a running VM holds its own forwarded ports (and only its tags and folder change): do not test them
@@ -859,8 +882,25 @@ impl Store {
         if vm.agent && settings.uefi_console == "com2" { return Err("the guest agent uses COM2: pick another uefi_console".into()); }
         self.mac_unique(name, &settings.mac)?;
         if let Some(c) = cpus { if !(1..=64).contains(&c) { return Err("cpus must be 1-64".into()); } vm.cpus = c; }
-        if let Some(m) = memory_mb { if !(128..=1_048_576).contains(&m) { return Err("memory_mb must be 128-1048576".into()); } vm.memory_mb = m; }
+        if run { return self.resize_memory(vm, memory_mb, settings); }
+        memory_ok(memory_mb.unwrap_or(vm.memory_mb), settings.max_memory_mb)?;
+        if let Some(m) = memory_mb { vm.memory_mb = m; }
         vm.settings = settings;
+        self.save(&vm)
+    }
+
+    /// Memory hot-add on a running VM: asks its virtio-mem device for memory_mb minus the boot RAM; the guest plugs
+    /// (or unplugs) it in 2 MB blocks. The device keeps the target across guest reboots.
+    fn resize_memory(&self, mut vm: VmConfig, memory_mb: Option<u32>, settings: Settings) -> Result<(), String> {
+        vm.settings = settings;
+        let (Some(m), Some(r)) = (memory_mb.filter(|&m| m != vm.memory_mb), vm.run.as_ref()) else { return self.save(&vm) };
+        let (boot, max) = (r.boot_mb, r.max_memory_mb);
+        if !(boot..=max).contains(&m) || (m - boot) % 2 != 0 {
+            return Err(format!("{} is running: memory_mb must be an even number of MB from its boot RAM {boot} to its max_memory_mb {max}", vm.name));
+        }
+        // shortcut: the REPL's reply (and the guest's plugged size) is not read back; read OpenVMM's stdout if callers need it
+        self.send_console(&vm.name, &format!("inspect vm/{VIRTIO_MEM}/device/worker/requested_size -u {}", u64::from(m - boot) << 20))?;
+        vm.memory_mb = m;
         self.save(&vm)
     }
 
@@ -975,10 +1015,14 @@ impl Store {
         if let (Some(pid), Some(run)) = (vm.pid, &vm.run) {
             if Proc::adopt(run, pid).is_some() { return Err(format!("{name} is running under another rhyperd (openvmm pid {pid})")); }
         }
+        // hot-add: the next boot starts with memory_mb, and OpenVMM commits the host memory up to the maximum at start
+        let max = vm.settings.max_memory_mb;
+        memory_ok(vm.memory_mb, max)?;
+        let needs = vm.memory_mb.max(max);
         if !force {
             let (reserve, avail) = (crate::host::reserve_mb(), crate::host::avail_mb());
-            if vm.memory_mb as u64 + reserve > avail {
-                return Err(format!("not enough host memory: {name} needs {} MB plus a {reserve} MB host reserve, {avail} MB available; pass force: true to start anyway", vm.memory_mb));
+            if needs as u64 + reserve > avail {
+                return Err(format!("not enough host memory: {name} needs {needs} MB plus a {reserve} MB host reserve, {avail} MB available; pass force: true to start anyway"));
             }
         }
         vm.settings.ports_free()?;
@@ -986,11 +1030,20 @@ impl Store {
             // the screen tools connect to this port: it must be OpenVMM's, not something else's
             if std::net::TcpListener::bind(("127.0.0.1", p)).is_err() { return Err(format!("vnc_port {p} is already in use on 127.0.0.1")); }
         }
-        let mut args: Vec<String> = vec!["-p".into(), vm.cpus.to_string(), "-m".into(), format!("{}M", vm.memory_mb)];
+        let mut args: Vec<String> = vec!["-p".into(), vm.cpus.to_string()];
+        if max > 0 {
+            // the growth window above boot RAM is served by a virtio-mem device on its own PCIe root port
+            args.extend(["--memory", &format!("size={}M,max={max}M", vm.memory_mb), "--pcie-root-complex", "rc0", "--pcie-root-port", "rc0:mem0",
+                "--virtio-mem", "node=0,bus=pcie:mem0"].map(String::from));
+        } else {
+            args.extend(["-m".into(), format!("{}M", vm.memory_mb)]);
+        }
         let mut agent_port = None;
         if let Some(k) = &vm.kernel {
             args.extend(["-k".into(), k.clone()]);
             let mut cmdline = format!("console=ttyS0 {}", vm.cmdline);
+            // hot-added blocks stay offline otherwise (distros online them with a udev rule; a bare kernel has none)
+            if max > 0 { cmdline.push_str(" memhp_default_state=online"); }
             if vm.agent {
                 args.extend(["-r".into(), self.agent_initrd(name).display().to_string()]);
                 cmdline.push_str(" rdinit=/rhyper/init");
@@ -1056,7 +1109,7 @@ impl Store {
         }
         let pid = child.id();
         let proc = { use std::os::windows::io::{FromRawHandle, IntoRawHandle}; Proc { h: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(child.into_raw_handle()) }, pid, stdin: Some(fs::File::from(std::os::windows::io::OwnedHandle::from(stdin_w))) } };
-        vm.run = Some(RunState { created: proc.created(), stdin_handle, agent_port, paused: false });
+        vm.run = Some(RunState { created: proc.created(), stdin_handle, agent_port, paused: false, boot_mb: vm.memory_mb, max_memory_mb: max });
         watch_for_halt(self, name.to_string(), self.dir(name).join("openvmm.log"), pid);
         lock(&VMS).get_or_insert_with(HashMap::new).insert(name.to_string(), proc);
         if let Some(port) = agent_port {
@@ -1475,6 +1528,15 @@ fn no_comma(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_ceiling() {
+        assert!(memory_ok(1024, 0).is_ok() && memory_ok(1025, 0).is_ok() && memory_ok(1024, 4096).is_ok());
+        assert!(memory_ok(1024, 1024).is_err() && memory_ok(4096, 1024).is_err(), "max must be above memory_mb");
+        assert!(memory_ok(1025, 4096).is_err() && memory_ok(1024, 4095).is_err(), "2 MB blocks");
+        assert!(memory_ok(64, 0).is_err() && memory_ok(1024, 2_000_000).is_err());
+        assert!(Settings { max_memory_mb: 4096, nested_virt: true, firmware: "bios".into(), ..Default::default() }.validate(false).is_err());
+    }
 
     #[test]
     fn load_goes_by_the_exact_name_and_a_folder_that_exists_is_left_alone() {
