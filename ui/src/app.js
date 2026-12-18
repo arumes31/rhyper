@@ -911,7 +911,7 @@ function renderDetails() {
             act("Delete", () => confirm(`Delete checkpoint ${cp.name}?`) && detCp(r, { op: "delete", checkpoint: cp.name })),
           ]),
         ]))), el("tfoot", {}, [el("tr", {}, [el("td", { colSpan: 4, textContent: r.running ? "Now (running)" : "Now" })])])]),
-      c.disk ? el("p", { className: "hint", textContent: "Checkpoints are full copies of the disk, without a parent chain. A running VM pauses while one is taken, and restarts to apply one." }) : "",
+      c.disk ? el("p", { className: "hint", textContent: "Checkpoints keep only the parts of the disk that changed since another one, and each stays whole on its own. A running VM pauses while one is taken, and restarts to apply one." }) : "",
     ]);
   }
   $("det-body").replaceChildren(body);

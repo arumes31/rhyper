@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod agent_media;
+pub mod chunks;
 pub mod daemon;
 pub mod database;
 pub mod dhcp;

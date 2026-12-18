@@ -508,7 +508,32 @@ fn foreign_disk_formats() {
     // a stopped VM's checkpoint is a plain copy
     let (t, err) = cp(&mut m, "create", "cold");
     assert!(!err && !t.contains("while running"), "{t}");
-    assert!(!cp(&mut m, "delete", "cold").1);
+    // chunk store: an unchanged disk adds nothing, one changed byte adds one chunk; a checkpoint stays whole when
+    // another that shares its chunks is deleted
+    assert!(t.contains("; 0 MB of new data"), "nothing changed since 'before': {t}");
+    { use std::io::Write; let mut f = std::fs::OpenOptions::new().write(true).open(&copy).unwrap(); f.write_all(b"CHUNKED-CHANGE!!").unwrap(); }
+    let (t, err) = cp(&mut m, "create", "warm");
+    assert!(!err && t.contains("; 1 MB of new data"), "{t}");
+    let (t, err) = cp(&mut m, "delete", "cold");
+    assert!(!err && t.contains("0 MB freed"), "its chunks are still used: {t}");
+    assert!(!cp(&mut m, "restore", "before").1);
+    assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"RHYPERDISK-12345");
+    let (t, err) = cp(&mut m, "restore", "warm");
+    assert!(!err, "{t}");
+    assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"CHUNKED-CHANGE!!");
+    let (t, err) = cp(&mut m, "delete", "warm");
+    assert!(!err && t.contains("1 MB freed"), "{t}");
+    assert!(!cp(&mut m, "restore", "before").1);
+    // an older full-copy checkpoint (<cp>.disk) still lists, restores and deletes
+    let cps = home.join("vms").join("dv").join("checkpoints");
+    std::fs::write(cps.join("old.disk"), b"OLD-FULL-COPY---").unwrap();
+    assert!(m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0.contains("\"old\""), "older checkpoint listed");
+    assert!(cp(&mut m, "create", "old").0.contains("already exists"));
+    assert!(!cp(&mut m, "restore", "old").1);
+    assert_eq!(std::fs::read(&copy).unwrap(), b"OLD-FULL-COPY---");
+    assert!(!cp(&mut m, "delete", "old").1);
+    assert!(!cp(&mut m, "restore", "before").1);
+    assert_eq!(&std::fs::read(&copy).unwrap()[..16], b"RHYPERDISK-12345");
     let list = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_checkpoint", json!({ "name": "dv", "op": "list" })).0).unwrap();
     let l = list(&mut m);
     assert_eq!(l[0]["name"], "before");
@@ -1429,7 +1454,45 @@ fn vm_survives_daemon_restart() {
     assert!(!m.tool("vm_resume", json!({ "name": "keep" })).1);
     let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo resumed" }));
     assert!(!err && t.contains("resumed"), "{t}\n{}", std::fs::read_to_string(home.join("vms").join("keep").join("openvmm.log")).unwrap_or_default().lines().filter(|l| !l.contains("msr") && !l.contains("device io")).collect::<Vec<_>>().join("\n"));
+
+    // a pause outlives the daemon: the next one reports it and can resume it
+    let kill = |m: Mcp| {
+        drop(m);
+        let ep: Value = serde_json::from_str(&std::fs::read_to_string(home.join("run").join("daemon.json")).unwrap()).unwrap();
+        Command::new("taskkill").args(["/PID", &ep["pid"].to_string(), "/F"]).output().unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        Mcp::start(&home)
+    };
+    let is_paused = |m: &mut Mcp| serde_json::from_str::<Value>(&m.tool("vm_list", json!({})).0).unwrap()[0]["paused"].as_bool();
+    assert!(!m.tool("vm_pause", json!({ "name": "keep" })).1);
+    let mut m = kill(m);
+    assert_eq!(is_paused(&mut m), Some(true), "pause known after a restart");
+    let (t, err) = m.tool("vm_resume", json!({ "name": "keep" }));
+    assert!(!err, "{t}");
+    assert!(m.tool("vm_exec", json!({ "name": "keep", "command": "echo again" })).0.contains("again"));
+
+    // a live checkpoint cut off by the daemon's end: the next daemon resumes the VM and deletes the unfinished copy
+    let dir = home.join("vms").join("keep");
+    let partial = dir.join("checkpoints").join("cut.disk");
+    std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    std::fs::write(&partial, b"half").unwrap();
+    assert!(!m.tool("vm_pause", json!({ "name": "keep" })).1);
+    std::fs::write(dir.join("checkpointing"), partial.display().to_string()).unwrap();
+    let mut m = kill(m);
+    assert_eq!(is_paused(&mut m), Some(false), "resumed after an unfinished checkpoint");
+    assert!(!partial.exists() && !dir.join("checkpointing").exists());
+    let (t, err) = m.tool("vm_exec", json!({ "name": "keep", "command": "echo running" }));
+    assert!(!err && t.contains("running"), "{t}");
+    // a marker naming a file outside the VM's checkpoints is never followed: the VM is resumed, the file kept
+    let outside = home.join("not-a-checkpoint.txt");
+    std::fs::write(&outside, b"keep me").unwrap();
+    assert!(!m.tool("vm_pause", json!({ "name": "keep" })).1);
+    std::fs::write(dir.join("checkpointing"), outside.display().to_string()).unwrap();
+    let mut m = kill(m);
+    assert_eq!(is_paused(&mut m), Some(false));
+    assert!(outside.exists(), "a file outside the checkpoints folder survives");
     assert!(!m.tool("vm_stop", json!({ "name": "keep" })).1);
+    assert!(!dir.join("checkpointing").exists());
     drop(guard);
 }
 
