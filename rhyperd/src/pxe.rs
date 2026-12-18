@@ -32,32 +32,19 @@ fn node(kind: u8, sub: u8, body: &[u8]) -> Vec<u8> {
     n
 }
 
-/// A stable MAC for a VM without one, so its boot entry stays valid: 00-15-5D (Hyper-V's prefix) and an FNV-1a
-/// hash of the name.
-pub fn mac_for(name: &str) -> String {
-    let h = name.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)).to_be_bytes();
-    format!("00-15-5D-{:02X}-{:02X}-{:02X}", h[1], h[2], h[3])
-}
-
-fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
-    let parts: Vec<u8> = mac.split(['-', ':']).map(|p| u8::from_str_radix(p, 16)).collect::<Result<_, _>>()
-        .map_err(|_| format!("bad MAC {mac}"))?;
-    parts.try_into().map_err(|_| format!("bad MAC {mac}"))
-}
-
-/// The device path mu_msvm gives the PXE (IPv4) LoadFile handle of the first adapter:
-/// AcpiEx(MSFT1000,,VMBus)/VMBus channel(netvsc, instance)/MAC(mac,1)/IPv4(0.0.0.0)/End.
-fn nic_device_path(mac: [u8; 6]) -> Vec<u8> {
-    let mut acpi = vec![0u8; 12]; // HID, UID, CID: 0, the strings carry the IDs
-    acpi.extend(b"MSFT1000\0\0VMBus\0"); // HidStr, empty UidStr, CidStr
+/// The device path of the first adapter's PXE (IPv4) LoadFile handle, byte for byte as the firmware builds it, since
+/// the boot manager matches it exactly: AcpiEx(VMBus) / VMBus channel(netvsc, instance) / MAC / IPv4 / End.
+/// - root: the shipped MSVM.fd (mu_msvm v26.0.62 and its legacy build) assembles HID string "VMBus" with empty UID
+///   and CID strings (24 bytes); newer sources use "MSFT1000"/"VMBus", so a firmware update must be checked here.
+/// - MAC: NetvscDxe zeroes the whole node, address and IfType, by agreement with Hyper-V's boot entries.
+/// - IPv4: UefiPxeBcDxe's child node is all zeros (DHCP, no addresses).
+fn nic_device_path() -> Vec<u8> {
+    let mut root = vec![0u8; 12]; // _HID, _UID, _CID: 0, the strings carry the IDs
+    root.extend(b"VMBus\0\0\0"); // HidStr "VMBus", empty UidStr, empty CidStr
     let mut channel = VMBUS_CHANNEL_NODE.to_vec();
     channel.extend(NETVSC_TYPE);
     channel.extend(NIC0_INSTANCE);
-    let mut mac_node = mac.to_vec();
-    mac_node.resize(32, 0);
-    mac_node.push(1); // IfType: Ethernet
-    let ipv4 = [0u8; 23]; // addresses, ports, protocol, DHCP (StaticIpAddress = 0), gateway, mask
-    [node(2, 2, &acpi), node(1, 4, &channel), node(3, 11, &mac_node), node(3, 12, &ipv4), node(0x7f, 0xff, &[])].concat()
+    [node(2, 2, &root), node(1, 4, &channel), node(3, 11, &[0; 33]), node(3, 12, &[0; 23]), node(0x7f, 0xff, &[])].concat()
 }
 
 /// EFI_LOAD_OPTION: attributes (ACTIVE), device path length, UCS-2 description, device path.
@@ -69,12 +56,13 @@ fn load_option(description: &str, path: &[u8]) -> Vec<u8> {
     o
 }
 
-/// The `--custom-uefi-json` file: Boot0000 = network adapter, BootOrder = 0000. No signature changes.
-pub fn nvram_json(mac: &str) -> Result<String, String> {
+/// The `--custom-uefi-json` file: Boot0000 = network adapter, BootOrder = 0000. Signature mode Append with no lists
+/// leaves the Secure Boot template's PK, KEK, db and dbx as they are.
+pub fn nvram_json() -> String {
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let var = |value: &[u8]| serde_json::json!({ "guid": b64(&EFI_GLOBAL_VARIABLE), "attributes": b64(&NV_BS_RT.to_le_bytes()), "value": b64(value) });
-    let boot = load_option("Network boot (PXE IPv4)", &nic_device_path(parse_mac(mac)?));
-    Ok(serde_json::json!({
+    let boot = load_option("Network boot (PXE IPv4)", &nic_device_path());
+    serde_json::json!({
         "type": "Microsoft.Compute/disks",
         "properties": { "uefiSettings": {
             "signatureMode": "Append",
@@ -82,7 +70,7 @@ pub fn nvram_json(mac: &str) -> Result<String, String> {
             "Boot0000": var(&boot),
             "BootOrder": var(&0u16.to_le_bytes()),
         } }
-    }).to_string())
+    }).to_string()
 }
 
 #[cfg(test)]
@@ -90,8 +78,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_path_nodes_have_mu_msvm_sizes() {
-        let p = nic_device_path([0, 0x15, 0x5d, 1, 2, 3]);
+    fn device_path_matches_the_firmware_nodes() {
+        let p = nic_device_path();
         let mut sizes = Vec::new();
         let mut i = 0;
         while i < p.len() {
@@ -99,28 +87,21 @@ mod tests {
             sizes.push((p[i], p[i + 1], len));
             i += len;
         }
-        // VMBUS_ROOT_NODE 32, VMBUS_DEVICE_PATH 52, MAC_ADDR_DEVICE_PATH 37, IPv4_DEVICE_PATH 27, end 4
-        assert_eq!(sizes, [(2, 2, 32), (1, 4, 52), (3, 11, 37), (3, 12, 27), (0x7f, 0xff, 4)]);
-        assert_eq!(&p[36..52], &VMBUS_CHANNEL_NODE, "channel node starts with its vendor GUID");
-        assert_eq!(&p[88..94], &[0, 0x15, 0x5d, 1, 2, 3]);
+        // VMBus root 24 (the firmware's code writes header 02 02 18 00), VMBUS_DEVICE_PATH 52, MAC 37, IPv4 27, end 4
+        assert_eq!(sizes, [(2, 2, 24), (1, 4, 52), (3, 11, 37), (3, 12, 27), (0x7f, 0xff, 4)]);
+        assert_eq!(&p[16..24], b"VMBus\0\0\0");
+        assert_eq!(&p[28..44], &VMBUS_CHANNEL_NODE, "channel node starts with its vendor GUID");
+        assert!(p[80..113].iter().all(|&b| b == 0), "NetvscDxe leaves MAC and IfType zero");
     }
 
     #[test]
     fn json_parses_as_openvmm_custom_vars() {
-        let j: serde_json::Value = serde_json::from_str(&nvram_json("00-15-5D-0A-0B-0C").unwrap()).unwrap();
+        let j: serde_json::Value = serde_json::from_str(&nvram_json()).unwrap();
         let s = &j["properties"]["uefiSettings"];
         assert_eq!(s["signatureMode"], "Append");
         let order = base64::engine::general_purpose::STANDARD.decode(s["BootOrder"]["value"].as_str().unwrap()).unwrap();
         assert_eq!(order, [0, 0]);
         let boot = base64::engine::general_purpose::STANDARD.decode(s["Boot0000"]["value"].as_str().unwrap()).unwrap();
-        assert_eq!(u16::from_le_bytes([boot[4], boot[5]]) as usize, 32 + 52 + 37 + 27 + 4, "FilePathListLength");
-        assert!(nvram_json("00-15-5D-0A-0B").is_err());
-    }
-
-    #[test]
-    fn generated_macs_are_stable_and_hyper_v_prefixed() {
-        assert_eq!(mac_for("pc1"), mac_for("pc1"));
-        assert_ne!(mac_for("pc1"), mac_for("pc2"));
-        assert!(mac_for("pc1").starts_with("00-15-5D-") && parse_mac(&mac_for("pc1")).is_ok());
+        assert_eq!(u16::from_le_bytes([boot[4], boot[5]]) as usize, 24 + 52 + 37 + 27 + 4, "FilePathListLength");
     }
 }
