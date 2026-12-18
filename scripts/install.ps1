@@ -87,6 +87,12 @@ $res = [ordered]@{
 $legacy = "$OpenVmm\.packages\mu_msvm-legacy\MSVM.fd"   # optional, preferred when present (CONTRIBUTING.md)
 if (Test-Path $legacy) { $res[$legacy] = '.packages/mu_msvm-legacy/MSVM.fd' }
 foreach ($f in $res.Keys) { if (-not (Test-Path $f)) { throw "missing $f" } }
+# shipped with rhyper's boot logo and name in place of Project Mu's; the openvmm tree keeps the original
+foreach ($f in @($res.Keys | Where-Object { $res[$_] -like '*MSVM.fd' })) {
+  $patched = Join-Path "$target\firmware" $res[$f]
+  & "$PSScriptRoot\firmware-logo.ps1" -Source $f -Destination $patched
+  $res[$patched] = $res[$f]; $res.Remove($f)
+}
 # a build suffix, so Apps & features shows which build is installed
 $base = (Get-Content "$repo\ui\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version
 $version = "$base-b$(Get-Date -Format 'yyyyMMddHHmm')"

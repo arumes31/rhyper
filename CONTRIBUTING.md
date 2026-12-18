@@ -33,7 +33,10 @@ the existing install in `C:\Program Files\rhyper`:
 - **What it bundles**: `rhyperd.exe` (release), `openvmm.exe` (release build of the patched OpenVMM tree, or its debug
   build with `-DebugOpenVmm`; built on every run), the guest agent and `scripts/service.ps1`, plus the UEFI firmware from the
   local OpenVMM `.packages` folder (`hyperv.uefi.mscoreuefi.x64.RELEASE` and, when present, `mu_msvm-legacy`).
-  Microsoft firmware is never committed: it is picked up from `.packages` at build time only.
+  Microsoft firmware is never committed: it is picked up from `.packages` at build time only. The bundled copies get
+  rhyper's boot logo and name in place of Project Mu's (`scripts/firmware-logo.ps1`; the bitmaps beside it are
+  rendered from `ui/src/logo.svg` at 200x200, 24-bit, and 50x50, 8-bit on `#e6e6e6`, and must keep those sizes).
+  Dev runs from the OpenVMM tree boot the original firmware.
 - **Paths**: the env overrides first (`RHYPERD_EXE`, `RHYPER_OPENVMM`, `RHYPER_AGENT`), then beside the running exe
   (`rhyperd.exe`, `openvmm.exe`, `rhyper-agent`; UEFI firmware in `.packages\...` beside `openvmm.exe`), then the
   dev-tree paths, so tests and dev runs are unchanged.
