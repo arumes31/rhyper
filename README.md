@@ -77,7 +77,7 @@ This is a workflow illustration, not a recording of an installation.
   console on VNC; needs the OpenVMM patch in `scripts/openvmm-nested.patch`. `vm_docker_link` points a Windows
   VM's docker CLI at such a VM.
 - **Memory hot-add**: a VM with `max_memory_mb` takes more (or less) memory while it runs, without a restart
-  (virtio-mem; Linux 5.8+ guests, Windows guests with virtio-win's viomem driver).
+  (virtio-mem; Linux 5.8+ guests; Windows guests do not grow yet).
 
 The full list, the Hyper-V Manager parity checklist and the host migration notes are in
 [docs/FEATURES.md](docs/FEATURES.md).
