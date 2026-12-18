@@ -8,6 +8,7 @@ Every stage is idempotent: re-running skips what exists. Environment:
   RHYPER_LAB_ISO        Server 2022 ISO (default D:\\ISO\\WindowsServer2022_eval_en-us.iso)
   RHYPER_LAB_ISO2019    Server 2019 ISO for lab-w19 (default D:\\ISO\\WindowsServer2019_eval_en-us.iso)
   RHYPER_LAB_SWITCH     rhyper nat switch on 192.168.123.0/24 (default lab)
+  RHYPER_LAB_ONLY       comma-separated lab VMs to build, default all (the RDS farm needs lab-dc1,lab-dc2,lab-ca)
   RHYPER_LAB_PORT       host port forwarded to the farm's HTTP (default 8080; HTTPS on PORT+363 = 8443)
 """
 import json, os, subprocess, sys, threading, time
@@ -26,6 +27,11 @@ FARM = "www." + DOMAIN
 VMS = {"lab-dc1": (100, ISO, 5971), "lab-dc2": (101, ISO, 5972), "lab-fs1": (102, ISO, 5973), "lab-fs2": (103, ISO, 5974),
        "lab-web1": (104, ISO, 5975), "lab-web2": (105, ISO, 5976), "lab-ca": (106, ISO, 5977), "lab-w19": (107, ISO19, 5978)}
 MEMBERS = ["lab-fs1", "lab-fs2", "lab-web1", "lab-web2", "lab-ca", "lab-w19"]
+# RHYPER_LAB_ONLY=lab-dc1,lab-dc2,lab-ca: build only these lab VMs (e.g. what the RDS farm needs)
+ONLY = [n for n in os.environ.get("RHYPER_LAB_ONLY", "").split(",") if n]
+if ONLY:
+    VMS = {n: v for n, v in VMS.items() if n in ONLY}
+    MEMBERS = [n for n in MEMBERS if n in ONLY]
 EXTRA = os.environ.get("RHYPER_LAB_EXTRA_MEMBERS", "win11-test:108").split(",")  # existing VMs to put on the lab and join
 
 
