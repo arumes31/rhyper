@@ -173,6 +173,45 @@ Merge a differencing disk's changes into its parent (qemu-img commit). Stop VMs 
 | `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
 | `path` | string | yes |  |
 
+## `vm_replicate`
+
+Replication of a VM's disk to another rhyper node (see node_add), like Hyper-V Replica: op enable (target, interval_min, default 15), disable, now (sync at once) or status. Each sync sends only the 1 MiB chunks the replica lacks over the node's TLS link; a running VM pauses while its disk is read. The replica is a stopped VM on the node that vm_start refuses until a failover.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `interval_min` | integer |  | Minutes between syncs, 1-1440 (default 15) |
+| `name` | string | yes |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `op` | `"enable"`, `"disable"`, `"now"`, `"status"` | yes |  |
+| `target` | string |  | Replica node, as node_list names it (op enable) |
+
+## `vm_failover`
+
+Failover of a replicated VM. op planned, on the source: shuts the VM down cleanly, syncs a last time, starts it on the replica node, and turns this copy into its replica (replicate back with vm_replicate on the other node). op unplanned, on the replica node: starts the last complete copy that arrived.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `op` | `"planned"`, `"unplanned"` | yes |  |
+
+## `replica_receive`
+
+The replica side of vm_replicate, called by the source node over the node link: op missing (hashes), put (chunks), commit (manifest, config, agent_key, from) or activate (start).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `agent_key` | string |  |  |
+| `chunks` | array |  |  |
+| `config` | object |  |  |
+| `from` | string |  |  |
+| `hashes` | array |  |  |
+| `manifest` | string |  |  |
+| `name` | string | yes |  |
+| `node` | string |  | Run on this rhyper node (see node_list); omit for this machine |
+| `op` | `"missing"`, `"put"`, `"commit"`, `"activate"` | yes |  |
+| `start` | boolean |  |  |
+
 ## `vm_checkpoint`
 
 Checkpoints of a VM's disk: op create, restore, delete, rename, notes or list. Stored as deduplicated 1 MiB chunks: a checkpoint keeps only the chunks no other one has, and delete frees the chunks no checkpoint uses. A running VM is checkpointed live: the VM pauses while the disk is read and resumes (crash-consistent; its guest is first asked to flush its caches when its agent answers, best effort). Restore replaces the VM's current disk contents; a running VM is turned off for it and started again. list returns name, created (unix seconds) and notes of each. Checkpoints are flat full copies: there is no parent chain.

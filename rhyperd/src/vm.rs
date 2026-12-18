@@ -520,6 +520,12 @@ impl Store {
     pub fn exists(&self, name: &str) -> bool { self.cfg_path(name).exists() }
     pub fn serial_log(&self, name: &str) -> PathBuf { self.dir(name).join("serial.log") }
     fn agent_initrd(&self, name: &str) -> PathBuf { self.dir(name).join("initrd.rhyper") }
+    /// Builds a direct-boot agent VM's initrd from its key again (a replica arrives with the key only).
+    pub(crate) fn rebuild_agent_initrd(&self, vm: &VmConfig) -> Result<(), String> {
+        let (Some(_), Some(initrd), true) = (&vm.kernel, &vm.initrd, vm.agent) else { return Ok(()) };
+        let key = crate::agent::vm_key(&self.dir(&vm.name), false)?;
+        crate::agent::build_initrd(Path::new(initrd), &self.agent_initrd(&vm.name), &key)
+    }
 
     pub fn load(&self, name: &str) -> Result<VmConfig, String> {
         valid_name(name)?;
@@ -952,6 +958,7 @@ impl Store {
     fn start_once(&self, name: &str, force: bool) -> Result<u32, String> {
         let mut vm = self.load(name)?;
         if running(name) { return Err(format!("{name} is already running")); }
+        if let Some(src) = crate::replica::replica_of(self, name) { return Err(format!("{name} is a replica of {src}: start it with vm_failover (op unplanned), or fail over from {src}")); }
         // another rhyperd on the same store may run it: a second OpenVMM on the same disk corrupts it
         if let (Some(pid), Some(run)) = (vm.pid, &vm.run) {
             if Proc::adopt(run, pid).is_some() { return Err(format!("{name} is running under another rhyperd (openvmm pid {pid})")); }
@@ -1221,7 +1228,7 @@ impl Store {
 /// Copies a running VM's disk: the guest flushes its write caches (agent, best effort), the VM pauses for the
     /// copy and resumes after it. Crash-consistent, like pulling the power at that moment, minus the guest's cache.
     /// `saved` runs once the copy is good, before the resume; the result is a note for the reply.
-    fn live_copy(&self, vm: &VmConfig, disk: &str, to: &Path, copy: impl FnOnce() -> Result<(), String>, saved: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
+    pub(crate) fn live_copy(&self, vm: &VmConfig, disk: &str, to: &Path, copy: impl FnOnce() -> Result<(), String>, saved: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
         let t = std::time::Duration::from_secs(30);
         let was = paused(&vm.name);
         // a paused guest cannot answer: no flush then
