@@ -296,6 +296,7 @@
     } catch (e) { fail(e); }
   }
 
+  let repBusy = false;
   function vmMenuItems(r) {
     const a = (act) => !enabled(act);
     const online = nodes.filter((n) => n.online && n.name !== r.node);
@@ -326,10 +327,14 @@
       {
         label: "Replication", disabled: !r.cfg.disk,
         sub: async () => {
+          // one replication action at a time: a second failover queued behind the first would fail after it
           const rep = async (tool, args, done) => {
-            try { const t = await rhyper(tool, { ...vmArgs(r), ...args }); say(done || t, "success"); } catch (e) { fail(e); }
+            if (repBusy) return;
+            repBusy = true;
+            try { const t = await rhyper(tool, { ...vmArgs(r), ...args }); say(done || t, "success"); } catch (e) { fail(e); } finally { repBusy = false; }
             await refresh();
           };
+          if (repBusy) return [{ note: "A replication action is running…" }];
           if (r.replicaOf != null) return [
             { note: `Replica of ${r.replicaOf || "another node"}` },
             { label: "Fail over here (start the last copy)", run: () => confirm(`Start ${r.name} here from its last replicated copy? Make sure it no longer runs on ${r.replicaOf || "its source"}.`) && rep("vm_failover", { op: "unplanned" }) },
@@ -340,7 +345,9 @@
             { label: "Planned failover", run: () => confirm(`Shut down ${r.name}, sync it a last time and start it on ${r.replication.node}?`) && rep("vm_failover", { op: "planned" }) },
             { label: "Stop replicating", run: () => rep("vm_replicate", { op: "disable" }) },
           ];
-          const targets = nodes.filter((n) => n.online && n.name !== r.node);
+          // a VM on another node replicates to a node that node knows, by the name it gave it there
+          if (r.node) return [{ label: "Replicate to a node…", run: () => { const t = prompt(`Replicate ${r.name} to which node, by the name ${r.node} knows it under (node_add there)?`); if (t) rep("vm_replicate", { op: "enable", target: t.trim(), interval_min: 15 }); } }];
+          const targets = nodes.filter((n) => n.online);
           return targets.length ? targets.map((n) => ({ label: `Replicate to ${n.name}`, run: () => rep("vm_replicate", { op: "enable", target: n.name, interval_min: 15 }) }))
             : [{ note: "Add another rhyper node first (Nodes)" }];
         },
