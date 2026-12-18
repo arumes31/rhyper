@@ -357,7 +357,8 @@ mod tests {
         let h = hash_password("pw").unwrap();
         use sha_crypt::PasswordVerifier;
         sha_crypt::ShaCrypt::SHA512.verify_password(b"pw", &sha_crypt::PasswordHash::new(&h).unwrap()).unwrap();
-        assert!(h.starts_with("$6$") && !h.contains("pw"));
+        // a field equal to the password, not "pw" anywhere: the random salt and hash may contain it
+        assert!(h.starts_with("$6$") && h.split('$').all(|f| f != "pw"), "{h}");
         assert_eq!(h.split('$').nth(3).unwrap().len(), 16, "glibc truncates longer salts: {h}");
         assert!(APPS.iter().all(|(_, s)| !s.contains('\r')));
     }
