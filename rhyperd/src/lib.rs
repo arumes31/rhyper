@@ -20,6 +20,7 @@ pub mod node;
 pub mod replica;
 pub mod screen;
 pub mod secret;
+pub mod pxe;
 pub mod switch;
 pub mod vm;
 pub mod windows;

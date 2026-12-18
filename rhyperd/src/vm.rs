@@ -363,6 +363,9 @@ pub struct Settings {
     pub virtio_rng: bool,
     /// UEFI: power off instead of showing the boot manager frontpage when nothing boots.
     pub disable_frontpage: bool,
+    /// UEFI: network boot (PXE over IPv4) from the switch adapter, then the disks and DVDs. NVRAM is not kept between
+    /// starts, so every start tries the network first again: turn it off once the guest is installed.
+    pub pxe: bool,
     /// UEFI console: "default", "com1", "com2" or "none".
     pub uefi_console: String,
     /// Auto-start VMs start in ascending start_order (then by name), each after its auto_start_delay_s.
@@ -418,6 +421,9 @@ impl Settings {
         if self.auto_start_delay_s > 3600 { return Err("auto_start_delay_s must be 0-3600".into()); }
         if self.hibernation && linux { return Err("hibernation needs UEFI or BIOS firmware".into()); }
         if (self.disable_frontpage || !self.uefi_console.is_empty()) && (linux || self.firmware == "bios") { return Err("disable_frontpage and uefi_console need UEFI firmware".into()); }
+        if self.pxe && (linux || self.firmware == "bios") { return Err("pxe needs UEFI firmware (BIOS VMs: boot_order with net)".into()); }
+        // the per-VM NAT's DHCP names no boot server, and a PXE server elsewhere cannot see its broadcasts
+        if self.pxe && self.switch.is_empty() { return Err("pxe needs a switch: network boot answers come from a PXE server on that switch".into()); }
         if linux && !self.firmware.is_empty() { return Err("firmware applies to disk-booted VMs, not Linux direct boot".into()); }
         if (self.secure_boot || !self.secure_boot_template.is_empty() || self.tpm) && (linux || self.firmware == "bios") {
             return Err("Secure Boot and TPM need UEFI firmware".into());
@@ -519,6 +525,9 @@ impl Store {
     pub fn vm_dir(&self, name: &str) -> PathBuf { self.dir(name) }
     pub fn exists(&self, name: &str) -> bool { self.cfg_path(name).exists() }
     pub fn serial_log(&self, name: &str) -> PathBuf { self.dir(name).join("serial.log") }
+    /// The NVRAM file with the network boot entry (`pxe`), written at each start. In rhyper's runtime folder, not the
+    /// VM folder, so it can never overwrite a file the VM's settings point at.
+    fn pxe_nvram(&self, name: &str) -> PathBuf { crate::daemon::runtime_dir().join("uefi-pxe").join(format!("{name}.json")) }
     fn agent_initrd(&self, name: &str) -> PathBuf { self.dir(name).join("initrd.rhyper") }
     /// Builds a direct-boot agent VM's initrd from its key again (a replica arrives with the key only).
     pub(crate) fn rebuild_agent_initrd(&self, vm: &VmConfig) -> Result<(), String> {
@@ -692,11 +701,14 @@ impl Store {
                 let fw = if legacy.is_file() { legacy } else { root.join(".packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd") };
                 let mut uefi = format!("firmware={}", fw.display());
                 if st.disable_frontpage { uefi.push_str(",disable_frontpage"); }
+                // the network entry first; when it fails, the default boot still tries the disks and DVDs
+                if st.pxe { uefi.push_str(",default_boot_always_attempt"); }
                 if !st.uefi_console.is_empty() { uefi.push_str(&format!(",console={}", st.uefi_console)); }
                 push(&["--uefi", &uefi]);
                 if st.secure_boot { push(&["--secure-boot"]); }
                 if !st.secure_boot_template.is_empty() { push(&["--secure-boot-template", &st.secure_boot_template]); }
                 if st.tpm { push(&["--tpm"]); }
+                if st.pxe { push(&["--custom-uefi-json", &self.pxe_nvram(&vm.name).display().to_string()]); }
             }
             if !drives.is_empty() {
                 push(&["--vmbus-scsi", "id=scsi0"]);
@@ -994,6 +1006,20 @@ impl Store {
             agent_port = Some(port);
         }
         args.extend(self.settings_args(&vm)?);
+        if vm.settings.pxe {
+            let (file, json) = (self.pxe_nvram(name), crate::pxe::nvram_json());
+            // the entry is rewritten at every start: never over a file some VM uses as its disk or a drive
+            if self.is_vm_disk(&file) { return Err(format!("{} is a VM disk or drive; the network boot entry cannot be written there", file.display())); }
+            // and only over rhyper's own entry (JSON): a file made a drive after the check above keeps its bytes
+            let old = fs::read(&file).ok();
+            if old.as_ref().is_some_and(|b| serde_json::from_slice::<serde_json::Value>(b).is_err()) {
+                return Err(format!("{} is not a network boot entry; move it away so rhyper can write one there", file.display()));
+            }
+            if old.as_deref() != Some(json.as_bytes()) {
+                fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).and_then(|_| fs::write(&file, &json))
+                    .map_err(|e| format!("cannot write the network boot entry: {e}"))?;
+            }
+        }
         // shortcut: OpenVMM holds these open while the VM runs, so they rotate only at start; rotate live via OpenVMM if long runs fill disks.
         crate::host::rotate(&self.serial_log(name));
         crate::host::rotate(&self.dir(name).join("openvmm.log"));
@@ -1472,6 +1498,21 @@ mod tests {
         store.create(VmConfig { name: "ok".into(), cpus: 1, memory_mb: 512, kernel: Some(k2.clone()), ..Default::default() }).unwrap();
         assert!(store.create(VmConfig { name: "bad".into(), cpus: 1, memory_mb: 512, kernel: Some(k2), agent: true, initrd: Some(root.join("missing").display().to_string()), ..Default::default() }).is_err());
         assert!(!root.join("bad").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_drive_counts_as_a_vm_disk_so_the_pxe_entry_is_not_written_over_it() {
+        let root = std::env::temp_dir().join(format!("rhyper-pxe-alias-{}", std::process::id()));
+        let store = Store { root: root.clone(), openvmm: "openvmm.exe".into() };
+        if store.roots().len() != 1 { return; } // this machine's vm_dir setting would list other folders
+        fs::create_dir_all(root.join("a")).unwrap();
+        let entry = root.join("b.json");
+        fs::write(&entry, b"data").unwrap();
+        let mut vm = VmConfig { name: "a".into(), ..Default::default() };
+        vm.settings.drives.push(Drive { path: entry.display().to_string(), bus: "scsi".into(), ..Default::default() });
+        store.save(&vm).unwrap();
+        assert!(store.is_vm_disk(&entry) && !store.is_vm_disk(&root.join("other.json")));
         fs::remove_dir_all(&root).unwrap();
     }
 
