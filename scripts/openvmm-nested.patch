@@ -965,3 +965,15 @@ index ebcc601..8440949 100644
              | BaseChipsetType::HyperVGen2LinuxDirect
              | BaseChipsetType::UnenlightenedLinuxDirect
              | BaseChipsetType::EnlightenedLinuxDirect => LayoutConfig {
+diff --git a/openvmm/openvmm_core/src/worker/vm_loaders/uefi.rs b/openvmm/openvmm_core/src/worker/vm_loaders/uefi.rs
+--- a/openvmm/openvmm_core/src/worker/vm_loaders/uefi.rs
++++ b/openvmm/openvmm_core/src/worker/vm_loaders/uefi.rs
+@@ -321,6 +321,8 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
+             },
+         )
+         .with_default_boot_always_attempt(settings.default_boot_always_attempt)
++        // rhyper: the firmware NetVsc reports a link (Hyper-V does too); without it UEFI PXE sees "no cable"
++        .with_media_present_enabled_by_default(true)
+         .with_vmbus_disabled(!settings.vmbus)
+         .with_pci_resources_pre_assigned(true)
+         .with_force_dma_bounce_enabled(settings.force_dma_bounce)
