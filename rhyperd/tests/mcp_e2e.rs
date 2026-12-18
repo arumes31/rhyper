@@ -89,7 +89,7 @@ fn create_boot_stop_delete_over_mcp() {
 
     let tools = m.rpc("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "vm_docker_link", "windows_catalog", "vm_install_status", "vm_windows_role", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_install_linux", "vm_linux_apps", "vm_database", "vm_databases", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
+    assert_eq!(names, ["vm_list", "vm_create", "vm_start", "vm_stop", "vm_shutdown", "disk_create", "disk_compact", "disk_resize", "disk_check", "disk_orphans", "disk_convert", "disk_info", "disk_merge", "vm_replicate", "vm_failover", "replica_receive", "vm_checkpoint", "vm_pause", "vm_resume", "vm_clone", "vm_configure", "switch_create", "switch_list", "switch_rename", "switch_delete", "vm_delete", "vm_exec", "vm_guest_info", "vm_agent_install", "vm_serial", "vm_install_windows", "vm_install_apps", "vm_docker_link", "windows_catalog", "vm_install_status", "vm_windows_role", "vm_screenshot", "vm_type", "vm_keys", "vm_mouse", "vm_wait_screen", "vm_install_linux", "vm_linux_apps", "vm_database", "vm_databases", "vm_open_folder", "node_info", "node_add", "node_list", "node_remove", "host_health", "host_settings", "host_diagnostics", "host_storage", "wsl_list", "wsl_action", "wsl_online", "wsl_install"]);
     assert_eq!(m.rpc("bogus/method", json!({}))["error"]["code"], -32601);
 
     // Validation at the trust boundary
@@ -1708,4 +1708,73 @@ fn databases() {
     let r = db(&mut m, "db1", "mssql", "copy", json!({ "database": "parts", "target_vm": "db2", "target_database": "parts2", "wait": true }));
     println!("PROOF mssql copy db1 -> db2: {}", r["verify"]);
     assert_eq!(r["verify"][0], "1 tables, 5 rows");
+}
+
+/// vm_replicate to a second daemon over TLS: changed chunks only, the replica refuses vm_start, planned failover
+/// starts it there with the source's last bytes and turns the source into a replica; unplanned failover on the node.
+#[test]
+fn replicate_and_fail_over() {
+    if !Path::new(PKG).join("vmlinux").exists() || !agent_path().exists() { eprintln!("skipped: test kernel or agent not built"); return; }
+    let local = std::env::temp_dir().join(format!("rhyperd-repl-src-{}", std::process::id()));
+    let remote = std::env::temp_dir().join(format!("rhyperd-repl-dst-{}", std::process::id()));
+    let (_g1, _g2) = (DaemonGuard(local.clone()), DaemonGuard(remote.clone()));
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let addr = format!("127.0.0.1:{port}");
+    Command::new(env!("CARGO_BIN_EXE_rhyperd")).args(["serve", "--listen", &addr])
+        .env("RHYPER_HOME", remote.join("vms")).env("RHYPER_RUNTIME", remote.join("run"))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(&addr).is_err() { assert!(Instant::now() < end, "node did not listen"); std::thread::sleep(Duration::from_millis(100)); }
+    let mut on_node = Mcp::start(&remote);
+    let info: Value = serde_json::from_str(&on_node.tool("node_info", json!({})).0).unwrap();
+    let mut m = Mcp::start(&local);
+    assert!(!m.tool("node_add", json!({ "name": "n1", "address": addr, "fingerprint": info["fingerprint"], "token": info["token"] })).1);
+
+    let d = local.join("disks");
+    std::fs::create_dir_all(&d).unwrap();
+    let mut img = b"REPLICA-ORIGINAL".to_vec();
+    img.resize(8 << 20, 0);
+    let disk = |n: &str| { let p = d.join(format!("{n}.img")); std::fs::write(&p, &img).unwrap(); p.display().to_string() };
+    let create = |m: &mut Mcp, n: &str| m.tool("vm_create", json!({ "name": n, "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true, "disk": disk(n) }));
+    let (t, err) = create(&mut m, "rp");
+    assert!(!err, "{t}");
+    assert!(m.tool("vm_replicate", json!({ "name": "rp", "op": "enable", "target": "nope" })).1, "unknown node");
+    let (t, err) = m.tool("vm_replicate", json!({ "name": "rp", "op": "enable", "target": "n1", "interval_min": 60 }));
+    assert!(!err, "{t}");
+    assert!(!m.tool("vm_start", json!({ "name": "rp", "force": true })).1);
+    let (t, err) = m.tool("vm_replicate", json!({ "name": "rp", "op": "now" }));
+    assert!(!err && t.contains("1 MB sent"), "first sync, a running VM (zeros are not sent): {t}");
+    let (t, _) = m.tool("vm_exec", json!({ "name": "rp", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; printf REPLICA-CHANGED! > /dev/sda; sync; head -c 16 /dev/sda" }));
+    assert!(t.contains("REPLICA-CHANGED!"), "{t}");
+    let (t, err) = m.tool("vm_replicate", json!({ "name": "rp", "op": "now" }));
+    assert!(!err && t.contains("1 MB sent"), "only the changed chunk: {t}");
+    let (t, err) = m.tool("vm_replicate", json!({ "name": "rp", "op": "now" }));
+    assert!(!err && t.contains("0 MB sent"), "nothing changed: {t}");
+    let l: Value = serde_json::from_str(&on_node.tool("vm_list", json!({})).0).unwrap();
+    assert_eq!(l[0]["replication"]["replica_of"].as_str().map(|_| l[0]["vm"]["name"].as_str()), Some(Some("rp")), "{l}");
+    let (t, err) = on_node.tool("vm_start", json!({ "name": "rp" }));
+    assert!(err && t.contains("replica"), "a replica never starts on its own: {t}");
+
+    // planned failover: the source shuts down (pulled here: the test guest has no shutdown), last sync, start on n1
+    assert!(!m.tool("vm_stop", json!({ "name": "rp" })).1);
+    let (t, err) = m.tool("vm_failover", json!({ "name": "rp", "op": "planned" }));
+    assert!(!err && t.contains("failed over"), "{t}");
+    let (t, err) = on_node.tool("vm_exec", json!({ "name": "rp", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; head -c 16 /dev/sda" }));
+    assert!(!err && t.contains("REPLICA-CHANGED!"), "the replica runs on the source's last bytes, agent key included: {t}");
+    let (t, err) = m.tool("vm_start", json!({ "name": "rp" }));
+    assert!(err && t.contains("replica"), "the old source is a replica now: {t}");
+    assert!(!on_node.tool("vm_stop", json!({ "name": "rp" })).1);
+
+    // unplanned failover on the node: the last copy that arrived starts
+    assert!(!create(&mut m, "ru").1);
+    assert!(!m.tool("vm_replicate", json!({ "name": "ru", "op": "enable", "target": "n1" })).1);
+    assert!(!m.tool("vm_replicate", json!({ "name": "ru", "op": "now" })).1);
+    let (t, err) = on_node.tool("vm_failover", json!({ "name": "ru", "op": "unplanned" }));
+    assert!(!err && t.contains("started"), "{t}");
+    let (t, _) = on_node.tool("vm_exec", json!({ "name": "ru", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; head -c 16 /dev/sda" }));
+    assert!(t.contains("REPLICA-ORIGINAL"), "{t}");
+    // a node VM that is not a replica is never written over
+    let (t, err) = m.tool("vm_replicate", json!({ "name": "ru", "op": "now" }));
+    assert!(err && t.contains("not a replica"), "{t}");
+    assert!(!on_node.tool("vm_stop", json!({ "name": "ru" })).1);
 }

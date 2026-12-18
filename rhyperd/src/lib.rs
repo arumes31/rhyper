@@ -17,6 +17,7 @@ pub mod linux;
 pub mod linux_iso;
 pub mod mcp;
 pub mod node;
+pub mod replica;
 pub mod screen;
 pub mod secret;
 pub mod switch;

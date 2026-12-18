@@ -55,7 +55,7 @@ rhyper is a local VM manager that replaces the Hyper-V *role* but keeps the Wind
 - **Networking and nodes**: private, internal, NAT and external virtual switches with DHCP; other rhyper
   hosts as nodes over TLS 1.3 with a pinned certificate and a token.
 - **Disks and checkpoints**: raw, VHD, VHDX, VMDK, QCOW2 and more through `qemu-img`, differencing disks,
-  compact/resize/merge, checkpoints of stopped or running VMs, stored as deduplicated 1 MiB chunks so each keeps only what changed (live: the VM pauses while its disk is read, after a best-effort guest flush through the agent).
+  compact/resize/merge, checkpoints of stopped or running VMs, stored as deduplicated 1 MiB chunks so each keeps only what changed (live: the VM pauses while its disk is read, after a best-effort guest flush through the agent). Replication of a VM to another node every N minutes (only changed chunks cross the TLS node link), with planned and unplanned failover (`vm_replicate`, `vm_failover`).
 - **Databases in VMs**: PostgreSQL, MariaDB, Redis and SQL Server installed from the vendors' repositories,
   detected when installed by hand, and managed (service, databases, users, backups, imports, queries, logs) from
   the Databases view and the `vm_database` tool, on this host and on nodes. See [docs/DATABASES.md](docs/DATABASES.md).

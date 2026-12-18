@@ -119,6 +119,7 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     crate::switch::ensure_all(); // HNS networks do not survive a reboot
     // VMs keep running across a daemon restart or upgrade: take them over first
     for n in store.adopt_running() { crate::host::event(false, &format!("VM {n}: adopted (still running)")); }
+    crate::replica::scheduler(store.clone());
     // automatic start action, by start order, each after its delay; in the background so clients connect meanwhile
     let mut auto: Vec<_> = store.list().into_iter().filter(|(vm, running)| vm.settings.auto_start && !running).map(|(vm, _)| vm).collect();
     auto.sort_by_key(|vm| vm.settings.start_order); // stable: equal orders stay by name

@@ -112,6 +112,9 @@ fn vm_tools(name: &Value) -> Value {
           "inputSchema": { "type": "object", "required": ["source", "dest", "format"], "properties": { "source": { "type": "string" }, "dest": { "type": "string" }, "format": fmt } } },
         { "name": "disk_info", "description": "Format, virtual size and allocation of a disk file, and its parent (backing-filename) if it is a differencing disk.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
         { "name": "disk_merge", "description": "Merge a differencing disk's changes into its parent (qemu-img commit). Stop VMs using either first.", "inputSchema": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } },
+        { "name": "vm_replicate", "description": "Replication of a VM's disk to another rhyper node (see node_add), like Hyper-V Replica: op enable (target, interval_min, default 15), disable, now (sync at once) or status. Each sync sends only the 1 MiB chunks the replica lacks over the node's TLS link; a running VM pauses while its disk is read. The replica is a stopped VM on the node that vm_start refuses until a failover.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "op": { "type": "string", "enum": ["enable", "disable", "now", "status"] }, "target": { "type": "string", "description": "Replica node, as node_list names it (op enable)" }, "interval_min": { "type": "integer", "description": "Minutes between syncs, 1-1440 (default 15)" } }, "required": ["name", "op"] } },
+        { "name": "vm_failover", "description": "Failover of a replicated VM. op planned, on the source: shuts the VM down cleanly, syncs a last time, starts it on the replica node, and turns this copy into its replica (replicate back with vm_replicate on the other node). op unplanned, on the replica node: starts the last complete copy that arrived.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "op": { "type": "string", "enum": ["planned", "unplanned"] } }, "required": ["name", "op"] } },
+        { "name": "replica_receive", "description": "The replica side of vm_replicate, called by the source node over the node link: op missing (hashes), put (chunks), commit (manifest, config, agent_key, from) or activate (start).", "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "op": { "type": "string", "enum": ["missing", "put", "commit", "activate"] }, "hashes": { "type": "array", "items": { "type": "string" } }, "chunks": { "type": "array" }, "manifest": { "type": "string" }, "config": { "type": "object" }, "agent_key": { "type": "string" }, "from": { "type": "string" }, "start": { "type": "boolean" } }, "required": ["name", "op"] } },
         { "name": "vm_checkpoint", "description": "Checkpoints of a VM's disk: op create, restore, delete, rename, notes or list. Stored as deduplicated 1 MiB chunks: a checkpoint keeps only the chunks no other one has, and delete frees the chunks no checkpoint uses. A running VM is checkpointed live: the VM pauses while the disk is read and resumes (crash-consistent; its guest is first asked to flush its caches when its agent answers, best effort). Restore replaces the VM's current disk contents; a running VM is turned off for it and started again. list returns name, created (unix seconds) and notes of each. Checkpoints are flat full copies: there is no parent chain.",
           "inputSchema": { "type": "object", "required": ["name", "op"], "properties": { "name": name, "op": { "type": "string", "enum": ["create", "restore", "delete", "rename", "notes", "list"] }, "checkpoint": { "type": "string" },
             "new_name": { "type": "string", "description": "rename: the new checkpoint name" }, "notes": { "type": "string", "description": "notes, or create: the checkpoint's description" } } } },
@@ -170,7 +173,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
     match tool {
         "vm_list" => Ok(serde_json::to_string_pretty(&store.list().into_iter().map(|(vm, r)| {
             let st = if r { crate::vm::process_stats(&vm.name, vm.cpus) } else { None };
-            json!({ "agent_connected": r && vm.agent && Store::agent_connected(&vm.name), "paused": r && crate::vm::paused(&vm.name), "ips": if r { store.guest_ips(&vm) } else { vec![] }, "checkpoints": store.checkpoint_count(&vm.name), "vm": vm, "running": r,
+            json!({ "agent_connected": r && vm.agent && Store::agent_connected(&vm.name), "paused": r && crate::vm::paused(&vm.name), "ips": if r { store.guest_ips(&vm) } else { vec![] }, "checkpoints": store.checkpoint_count(&vm.name), "replication": crate::replica::status(store, &vm.name), "vm": vm, "running": r,
                 "memory_bytes": st.map(|x| x.0), "uptime_s": st.map(|x| x.1), "cpu_percent": st.and_then(|x| x.2) })
         }).collect::<Vec<_>>()).unwrap()),
         "vm_create" => {
@@ -391,9 +394,9 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
                 (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
                 (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
-                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).or_else(|| crate::windows::call(store, tool, &args)).or_else(|| crate::winrole::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
+                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).or_else(|| crate::windows::call(store, tool, &args)).or_else(|| crate::winrole::call(store, tool, &args)).or_else(|| crate::replica::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
                 (false, None) if local_only => Err(format!("{tool} is only available locally")),
-                (false, None) => crate::windows::call(store, tool, &args).or_else(|| crate::winrole::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
+                (false, None) => crate::windows::call(store, tool, &args).or_else(|| crate::winrole::call(store, tool, &args)).or_else(|| crate::replica::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
             } };
             tool_result(result)
         }
@@ -405,7 +408,7 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
 /// VM names a tool changes, sorted (locks are taken in this order): see vm::op_lock. vm_shutdown is left out,
 /// so vm_stop can always turn off a VM whose shutdown hangs; tools that only act inside the guest are left out too.
 fn vm_locks(tool: &str, a: &Value) -> Vec<String> {
-    const LOCKED: [&str; 13] = ["vm_create", "vm_start", "vm_stop", "vm_configure", "vm_checkpoint", "vm_delete", "vm_clone", "vm_pause", "vm_resume", "vm_agent_install", "vm_install_linux", "vm_install_windows", "vm_docker_link"];
+    const LOCKED: [&str; 16] = ["vm_create", "vm_start", "vm_stop", "vm_configure", "vm_checkpoint", "vm_delete", "vm_clone", "vm_pause", "vm_resume", "vm_agent_install", "vm_install_linux", "vm_install_windows", "vm_docker_link", "vm_replicate", "vm_failover", "replica_receive"];
     if !LOCKED.contains(&tool) { return vec![]; }
     // sorted, so two calls on the same VMs lock them in one order
     let mut v: Vec<String> = ["name", "new_name", "template", "windows", "linux"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str)).filter(|n| crate::vm::valid_name(n).is_ok()).map(str::to_string).collect();
@@ -591,7 +594,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_valid_and_handled() {
         // shortcut: checks call()'s match arms in the source instead of calling each tool, which would touch HNS and keys
-        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs"), include_str!("windows.rs"), include_str!("winrole.rs"), include_str!("screen.rs")); // node_*, host_* and wsl_* tools are handled there
+        let src = concat!(include_str!("mcp.rs"), include_str!("node.rs"), include_str!("host.rs"), include_str!("wsl.rs"), include_str!("windows.rs"), include_str!("winrole.rs"), include_str!("screen.rs"), include_str!("replica.rs")); // node_*, host_* and wsl_* tools are handled there
         let mut seen = std::collections::HashSet::new();
         for t in tools().as_array().unwrap() {
             let name = t["name"].as_str().filter(|n| !n.is_empty()).expect("tool name");
