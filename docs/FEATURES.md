@@ -170,7 +170,7 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
 - **Host memory and paths:** `host_settings` reads and sets `reserve_mb` (RAM kept for the host,
   default 2048), `vm_dir` (folder for new VMs; default `RHYPER_HOME`) and `disk_dir` (folder for
   relative `disk_create` paths), stored in `host_settings.json` in the runtime folder. `vm_start`
-  refuses when the VM's memory plus the reserve exceeds the host's free RAM (`force: true` overrides);
+  refuses when the VM's memory (its `max_memory_mb` with hot-add) plus the reserve exceeds the host's free RAM (`force: true` overrides);
   WSL's current use is already out of the free RAM, so `.wslconfig`'s maximum is not counted. With `nested_virt`,
   `vm_start` warns when WHP refuses nested virtualization on this host.
 - **Dashboard, Storage, Console wall, Network map:** **Dashboard** shows machines, running VMs,
@@ -258,7 +258,7 @@ Status: `[x]` done, `[ ]` open. All VM actions need `rhyperd` + OpenVMM first.
 **VM settings**
 - [x] Firmware (UEFI / BIOS Gen1), boot order, Secure Boot + template, TPM
 - [x] Processor count and startup memory (editable while stopped)
-- [ ] Processor compatibility, NUMA; dynamic memory (not in OpenVMM)
+- [ ] Processor compatibility, NUMA; Hyper-V dynamic memory (not in OpenVMM; memory hot-add through virtio-mem: `max_memory_mb`)
 - [x] Extra hard disks and DVD drives (ISO), read-only disks, on SCSI (UEFI/Linux) or IDE (BIOS)
 - [ ] Physical disk passthrough
 - [x] Network adapter on a virtual switch or per-VM NAT with port forwards; static/dynamic MAC

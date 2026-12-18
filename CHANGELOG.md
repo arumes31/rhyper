@@ -27,6 +27,11 @@ grouped by date from `git log`, newest first.
 
 ### Added
 
+- Memory hot-add: `max_memory_mb` (vm_create, vm_configure, Settings → Memory) lets `memory_mb` grow and shrink
+  while the VM runs, through a virtio-mem device. The host commits the whole maximum at start; the guest needs a
+  virtio-mem driver (Linux 5.8+, Windows: virtio-win's viomem). Not with `nested_virt`.
+- OpenVMM moves to commit 79a7c94 (virtio-mem); `scripts/openvmm-nested.patch` is rebased onto it and lets
+  dynamic RAM run on Windows hosts, and `scripts/install.ps1` moves an older `openvmm-nested` tree to it.
 - Databases in VMs: `vm_database` (install, detect, access, service, databases, users, grants, backups, import
   and copy, query, logs, config and host port forwards, upgrade, uninstall) and `vm_databases` for PostgreSQL,
   MariaDB, Redis and SQL Server; a Databases view with New database and Import flows, and Add database… on a VM.

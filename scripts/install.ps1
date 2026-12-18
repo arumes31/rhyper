@@ -11,8 +11,9 @@ them. The store (RHYPER_HOME, e.g. D:\rhyper) and settings are never touched, al
   -OpenVmm       openvmm checkout (default D:\BUILD\openvmm): the UEFI firmware from its .packages, and the base
                  of the patched tree
   -NestedOpenVmm openvmm tree with scripts\openvmm-nested.patch applied (default D:\BUILD\openvmm-nested), built and
-                 shipped as openvmm.exe: nested_virt VMs need it (no VMBus, VGA, virtio input). Made as a git worktree
-                 of -OpenVmm's HEAD when missing; -OpenVmm itself is never changed
+                 shipped as openvmm.exe: nested_virt VMs need it (no VMBus, VGA, virtio input), memory hot-add the
+                 OpenVMM commit it is made for. Made as a git worktree of that commit of -OpenVmm (fetch it there
+                 first), and moved to it when it is on another; -OpenVmm itself is never changed
   -DebugOpenVmm  build and ship the patched tree's debug build instead of its release build
 #>
 param([string]$OpenVmm = 'D:\BUILD\openvmm', [string]$NestedOpenVmm = 'D:\BUILD\openvmm-nested', [switch]$DebugOpenVmm)
@@ -36,10 +37,17 @@ function Test-WorkTreeRoot([string]$dir) { $ErrorActionPreference = 'Continue'; 
 $patch = Join-Path $repo 'scripts\openvmm-nested.patch'
 # absolute: git -C resolves a relative path from -OpenVmm, not from here
 $NestedOpenVmm = [IO.Path]::GetFullPath($NestedOpenVmm)
+# the OpenVMM commit the patch is made for (virtio-mem hot-add came after the older pin)
+$pin = '79a7c94daae0ca6f7ffee8e7b427b63ab82c4dd1'
 if (-not (Test-Path $NestedOpenVmm)) {
-  Invoke-Step 'openvmm-nested worktree' { git -C $OpenVmm worktree add --detach $NestedOpenVmm HEAD }
+  Invoke-Step 'openvmm-nested worktree' { git -C $OpenVmm worktree add --detach $NestedOpenVmm $pin }
 }
 if (-not (Test-WorkTreeRoot $NestedOpenVmm)) { throw "$NestedOpenVmm is not the top folder of a git work tree: remove it (it is made again), or give another -NestedOpenVmm" }
+if ((git -C $NestedOpenVmm rev-parse HEAD) -ne $pin) {
+  # an older patched tree: drop the old patch (tracked changes and the files it added; not -x: the ignored .packages
+  # junction and target stay) and move to the pin
+  Invoke-Step "openvmm-nested to $($pin.Substring(0, 7))" { git -C $NestedOpenVmm reset --hard --quiet; if (-not $LASTEXITCODE) { git -C $NestedOpenVmm clean -fd --quiet }; if (-not $LASTEXITCODE) { git -C $NestedOpenVmm checkout --detach --quiet $pin } }
+}
 # an expected failure (patch not applied yet): Windows PowerShell 5.1 would stop on its stderr under 'Stop'
 $ErrorActionPreference = 'Continue'
 git -C $NestedOpenVmm apply --reverse --check $patch 2>$null

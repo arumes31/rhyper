@@ -8,6 +8,9 @@
   `cargo build --features tpm` (needs Perl, LLVM and NASM). rhyperd uses
   `D:\BUILD\openvmm\target\debug\openvmm.exe` unless `RHYPER_OPENVMM` points elsewhere.
   `cargo xflowey restore-packages` in the OpenVMM tree fetches the test kernel the e2e and UI tests boot.
+  Memory hot-add (`max_memory_mb`) needs an OpenVMM with virtio-mem on Windows hosts: the patched tree
+  `scripts/install.ps1` builds (`D:\BUILD\openvmm-nested`, at the commit pinned there). Point `RHYPER_OPENVMM` at its
+  `openvmm.exe` to run `memory_hot_add_over_mcp`; the test skips on an OpenVMM without `--virtio-mem`.
 - **UEFI firmware for the console**: the mu_msvm package OpenVMM pins (v26.0.62) uses the Patina DXE core,
   which leaves Generation 2 VMs black in the VNC console until the OS loads its own video driver
   (no firmware screens, GRUB menu or "Press any key to boot from CD"). Install the C-core build of the
