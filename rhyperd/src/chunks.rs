@@ -63,10 +63,8 @@ pub fn save_with(disk: &Path, store: &Path, manifest: &Path, known: &HashSet<[u8
         if *n_read.last().unwrap() < CHUNK { break; }
     }
     let tmp = manifest.with_extension("tmp");
-    let mut m = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    m.write_all(&out).and_then(|_| m.sync_all()).map_err(|e| e.to_string())?;
-    drop(m);
-    fs::rename(&tmp, manifest).map_err(|e| e.to_string())?;
+    fs::File::create(&tmp).and_then(|mut m| m.write_all(&out).and_then(|_| m.sync_all()))
+        .and_then(|_| fs::rename(&tmp, manifest)).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
     Ok(Saved { new_bytes, disk_bytes: len })
 }
 
@@ -79,7 +77,8 @@ fn store_chunk(store: &Path, data: &[u8], known: &HashSet<[u8; 32]>) -> Result<(
     fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
     // a temp name per writer: two equal chunks of one disk may be stored at once
     let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), ""));
-    fs::write(&tmp, data).map_err(|e| format!("storing a chunk: {e}"))?;
+    // synced before it is named: a later save trusts any chunk file that exists
+    fs::File::create(&tmp).and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all())).map_err(|e| { let _ = fs::remove_file(&tmp); format!("storing a chunk: {e}") })?;
     match fs::rename(&tmp, &p) {
         Ok(()) => Ok((h, data.len() as u64)),
         // the other writer won: same bytes

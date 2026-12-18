@@ -895,6 +895,7 @@ impl Store {
         let Ok(partial) = fs::read_to_string(&mark) else { return };
         let p = Path::new(partial.trim());
         let ours = !partial.trim().is_empty() && p.parent() == Some(dir.join("checkpoints").as_path());
+        if ours { let _ = fs::remove_file(p.with_extension("json")); let _ = fs::remove_file(p.with_extension("tmp")); }
         if !ours || fs::remove_file(p).is_ok() || !p.exists() { let _ = fs::write(&mark, ""); }
     }
 
