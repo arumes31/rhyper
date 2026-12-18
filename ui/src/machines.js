@@ -324,6 +324,28 @@
         },
       },
       {
+        label: "Replication", disabled: !r.cfg.disk,
+        sub: async () => {
+          const rep = async (tool, args, done) => {
+            try { const t = await rhyper(tool, { ...vmArgs(r), ...args }); say(done || t, "success"); } catch (e) { fail(e); }
+            await refresh();
+          };
+          if (r.replicaOf != null) return [
+            { note: `Replica of ${r.replicaOf || "another node"}` },
+            { label: "Fail over here (start the last copy)", run: () => confirm(`Start ${r.name} here from its last replicated copy? Make sure it no longer runs on ${r.replicaOf || "its source"}.`) && rep("vm_failover", { op: "unplanned" }) },
+          ];
+          if (r.replication) return [
+            { note: `To ${r.replication.node} every ${r.replication.interval_min} min${r.replication.last_error ? " · last error: " + r.replication.last_error : r.replication.last_ok ? " · last sync " + new Date(r.replication.last_ok * 1000).toLocaleString() : ""}` },
+            { label: "Replicate now", run: () => rep("vm_replicate", { op: "now" }) },
+            { label: "Planned failover", run: () => confirm(`Shut down ${r.name}, sync it a last time and start it on ${r.replication.node}?`) && rep("vm_failover", { op: "planned" }) },
+            { label: "Stop replicating", run: () => rep("vm_replicate", { op: "disable" }) },
+          ];
+          const targets = nodes.filter((n) => n.online && n.name !== r.node);
+          return targets.length ? targets.map((n) => ({ label: `Replicate to ${n.name}`, run: () => rep("vm_replicate", { op: "enable", target: n.name, interval_min: 15 }) }))
+            : [{ note: "Add another rhyper node first (Nodes)" }];
+        },
+      },
+      {
         label: "Clone", disabled: r.running,
         sub: async () => [
           { label: "Clone (linked)", disabled: writable, run: () => cloneTo(r, true) },

@@ -31,9 +31,10 @@ const VIEWS = {
           ...v, id: v.name, state: v.running ? "Running" : "Stopped", kindLabel: v.kind.toUpperCase(), nodeLabel: "This computer",
           defaultLabel: v.default ? "Yes" : "", protectedLabel: yes(v.protected), cpus: "", memory: "", usage: "", tags: [], folder: "",
         })),
-        ...[...rh, ...remote.flat()].map(({ vm, running, paused, node, memory_bytes, uptime_s, cpu_percent, checkpoints }) => ({
+        ...[...rh, ...remote.flat()].map(({ vm, running, paused, node, memory_bytes, uptime_s, cpu_percent, checkpoints, replication }) => ({
           id: vmId(vm.name, node), name: vm.name, node, nodeLabel: node || "This computer",
-          kind: "rhyper", running, paused, state: paused ? "Paused" : running ? "Running" : "Stopped", kindLabel: "RHYPER",
+          kind: "rhyper", running, paused, state: paused ? "Paused" : running ? "Running" : replication?.replica_of != null ? "Replica" : "Stopped", kindLabel: "RHYPER",
+          replicaOf: replication?.replica_of ?? null, replication: replication?.replication ?? null,
           version: vm.kernel ? "Linux" : vm.firmware === "bios" ? "BIOS" : "UEFI", defaultLabel: "", protected: false, protectedLabel: "No",
           cpus: vm.cpus, memory: `${vm.memory_mb} MB`, agent: vm.agent, disk: vm.disk, cfg: vm,
           usage: memory_bytes == null ? "" : `${Math.round(memory_bytes / 1048576)} MB`, uptime_s,
@@ -42,7 +43,7 @@ const VIEWS = {
       ];
     },
     enabled(v, act) {
-      if (v.kind === "rhyper") return { console: v.running && !v.node && v.cfg.vnc_port != null, settings: true, start: !v.running, stop: v.running, restart: v.running, pause: v.running && !v.paused, resume: !!v.paused, shutdown: v.running && v.agent && !v.paused, checkpoint: !!v.disk, delete: !v.running, logs: true }[act] ?? false;
+      if (v.kind === "rhyper") return { console: v.running && !v.node && v.cfg.vnc_port != null, settings: true, start: !v.running && v.replicaOf == null, stop: v.running, restart: v.running, pause: v.running && !v.paused, resume: !!v.paused, shutdown: v.running && v.agent && !v.paused, checkpoint: !!v.disk, delete: !v.running, logs: true }[act] ?? false;
       return { start: !v.running, stop: v.running, restart: v.running, terminal: true, default: !v.default, delete: !v.protected }[act] ?? false;
     },
     confirm: {

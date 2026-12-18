@@ -1725,9 +1725,19 @@ fn replicate_and_fail_over() {
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(10);
     while std::net::TcpStream::connect(&addr).is_err() { assert!(Instant::now() < end, "node did not listen"); std::thread::sleep(Duration::from_millis(100)); }
+    // the source listens too: the replica node replicates back to it after a failover
+    let port2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let addr2 = format!("127.0.0.1:{port2}");
+    Command::new(env!("CARGO_BIN_EXE_rhyperd")).args(["serve", "--listen", &addr2])
+        .env("RHYPER_HOME", local.join("vms")).env("RHYPER_RUNTIME", local.join("run"))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    while std::net::TcpStream::connect(&addr2).is_err() { assert!(Instant::now() < end + Duration::from_secs(10), "source did not listen"); std::thread::sleep(Duration::from_millis(100)); }
     let mut on_node = Mcp::start(&remote);
     let info: Value = serde_json::from_str(&on_node.tool("node_info", json!({})).0).unwrap();
     let mut m = Mcp::start(&local);
+    let info2: Value = serde_json::from_str(&m.tool("node_info", json!({})).0).unwrap();
+    assert!(!on_node.tool("node_add", json!({ "name": "src", "address": addr2, "fingerprint": info2["fingerprint"], "token": info2["token"] })).1);
+    assert!(!m.tool("host_settings", json!({ "remote_roots": [PKG] })).1);
     assert!(!m.tool("node_add", json!({ "name": "n1", "address": addr, "fingerprint": info["fingerprint"], "token": info["token"] })).1);
     // the replica's kernel and initrd must be files the node lets remote nodes use
     assert!(!on_node.tool("host_settings", json!({ "remote_roots": [PKG] })).1);
@@ -1767,7 +1777,19 @@ fn replicate_and_fail_over() {
     assert!(!err && t.contains("REPLICA-CHANGED!"), "the replica runs on the source's last bytes, agent key included: {t}");
     let (t, err) = m.tool("vm_start", json!({ "name": "rp" }));
     assert!(err && t.contains("replica"), "the old source is a replica now: {t}");
+    // replicated back, then a planned failover home: the old source runs again with the bytes written on n1
+    let (t, _) = on_node.tool("vm_exec", json!({ "name": "rp", "command": "printf REPLICA-ON-NODE! > /dev/sda; sync; head -c 16 /dev/sda" }));
+    assert!(t.contains("REPLICA-ON-NODE!"), "{t}");
+    let (t, err) = on_node.tool("vm_replicate", json!({ "name": "rp", "op": "enable", "target": "src" }));
+    assert!(!err, "{t}");
+    let (t, err) = on_node.tool("vm_replicate", json!({ "name": "rp", "op": "now" }));
+    assert!(!err && t.contains("MB sent"), "reverse sync: {t}");
     assert!(!on_node.tool("vm_stop", json!({ "name": "rp" })).1);
+    let (t, err) = on_node.tool("vm_failover", json!({ "name": "rp", "op": "planned" }));
+    assert!(!err && t.contains("failed over"), "{t}");
+    let (t, err) = m.tool("vm_exec", json!({ "name": "rp", "command": "for i in $(seq 50); do [ -b /dev/sda ] && break; sleep 0.2; done; head -c 16 /dev/sda" }));
+    assert!(!err && t.contains("REPLICA-ON-NODE!"), "back home with the node's last bytes: {t}");
+    assert!(!m.tool("vm_stop", json!({ "name": "rp" })).1);
 
     // unplanned failover on the node: the last copy that arrived starts
     assert!(!create(&mut m, "ru").1);
