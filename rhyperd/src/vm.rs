@@ -99,7 +99,7 @@ fn memory_ok(memory_mb: u32, max: u32) -> Result<(), String> {
     if !(128..=1_048_576).contains(&memory_mb) { return Err("memory_mb must be 128-1048576".into()); }
     if max == 0 { return Ok(()); }
     if max <= memory_mb || max > 1_048_576 { return Err(format!("max_memory_mb must be above memory_mb ({memory_mb}) and at most 1048576")); }
-    if memory_mb % 2 != 0 || max % 2 != 0 { return Err("with max_memory_mb, memory_mb and max_memory_mb must be even (2 MB blocks)".into()); }
+    if !memory_mb.is_multiple_of(2) || !max.is_multiple_of(2) { return Err("with max_memory_mb, memory_mb and max_memory_mb must be even (2 MB blocks)".into()); }
     Ok(())
 }
 
@@ -895,7 +895,7 @@ impl Store {
         vm.settings = settings;
         let (Some(m), Some(r)) = (memory_mb.filter(|&m| m != vm.memory_mb), vm.run.as_ref()) else { return self.save(&vm) };
         let (boot, max) = (r.boot_mb, r.max_memory_mb);
-        if !(boot..=max).contains(&m) || (m - boot) % 2 != 0 {
+        if !(boot..=max).contains(&m) || !(m - boot).is_multiple_of(2) {
             return Err(format!("{} is running: memory_mb must be an even number of MB from its boot RAM {boot} to its max_memory_mb {max}", vm.name));
         }
         // shortcut: the REPL's reply (and the guest's plugged size) is not read back; read OpenVMM's stdout if callers need it
