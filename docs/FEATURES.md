@@ -220,7 +220,7 @@ See `docs/BACKLOG.md` for 500 planned improvements, `docs/MCP.md` for every MCP 
 - **Nodes:** calls retry an unreachable node (0.5, 1, 2 s); `node_list` shows `online` and `latency_ms`.
 - **VM settings:** `smt` (auto, force, off), `vps_per_socket`, `guest_watchdog` with `on_guest_watchdog`,
   `on_guest_crash` and `crash_dump_path` (.vmrs dump), `on_guest_shutdown`, `hibernation` (UEFI or BIOS),
-  `virtio_rng`, and for UEFI `disable_frontpage` and `uefi_console`. Auto-start VMs start by `start_order`,
+  `virtio_rng`, and for UEFI `disable_frontpage`, `uefi_console` and `pxe` (network boot). Auto-start VMs start by `start_order`,
   each after `auto_start_delay_s`. `auto_stop_action` is `turn_off` or `shut_down` (through the agent, turned
   off after 30 s) when the daemon stops; save is not possible yet, as OpenVMM cannot save state to disk.
 - **VM details pane:** below the grid, for the selected rhyper VM: **Summary** (state, firmware, CPUs,

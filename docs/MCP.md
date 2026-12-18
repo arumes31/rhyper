@@ -47,6 +47,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `on_guest_shutdown` | `"reset"`, `"halt"` |  | When the guest powers off; default halt (the VM turns off) |
 | `on_guest_watchdog` | `"reset"`, `"halt"` |  | When the watchdog fires (needs guest_watchdog); default reset. halt turns the VM off |
 | `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
+| `pxe` | boolean |  | UEFI: network boot (PXE over IPv4) from the first adapter before the disks and DVDs; without mac the adapter gets a stable one |
 | `secure_boot` | boolean |  |  |
 | `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
 | `smbios_manufacturer` | string |  | SMBIOS system manufacturer (sys_vendor); empty = default |
@@ -284,6 +285,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. Give only what c
 | `on_guest_shutdown` | `"reset"`, `"halt"` |  | When the guest powers off; default halt (the VM turns off) |
 | `on_guest_watchdog` | `"reset"`, `"halt"` |  | When the watchdog fires (needs guest_watchdog); default reset. halt turns the VM off |
 | `port_forwards` | array |  | Host-to-guest forwards like tcp::2222-:22 |
+| `pxe` | boolean |  | UEFI: network boot (PXE over IPv4) from the first adapter before the disks and DVDs; without mac the adapter gets a stable one |
 | `secure_boot` | boolean |  |  |
 | `secure_boot_template` | `"windows"`, `"uefi-ca"` |  |  |
 | `smbios_manufacturer` | string |  | SMBIOS system manufacturer (sys_vendor); empty = default |

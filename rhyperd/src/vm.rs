@@ -363,6 +363,8 @@ pub struct Settings {
     pub virtio_rng: bool,
     /// UEFI: power off instead of showing the boot manager frontpage when nothing boots.
     pub disable_frontpage: bool,
+    /// UEFI: network boot (PXE over IPv4) from the first network adapter, then the disks and DVDs.
+    pub pxe: bool,
     /// UEFI console: "default", "com1", "com2" or "none".
     pub uefi_console: String,
     /// Auto-start VMs start in ascending start_order (then by name), each after its auto_start_delay_s.
@@ -387,6 +389,11 @@ pub struct Drive {
 }
 
 impl Settings {
+    /// The MAC of the first adapter: the static one, or for network boot a stable one (its NVRAM entry names it).
+    fn boot_mac(&self, name: &str) -> Option<String> {
+        if !self.mac.is_empty() { Some(self.mac.clone()) } else if self.pxe { Some(crate::pxe::mac_for(name)) } else { None }
+    }
+
     /// Whether the boot disk is mirrored on virtio-blk (`/dev/vda` in the guest): nested BIOS VMs with virtio_root.
     pub fn virtio_root_disk(&self) -> bool { self.nested_virt && self.firmware == "bios" && self.virtio_root }
 
@@ -418,6 +425,8 @@ impl Settings {
         if self.auto_start_delay_s > 3600 { return Err("auto_start_delay_s must be 0-3600".into()); }
         if self.hibernation && linux { return Err("hibernation needs UEFI or BIOS firmware".into()); }
         if (self.disable_frontpage || !self.uefi_console.is_empty()) && (linux || self.firmware == "bios") { return Err("disable_frontpage and uefi_console need UEFI firmware".into()); }
+        if self.pxe && (linux || self.firmware == "bios") { return Err("pxe needs UEFI firmware (BIOS VMs: boot_order with net)".into()); }
+        if self.pxe && self.switch.is_empty() && !self.network { return Err("pxe needs a network adapter: switch or network".into()); }
         if linux && !self.firmware.is_empty() { return Err("firmware applies to disk-booted VMs, not Linux direct boot".into()); }
         if (self.secure_boot || !self.secure_boot_template.is_empty() || self.tpm) && (linux || self.firmware == "bios") {
             return Err("Secure Boot and TPM need UEFI firmware".into());
@@ -519,6 +528,8 @@ impl Store {
     pub fn vm_dir(&self, name: &str) -> PathBuf { self.dir(name) }
     pub fn exists(&self, name: &str) -> bool { self.cfg_path(name).exists() }
     pub fn serial_log(&self, name: &str) -> PathBuf { self.dir(name).join("serial.log") }
+    /// The NVRAM file with the network boot entry (`pxe`), written at each start.
+    fn pxe_nvram(&self, name: &str) -> PathBuf { self.dir(name).join("uefi-pxe.json") }
     fn agent_initrd(&self, name: &str) -> PathBuf { self.dir(name).join("initrd.rhyper") }
     /// Builds a direct-boot agent VM's initrd from its key again (a replica arrives with the key only).
     pub(crate) fn rebuild_agent_initrd(&self, vm: &VmConfig) -> Result<(), String> {
@@ -692,11 +703,14 @@ impl Store {
                 let fw = if legacy.is_file() { legacy } else { root.join(".packages/hyperv.uefi.mscoreuefi.x64.RELEASE/MsvmX64/RELEASE_VS2022/FV/MSVM.fd") };
                 let mut uefi = format!("firmware={}", fw.display());
                 if st.disable_frontpage { uefi.push_str(",disable_frontpage"); }
+                // the network entry first; when it fails, the default boot still tries the disks and DVDs
+                if st.pxe { uefi.push_str(",default_boot_always_attempt"); }
                 if !st.uefi_console.is_empty() { uefi.push_str(&format!(",console={}", st.uefi_console)); }
                 push(&["--uefi", &uefi]);
                 if st.secure_boot { push(&["--secure-boot"]); }
                 if !st.secure_boot_template.is_empty() { push(&["--secure-boot-template", &st.secure_boot_template]); }
                 if st.tpm { push(&["--tpm"]); }
+                if st.pxe { push(&["--custom-uefi-json", &self.pxe_nvram(&vm.name).display().to_string()]); }
             }
             if !drives.is_empty() {
                 push(&["--vmbus-scsi", "id=scsi0"]);
@@ -712,14 +726,14 @@ impl Store {
         }
         if !st.switch.is_empty() {
             let sw = crate::switch::get(&st.switch)?;
-            let mac = if st.mac.is_empty() { String::new() } else { format!("mac={}:", st.mac) };
+            let mac = match st.boot_mac(&vm.name) { Some(m) => format!("mac={m}:"), None => String::new() };
             // without VMBus the NIC is virtio-net on PCI (Windows: NetKVM from virtio-win)
             if nested { push(&["--virtio-net", &format!("{mac}dio:{}", sw.id)]); }
             else { push(&["--net", &format!("{mac}dio:{}", sw.id)]); }
         }
         if st.network {
             let mut net = String::new();
-            if !st.mac.is_empty() && st.switch.is_empty() { net.push_str(&format!("mac={}:", st.mac)); }
+            if let Some(m) = st.boot_mac(&vm.name).filter(|_| st.switch.is_empty()) { net.push_str(&format!("mac={m}:")); }
             net.push_str("consomme");
             if !st.port_forwards.is_empty() {
                 net.push(':');
@@ -994,6 +1008,10 @@ impl Store {
             agent_port = Some(port);
         }
         args.extend(self.settings_args(&vm)?);
+        if vm.settings.pxe {
+            let mac = vm.settings.boot_mac(name).unwrap_or_default();
+            fs::write(self.pxe_nvram(name), crate::pxe::nvram_json(&mac)?).map_err(|e| format!("cannot write the network boot entry: {e}"))?;
+        }
         // shortcut: OpenVMM holds these open while the VM runs, so they rotate only at start; rotate live via OpenVMM if long runs fill disks.
         crate::host::rotate(&self.serial_log(name));
         crate::host::rotate(&self.dir(name).join("openvmm.log"));

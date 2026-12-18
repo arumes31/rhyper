@@ -77,6 +77,7 @@ fn settings_schema(name: &Value) -> Value {
         "hibernation": { "type": "boolean", "description": "Let the guest hibernate (UEFI or BIOS firmware)" },
         "virtio_rng": { "type": "boolean", "description": "virtio entropy device (/dev/hwrng)" },
         "disable_frontpage": { "type": "boolean", "description": "UEFI: power off instead of showing the frontpage when nothing boots" },
+        "pxe": { "type": "boolean", "description": "UEFI: network boot (PXE over IPv4) from the first adapter before the disks and DVDs; without mac the adapter gets a stable one" },
         "uefi_console": { "type": "string", "enum": ["default", "com1", "com2", "none"], "description": "UEFI console mode" },
         "start_order": { "type": "integer", "minimum": 0, "description": "Auto-start VMs start in ascending order (then by name)" },
         "auto_start_delay_s": { "type": "integer", "minimum": 0, "maximum": 3600, "description": "Seconds to wait before this VM auto-starts" },
