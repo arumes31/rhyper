@@ -54,8 +54,13 @@ git -C $NestedOpenVmm apply --reverse --check $patch 2>$null
 $notApplied = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($notApplied) {
-  # an earlier version of the patch (or other changes) on this commit: to a stash, not away, then the current patch
-  if (git -C $NestedOpenVmm status --porcelain) {
+  # it does not apply over an earlier version of the patch on this commit: that goes to a stash (not away), then the
+  # current patch. Changes it does not collide with stay
+  $ErrorActionPreference = 'Continue'
+  git -C $NestedOpenVmm apply --check $patch 2>$null
+  $collides = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  if ($collides -and (git -C $NestedOpenVmm status --porcelain)) {
     Invoke-Step 'stash the older patch in openvmm-nested' { git -C $NestedOpenVmm stash push --include-untracked --quiet -m "rhyper install.ps1: before a newer openvmm-nested.patch" }
   }
   Invoke-Step 'apply openvmm-nested.patch' { git -C $NestedOpenVmm apply $patch }
