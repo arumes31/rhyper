@@ -1,11 +1,11 @@
-import sys, os
+import sys, os, re
 out = sys.argv[1]
 os.makedirs(out, exist_ok=True)
 SANS = "'Segoe UI Variable','Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif"
 MONO = "ui-monospace,'Cascadia Mono',Consolas,Menlo,monospace"
 T = {
- 'light': dict(bg1='#FFFFFF', bg2='#E6F0FA', bg3='#F7F9FB', fg='#1B2430', mut='#6B7685', acc='#2F3B4A', acc2='#0B559E', blob1='#7DB2EC', blob2='#2F3B4A', blob3='#5CC4F0', grid='#1B2430', card='#FFFFFF', ln='#E1E6ED', ba=.35),
- 'dark':  dict(bg1='#12171E', bg2='#1A212B', bg3='#0E1319', fg='#DDE3EA', mut='#8A96A6', acc='#7DB2EC', acc2='#7DB2EC', blob1='#1E3A5C', blob2='#24476F', blob3='#0B559E', grid='#DDE3EA', card='#1A212B', ln='#2A3340', ba=.55),
+ 'light': dict(bg1='#FFFFFF', bg2='#FAE8EB', bg3='#F7F9FB', fg='#1B2430', mut='#6B7685', acc='#A3142D', acc2='#A3142D', blob1='#E8909C', blob2='#5A1F29', blob3='#F0A3AE', logo='#A3142D', grid='#1B2430', card='#FFFFFF', ln='#E1E6ED', ba=.35),
+ 'dark':  dict(bg1='#12171E', bg2='#1A212B', bg3='#0E1319', fg='#DDE3EA', mut='#8A96A6', acc='#E36577', acc2='#E36577', blob1='#5C1E28', blob2='#6F2433', blob3='#9E0B26', logo='#E0485C', grid='#DDE3EA', card='#1A212B', ln='#2A3340', ba=.55),
 }
 RM = "@media (prefers-reduced-motion:reduce){*{animation:none!important}}"
 def grid(c, op):
@@ -20,14 +20,11 @@ def bg(t, w, h):
 BGCSS = (".sh{animation:sh 8s ease-in-out infinite alternate}@keyframes sh{from{transform:translate(0,0)}to{transform:translate(-25%,-20%)}}"
          ".b1{animation:bm 8s ease-in-out infinite alternate}.b2{animation:bm 8s ease-in-out -3s infinite alternate-reverse}.b3{animation:bm 8s ease-in-out -5s infinite alternate}"
          "@keyframes bm{from{transform:translate(0,0)}to{transform:translate(40px,-24px)}}")
-# logo mark: a stacked "VM" box (rounded square with two slots), drawn then filled
+# logo mark: the dragon knot from ui/src/logo.svg (viewBox 1000), faded in
+LOGO = re.search(r' d="([^"]+)"', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../ui/src/logo.svg"), encoding="utf-8").read()).group(1)
 def mark(t, x, y, s):
-    return (f'<g transform="translate({x} {y}) scale({s})"><rect class="mk" x="4" y="4" width="92" height="92" rx="20" fill="{t["acc"]}" stroke="{t["acc"]}" stroke-width="6" pathLength="1"/>'
-            f'<path class="mk2" d="M26 34h48M26 50h48M26 66h30" stroke="{t["bg1"]}" stroke-width="8" stroke-linecap="round" fill="none" pathLength="1"/>'
-            f'<circle class="mk2" cx="72" cy="66" r="5" fill="{t["bg1"]}"/></g>')
-MARKCSS = (".mk{stroke-dasharray:1;animation:draw 1.2s ease-out backwards,fill .5s 1.1s backwards}"
-           "@keyframes draw{from{stroke-dashoffset:1;fill-opacity:0}to{stroke-dashoffset:0;fill-opacity:0}}@keyframes fill{from{fill-opacity:0}}"
-           ".mk2{animation:fade .5s 1.4s backwards}@keyframes fade{from{opacity:0}}")
+    return f'<g transform="translate({x} {y}) scale({s / 10})"><path class="mk" fill="{t["logo"]}" fill-rule="evenodd" d="{LOGO}"/></g>'
+MARKCSS = ".mk{animation:fade 1s .1s backwards}@keyframes fade{from{opacity:0}}"
 def svg(w, h, css, body, defs, label):
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="{label}">'
             f'<style>{css}{RM}</style><defs>{defs}</defs>{body}</svg>\n')

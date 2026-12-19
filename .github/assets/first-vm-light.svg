@@ -5,11 +5,11 @@
 .pulse{animation:pulse 8s ease-in-out infinite}
 @media (prefers-reduced-motion: reduce){*{animation:none!important}}
 </style>
-<rect width="1280" height="320" rx="26" fill="#eaf4fd"/>
-<g font-family="system-ui, -apple-system, Segoe UI, sans-serif" fill="#0f2944">
+<rect width="1280" height="320" rx="26" fill="#fae8eb"/>
+<g font-family="system-ui, -apple-system, Segoe UI, sans-serif" fill="#1b2430">
 <text x="44" y="61" font-size="35" font-weight="700">A first VM in rhyper</text>
-<g><rect x="44" y="91" width="365" height="185" rx="17" fill="#f8fbff"/><text x="70" y="142" font-size="30" font-weight="700">1. New VM</text><text x="70" y="189" font-size="23">Name the machine, size its disk,</text><text x="70" y="224" font-size="23">and attach installation media.</text></g>
-<g><rect x="457" y="91" width="365" height="185" rx="17" fill="#f8fbff"/><text x="483" y="142" font-size="30" font-weight="700">2. Start</text><text x="483" y="189" font-size="23">rhyperd starts the guest on</text><text x="483" y="224" font-size="23">OpenVMM over WHP.</text></g>
-<g><rect x="870" y="91" width="365" height="185" rx="17" fill="#f8fbff"/><text x="896" y="142" font-size="30" font-weight="700">3. Console</text><text x="896" y="189" font-size="23">Follow the guest boot and</text><text x="896" y="224" font-size="23">complete the installation.</text></g>
-</g><path class="pulse" d="M420 180h23m-9-8l9 8-9 8m401-8h23m-9-8l9 8-9 8" fill="none" stroke="#2866a0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<g><rect x="44" y="91" width="365" height="185" rx="17" fill="#fffafb"/><text x="70" y="142" font-size="30" font-weight="700">1. New VM</text><text x="70" y="189" font-size="23">Name the machine, size its disk,</text><text x="70" y="224" font-size="23">and attach installation media.</text></g>
+<g><rect x="457" y="91" width="365" height="185" rx="17" fill="#fffafb"/><text x="483" y="142" font-size="30" font-weight="700">2. Start</text><text x="483" y="189" font-size="23">rhyperd starts the guest on</text><text x="483" y="224" font-size="23">OpenVMM over WHP.</text></g>
+<g><rect x="870" y="91" width="365" height="185" rx="17" fill="#fffafb"/><text x="896" y="142" font-size="30" font-weight="700">3. Console</text><text x="896" y="189" font-size="23">Follow the guest boot and</text><text x="896" y="224" font-size="23">complete the installation.</text></g>
+</g><path class="pulse" d="M420 180h23m-9-8l9 8-9 8m401-8h23m-9-8l9 8-9 8" fill="none" stroke="#a3142d" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

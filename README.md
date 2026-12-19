@@ -214,12 +214,12 @@ and the [Code of Conduct](CODE_OF_CONDUCT.md). Looking for a start? Try a
 Apache License 2.0, see [LICENSE](LICENSE). Bundled noVNC (MPL-2.0, BSD) and xterm.js (MIT) keep their own
 licenses in `ui/src/vendor`.
 
-[license-badge]: https://img.shields.io/github/license/arumes31/rhyper?style=flat-square&labelColor=black
+[license-badge]: https://img.shields.io/github/license/arumes31/rhyper?style=flat-square&labelColor=black&color=A3142D
 [license]: LICENSE
-[stars-badge]: https://img.shields.io/github/stars/arumes31/rhyper?style=flat-square&labelColor=black
+[stars-badge]: https://img.shields.io/github/stars/arumes31/rhyper?style=flat-square&labelColor=black&color=A3142D
 [stars]: https://github.com/arumes31/rhyper/stargazers
-[commit-badge]: https://img.shields.io/github/last-commit/arumes31/rhyper?style=flat-square&labelColor=black
+[commit-badge]: https://img.shields.io/github/last-commit/arumes31/rhyper?style=flat-square&labelColor=black&color=A3142D
 [commits]: https://github.com/arumes31/rhyper/commits
-[lang-badge]: https://img.shields.io/github/languages/top/arumes31/rhyper?style=flat-square&labelColor=black
-[platform-badge]: https://img.shields.io/badge/platform-Windows%2011-0B559E?style=flat-square&labelColor=black
+[lang-badge]: https://img.shields.io/github/languages/top/arumes31/rhyper?style=flat-square&labelColor=black&color=A3142D
+[platform-badge]: https://img.shields.io/badge/platform-Windows%2011-A3142D?style=flat-square&labelColor=black
 [repo]: https://github.com/arumes31/rhyper

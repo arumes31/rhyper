@@ -39,6 +39,7 @@ the existing install in `C:\Program Files\rhyper`:
   Microsoft firmware is never committed: it is picked up from `.packages` at build time only. The bundled copies get
   rhyper's boot logo and name in place of Project Mu's (`scripts/firmware-logo.ps1`; the bitmaps beside it are
   rendered from `ui/src/logo.svg` at 200x200, 24-bit, and 50x50, 8-bit on `#e6e6e6`, and must keep those sizes).
+  `python scripts/logo-assets.py` renders them and the app icons (`icon.png`, `icon.ico`, `tray.png`) from that logo.
   Dev runs from the OpenVMM tree boot the original firmware.
 - **Paths**: the env overrides first (`RHYPERD_EXE`, `RHYPER_OPENVMM`, `RHYPER_AGENT`), then beside the running exe
   (`rhyperd.exe`, `openvmm.exe`, `rhyper-agent`; UEFI firmware in `.packages\...` beside `openvmm.exe`), then the
