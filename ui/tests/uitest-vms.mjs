@@ -129,7 +129,7 @@ check("selection cleared after delete", await js(`selected === null`));
   await until(async () => (await cell(D, 1)) === "Running", 30000);
   await js(`document.querySelector('[data-det=net]').click()`); // no guest-info call while the power checks run
   await js(`${row(D)}.click()`);
-  check("running VM with agent: Shut down on, Checkpoint off", !(await btn("shutdown")) && (await btn("checkpoint")));
+  check("running VM with agent: Shut down and Checkpoint on (live checkpoints)", !(await btn("shutdown")) && !(await btn("checkpoint")));
   await js(`document.querySelector('.rb[data-act=pause]').click()`);
   check("Pause: state Paused; Resume on, Pause and Shut down off", await until(async () => (await cell(D, 1)) === "Paused", 15000) && !(await btn("resume")) && (await btn("pause")) && (await btn("shutdown")));
   await js(`document.querySelector('#ctxmenu [data-act=resume]').click()`);
