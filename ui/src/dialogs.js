@@ -114,7 +114,7 @@
           <section data-sec="memory" data-title="Memory">
             ${fld("Memory (MB)", `<input name="memory_mb" type="number" min="128" step="2" required>`)}
             ${fld("Maximum memory (MB)", `<input name="max_memory_mb" type="number" min="0" step="2" placeholder="off">`)}
-            <p class="rx-hint full">With a maximum, memory can be raised while the VM runs, up to it (hot-add). The host reserves the whole maximum at start. The guest needs a virtio-mem driver: Linux 5.8 or later. Windows guests do not grow yet. Not with nested virtualization.</p>
+            <p class="rx-hint full">With a maximum, memory can be raised while the VM runs, up to it (hot-add). The host reserves the whole maximum at start. The guest needs a virtio-mem driver: Linux 5.8 or later, Windows the virtio-win viomem driver. Not with nested virtualization.</p>
           </section>
           <section data-sec="processor" data-title="Processor">
             ${fld("Processors", `<input name="cpus" type="number" min="1" max="64" required>`)}

@@ -36,7 +36,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `initrd` | string |  |  |
 | `kernel` | string |  |  |
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
-| `max_memory_mb` | integer |  | Memory hot-add: memory_mb may then grow up to this (MB) while the VM runs (vm_configure memory_mb; even MB values). 0: off. The host commits the whole maximum at start; the guest needs a virtio-mem driver (Linux 5.8+); Windows guests do not grow yet (virtio-win viomem loads but plugs nothing). Not with nested_virt |
+| `max_memory_mb` | integer |  | Memory hot-add: memory_mb may then grow up to this (MB) while the VM runs (vm_configure memory_mb; even MB values). 0: off. The host commits the whole maximum at start; the guest needs a virtio-mem driver (Linux 5.8+, Windows: virtio-win viomem; Windows shrinks only partly). Not with nested_virt |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows Server 2022 Setup did not get past its boot logo without VMBus in tests. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch) |
@@ -275,7 +275,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. A running VM cha
 | `guest_watchdog` | boolean |  | Guest watchdog device (ACPI WDAT) |
 | `hibernation` | boolean |  | Let the guest hibernate (UEFI or BIOS firmware) |
 | `mac` | string |  | Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic |
-| `max_memory_mb` | integer |  | Memory hot-add: memory_mb may then grow up to this (MB) while the VM runs (vm_configure memory_mb; even MB values). 0: off. The host commits the whole maximum at start; the guest needs a virtio-mem driver (Linux 5.8+); Windows guests do not grow yet (virtio-win viomem loads but plugs nothing). Not with nested_virt |
+| `max_memory_mb` | integer |  | Memory hot-add: memory_mb may then grow up to this (MB) while the VM runs (vm_configure memory_mb; even MB values). 0: off. The host commits the whole maximum at start; the guest needs a virtio-mem driver (Linux 5.8+, Windows: virtio-win viomem; Windows shrinks only partly). Not with nested_virt |
 | `memory_mb` | integer |  |  |
 | `name` | string | yes | VM name: letters, digits, '-' or '_' |
 | `nested_virt` | boolean |  | Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows Server 2022 Setup did not get past its boot logo without VMBus in tests. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch) |
