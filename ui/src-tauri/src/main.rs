@@ -477,7 +477,7 @@ async fn wsl_shutdown() -> Result<(), String> {
     blocking(|| wsl_tool(serde_json::json!({ "action": "shutdown" }))).await
 }
 
-/// Tray icon (logo #547): left click shows the window; menu with Show and Quit.
+/// Tray icon (the dragon knot logo): left click shows the window; menu with Show and Quit.
 fn tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};

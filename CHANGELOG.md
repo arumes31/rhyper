@@ -8,6 +8,8 @@ grouped by date from `git log`, newest first.
 
 ### Changed
 
+- New logo, a red knot of three dragons: app, installer and tray icons, the firmware boot logo, and the README
+  graphics, whose accents turn red (the app's own colors stay gray).
 - UEFI VMs boot with the rhyper logo instead of Project Mu's light bulb, and the firmware's own screens (Boot
   Summary, settings) say rhyper: the installer patches its copy of the firmware.
 
