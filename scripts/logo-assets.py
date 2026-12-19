@@ -70,10 +70,6 @@ def on(bg, img):
     return out
 
 
-def bmp_header(p):
-    return Path(p).read_bytes()[:30]  # BM, size, offset, width, height, bpp: what firmware-logo.ps1 compares
-
-
 def rasters():
     ui = ROOT / "ui"
     render(256).save(ui / "src/icon.png")
@@ -81,17 +77,19 @@ def rasters():
     sizes = [16, 24, 32, 48, 64, 128, 256]
     render(256).save(ui / "src-tauri/icons/icon.ico", sizes=[(s, s) for s in sizes],
                      append_images=[render(s) for s in sizes[:-1]])
-    fw = ROOT / "scripts/firmware-logo.bmp"
-    old = bmp_header(fw)
-    on((0, 0, 0), render(200)).save(fw)
-    fw50 = ROOT / "scripts/firmware-logo-50.bmp"
-    old50 = bmp_header(fw50)
+    import io
+    big = on((0, 0, 0), render(200))
     small = on((0xE6, 0xE6, 0xE6), render(50)).quantize(256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
     pal = small.getpalette()[:768]
     small.putpalette(pal + [0] * (768 - len(pal)))  # a full 256-entry palette keeps the header's size and offset
-    small.save(fw50, bits=8)
-    for p, h in [(fw, old), (fw50, old50)]:
-        assert bmp_header(p) == h, f"{p}: header changed, firmware-logo.ps1 would no longer find the old bitmap"
+    out = {}
+    for name, img, kw in [("firmware-logo.bmp", big, {}), ("firmware-logo-50.bmp", small, {"bits": 8})]:
+        buf = io.BytesIO(); img.save(buf, "BMP", **kw)
+        path = ROOT / "scripts" / name
+        assert buf.getvalue()[:30] == path.read_bytes()[:30], f"{path}: header changed, firmware-logo.ps1 would no longer find the old bitmap"
+        out[path] = buf.getvalue()
+    for path, data in out.items():  # both checked before either is written: the firmware never gets a mixed pair
+        path.write_bytes(data)
     print("rasters written")
 
 
