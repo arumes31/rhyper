@@ -50,7 +50,7 @@ fn settings_schema(name: &Value) -> Value {
     json!({
         "name": name,
         "cpus": { "type": "integer", "minimum": 1, "maximum": 64 }, "memory_mb": { "type": "integer", "minimum": 128 },
-        "max_memory_mb": { "type": "integer", "description": "Memory hot-add: memory_mb may then grow up to this (MB) while the VM runs (vm_configure memory_mb; even MB values). 0: off. The host commits the whole maximum at start; the guest needs a virtio-mem driver (Linux 5.8+); Windows guests do not grow yet (virtio-win viomem loads but plugs nothing). Not with nested_virt" },
+        "max_memory_mb": { "type": "integer", "description": "Memory hot-add: memory_mb may then grow up to this (MB) while the VM runs (vm_configure memory_mb; even MB values). 0: off. The host commits the whole maximum at start; the guest needs a virtio-mem driver (Linux 5.8+, Windows: virtio-win viomem; Windows shrinks only partly). Not with nested_virt" },
         "firmware": { "type": "string", "enum": ["uefi", "bios"], "description": "uefi = Generation 2, bios = Generation 1 (disk-booted VMs)" },
         "secure_boot": b, "secure_boot_template": { "type": "string", "enum": ["windows", "uefi-ca"] }, "tpm": b,
         "nested_virt": { "type": "boolean", "description": "Expose virtualization extensions to the guest (KVM, so Docker and nested VMs in Linux). OpenVMM on WHP has no VMBus then, so the VM needs firmware bios: IDE disks and DVDs, VGA display on VNC with virtio-input keyboard and tablet, virtio-net NIC; Linux guests also get the boot disk on virtio-blk. Linux only: Windows Server 2022 Setup did not get past its boot logo without VMBus in tests. Needs rhyper's OpenVMM patch (scripts/openvmm-nested.patch)" },

@@ -237,7 +237,7 @@ index 62c599f..f1c02c9 100644
      }
  
 diff --git a/vm/devices/virtio/virtio/src/transport/pci.rs b/vm/devices/virtio/virtio/src/transport/pci.rs
-index f9d7492..b33218a 100644
+index f9d7492..e9a475c 100644
 --- a/vm/devices/virtio/virtio/src/transport/pci.rs
 +++ b/vm/devices/virtio/virtio/src/transport/pci.rs
 @@ -134,6 +134,10 @@ fn virtio_class_code(device_id: VirtioDeviceType) -> (ClassCode, Subclass) {
@@ -251,7 +251,46 @@ index f9d7492..b33218a 100644
          // These device types have no well-established class code; report a
          // generic base system peripheral.
          VirtioDeviceType::RNG
-@@ -372,10 +376,20 @@ pub fn new(
+@@ -168,6 +172,11 @@ struct PciTransport {
+     #[inspect(skip)]
+     queue_interrupts: Vec<MsixInterrupt>,
+     msix_config_vector: u16,
++    /// rhyper: virtio-win's viomem up to 0.1.302 sets no MSI-X config vector and only takes an interrupt when
++    /// the ISR status is non-zero (fixed upstream in 227473a8, not released yet). For virtio-mem under MSI-X,
++    /// set the ISR status for queue interrupts too and signal config changes on queue 0's vector when the
++    /// driver set no config vector. Drivers that set a config vector (Linux, newer viomem) see no change.
++    legacy_isr_quirk: bool,
+     #[inspect(hex)]
+     shared_memory_size: u64,
+     /// Shared window state for the `VIRTIO_PCI_CAP_PCI_CFG` capability.
+@@ -202,6 +211,14 @@ impl TransportOps for PciTransport {
+     fn create_queue_interrupt(&mut self, idx: usize, msix_vector: u16) -> Interrupt {
+         self.set_queue_msix_vector(idx, msix_vector);
+         match &self.interrupt_kind {
++            InterruptKind::Msix(_) if self.legacy_isr_quirk => {
++                let interrupt_status = self.interrupt_status.clone();
++                let interrupt = self.queue_interrupts[idx].interrupt();
++                Interrupt::from_fn(move || {
++                    *interrupt_status.lock() |= 1;
++                    interrupt.deliver();
++                })
++            }
+             InterruptKind::Msix(_) => self.queue_interrupts[idx].interrupt(),
+             InterruptKind::IntX(line) => {
+                 let interrupt_status = self.interrupt_status.clone();
+@@ -222,6 +239,11 @@ fn signal_config_change(&mut self) {
+             {
+                 interrupt.deliver();
+             }
++            InterruptKind::Msix(_) if self.legacy_isr_quirk => {
++                if let Some(interrupt) = self.queue_interrupts.first() {
++                    interrupt.interrupt().deliver();
++                }
++            }
+             InterruptKind::Msix(_) => (),
+             InterruptKind::IntX(line) => line.set_level(true),
+         }
+@@ -372,10 +394,20 @@ pub fn new(
              )));
          }
  
@@ -276,6 +315,14 @@ index f9d7492..b33218a 100644
  
          let msix: Option<MsixEmulator> = if let PciInterruptModel::Msix(msi_target) =
              interrupt_model
+@@ -473,6 +505,7 @@ pub fn new(
+                 interrupt_status: Arc::new(Mutex::new(0)),
+                 queue_interrupts,
+                 msix_config_vector: VIRTIO_MSI_NO_VECTOR,
++                legacy_isr_quirk: traits.device_id == VirtioDeviceType::MEM,
+                 shared_memory_size,
+                 pci_cfg_access,
+                 pci_cfg_data_offset,
 diff --git a/vm/devices/virtio/virtio_input/Cargo.toml b/vm/devices/virtio/virtio_input/Cargo.toml
 new file mode 100644
 index 0000000..0ded063
@@ -977,3 +1024,88 @@ diff --git a/openvmm/openvmm_core/src/worker/vm_loaders/uefi.rs b/openvmm/openvm
          .with_vmbus_disabled(!settings.vmbus)
          .with_pci_resources_pre_assigned(true)
          .with_force_dma_bounce_enabled(settings.force_dma_bounce)
+diff --git a/vm/devices/virtio/virtio/src/tests.rs b/vm/devices/virtio/virtio/src/tests.rs
+index 7f4338c..0eb6062 100644
+--- a/vm/devices/virtio/virtio/src/tests.rs
++++ b/vm/devices/virtio/virtio/src/tests.rs
+@@ -1658,6 +1658,24 @@ fn new_with_register_length(
+         test_mem: &Arc<VirtioTestMemoryAccess>,
+         queue_work: Option<TestDeviceQueueWorkFn>,
+         device_register_length: u32,
++    ) -> Self {
++        Self::new_with_device_id(
++            driver,
++            num_queues,
++            test_mem,
++            queue_work,
++            device_register_length,
++            VirtioDeviceType::CONSOLE,
++        )
++    }
++
++    fn new_with_device_id(
++        driver: &DefaultDriver,
++        num_queues: u16,
++        test_mem: &Arc<VirtioTestMemoryAccess>,
++        queue_work: Option<TestDeviceQueueWorkFn>,
++        device_register_length: u32,
++        device_id: VirtioDeviceType,
+     ) -> Self {
+         let doorbell_registration: Arc<dyn DoorbellRegistration> = test_mem.clone();
+         let mem = GuestMemory::new("test", test_mem.clone());
+@@ -1669,7 +1687,7 @@ fn new_with_register_length(
+             &driver_source,
+             control.clone(),
+             DeviceTraits {
+-                device_id: VirtioDeviceType::CONSOLE,
++                device_id,
+                 device_features: VirtioDeviceFeatures::new()
+                     .with_bank(0, 2 | VIRTIO_F_RING_INDIRECT_DESC | VIRTIO_F_RING_EVENT_IDX)
+                     .with_bank(1, VIRTIO_F_RING_PACKED),
+@@ -4323,6 +4341,46 @@ async fn pci_live_queue_msix_mapping(driver: DefaultDriver) {
+     dev.pci_device.stop().await;
+ }
+ 
++// rhyper: virtio-win's viomem up to 0.1.302 sets no config vector and reads the ISR status on every interrupt
++#[async_test]
++async fn pci_virtio_mem_msix_without_config_vector(driver: DefaultDriver) {
++    const COMMON: u64 = 0x10000000000;
++    const ISR: u64 = COMMON + 60;
++
++    let test_mem = VirtioTestMemoryAccess::new();
++    let mut guest = VirtioTestGuest::new_split(&driver, &test_mem, 1, 4, true);
++    let (send, mut completed) = mesh::channel();
++    let mut dev = VirtioPciTestDevice::new_with_device_id(
++        &driver,
++        1,
++        &test_mem,
++        Some(Arc::new(move |_, queue, work| {
++            queue.complete(work, 123);
++            send.send(());
++        })),
++        12,
++        VirtioDeviceType::MEM,
++    );
++    guest
++        .setup_pci_device(&mut dev, guest.queue_features())
++        .await;
++    dev.pci_device
++        .mmio_write(COMMON + 16, &0xffffu16.to_le_bytes())
++        .unwrap();
++
++    // a queue interrupt also sets the ISR status
++    complete_pci_msix_request(&mut guest, &mut dev, &mut completed).await;
++    assert_eq!(dev.test_intc.get_next_interrupt(), Some((1, 0)));
++    assert_eq!(dev.read_u32(ISR) & 1, 1);
++
++    // a config change arrives on queue 0's vector
++    dev.config.control.notify_config();
++    yield_and_poll_device(&mut dev.pci_device).await;
++    assert_eq!(dev.test_intc.get_next_interrupt(), Some((1, 0)));
++    assert_eq!(dev.read_u32(ISR) & 2, 2);
++    dev.pci_device.stop().await;
++}
++
+ async fn verify_pci_queue_msix_lifecycle(driver: DefaultDriver, vector: u16) {
+     use vmcore::save_restore::AsyncSaveRestore;
+ 

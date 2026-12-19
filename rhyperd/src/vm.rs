@@ -391,8 +391,7 @@ pub struct Settings {
     /// When the daemon stops: "turn_off" (default) or "shut_down" (through the guest agent, then turn off).
     pub auto_stop_action: String,
     /// Memory hot-add: memory_mb may grow up to this (MB) while the VM runs; 0: off. The host commits it all at
-    /// start, and the guest needs a virtio-mem driver (Linux 5.8+; Windows 11 with virtio-win's viomem loads it but does
-    /// not grow).
+    /// start, and the guest needs a virtio-mem driver (Linux 5.8+, Windows: virtio-win's viomem).
     pub max_memory_mb: u32,
     /// Free labels for grouping and filtering in the UI, e.g. "prod", "web".
     pub tags: Vec<String>,

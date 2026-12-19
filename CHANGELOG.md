@@ -29,7 +29,9 @@ grouped by date from `git log`, newest first.
 
 - Memory hot-add: `max_memory_mb` (vm_create, vm_configure, Settings → Memory) lets `memory_mb` grow and shrink
   while the VM runs, through a virtio-mem device. The host commits the whole maximum at start; the guest needs a
-  virtio-mem driver (Linux 5.8+). Windows guests do not grow yet: virtio-win's viomem driver loads, but Windows 11 keeps its boot memory. Not with `nested_virt`.
+  virtio-mem driver: Linux 5.8+, or Windows with virtio-win's viomem (0.1.302 tested on Windows 11; the OpenVMM patch
+  works around its missing MSI-X support; a Windows VM that kept running through the upgrade grows after a stop and start).
+  Windows gives memory back only partly when it shrinks. Not with `nested_virt`.
 - OpenVMM moves to commit 79a7c94 (virtio-mem); `scripts/openvmm-nested.patch` is rebased onto it and lets
   dynamic RAM run on Windows hosts, and `scripts/install.ps1` moves an older `openvmm-nested` tree to it.
 - Databases in VMs: `vm_database` (install, detect, access, service, databases, users, grants, backups, import
