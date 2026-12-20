@@ -96,7 +96,7 @@ index bda4f11..901c09f 100644
                          .on_pci_bus(bus)
                          .try_add(|services| {
 diff --git a/openvmm/openvmm_entry/src/cli_args.rs b/openvmm/openvmm_entry/src/cli_args.rs
-index 81ca79e..5cda655 100644
+index 81ca79e..2db0c3f 100644
 --- a/openvmm/openvmm_entry/src/cli_args.rs
 +++ b/openvmm/openvmm_entry/src/cli_args.rs
 @@ -398,7 +398,6 @@ pub struct Options {
@@ -107,10 +107,15 @@ index 81ca79e..5cda655 100644
          ],
      )]
      pub no_vmbus: bool,
-@@ -872,6 +871,11 @@ pub struct Options {
+@@ -872,6 +871,16 @@ pub struct Options {
      #[clap(long)]
      pub virtio_rng: bool,
  
++    /// rhyper: the only resolution the synthetic video device offers the guest (WIDTHxHEIGHT, at most 8 MiB at
++    /// 32 bpp); the UEFI firmware's own screens stay 1024x768
++    #[clap(long, value_name = "WIDTHxHEIGHT", value_parser = parse_video_resolution)]
++    pub video_resolution: Option<(u16, u16)>,
++
 +    /// add virtio-input keyboard and tablet devices fed by the VNC server,
 +    /// for guests without VMBus synthetic input (bus: auto | mmio | pci | vpci; not pcie: it adds two devices)
 +    #[clap(long, value_name = "BUS", num_args = 0..=1, default_missing_value = "auto")]
@@ -119,11 +124,36 @@ index 81ca79e..5cda655 100644
      /// add a virtio-rng device under the selected bus (auto | mmio | pci | pcie:port | vpci)
      #[clap(long, value_name = "BUS", default_value = "auto")]
      pub virtio_rng_bus: VirtioBusCli,
+@@ -1798,6 +1807,16 @@ pub enum GuestPowerAction {
+     Exit(u8),
+ }
+ 
++/// rhyper: parse `WIDTHxHEIGHT` for --video-resolution; the mode must fit the 8 MiB framebuffer at 32 bpp.
++fn parse_video_resolution(s: &str) -> Result<(u16, u16), String> {
++    let (w, h) = s.split_once('x').ok_or("expected WIDTHxHEIGHT, e.g. 1920x1080")?;
++    let (w, h): (u16, u16) = (w.parse().map_err(|_| "bad width")?, h.parse().map_err(|_| "bad height")?);
++    if w < 640 || h < 480 || w as usize * h as usize * 4 > 8 << 20 {
++        return Err("resolution must be at least 640x480 and fit 8 MiB at 32 bpp (up to 1920x1080)".into());
++    }
++    Ok((w, h))
++}
++
+ /// Parse a [`GuestPowerAction`] from `reset`, `halt`, `exit`, or `exit:<code>`.
+ /// A bare `exit` exits with status 0; `exit:<code>` exits with `<code>` (0-255).
+ fn parse_guest_power_action(s: &str) -> Result<GuestPowerAction, String> {
 diff --git a/openvmm/openvmm_entry/src/lib.rs b/openvmm/openvmm_entry/src/lib.rs
-index 5ef9be8..15d2e91 100644
+index 5ef9be8..81f4880 100644
 --- a/openvmm/openvmm_entry/src/lib.rs
 +++ b/openvmm/openvmm_entry/src/lib.rs
-@@ -1927,7 +1927,8 @@ async fn vm_config_from_command_line(
+@@ -1800,6 +1800,7 @@ async fn vm_config_from_command_line(
+                 SynthVideoHandle {
+                     framebuffer: SharedFramebufferHandle.into_resource(),
+                     dirt_send: Some(dirt_send),
++                    resolution: opt.video_resolution,
+                 }
+                 .into_resource(),
+             ),
+@@ -1927,7 +1928,8 @@ async fn vm_config_from_command_line(
              VirtioBusCli::Auto => {
                  // Use VPCI when possible (currently only on Windows and macOS due
                  // to KVM backend limitations).
@@ -133,7 +163,7 @@ index 5ef9be8..15d2e91 100644
                      vpci_devices.push(VpciDeviceConfig {
                          vtl: DeviceVtl::Vtl0,
                          instance_id: Guid::new_random(),
-@@ -2051,6 +2052,24 @@ async fn vm_config_from_command_line(
+@@ -2051,6 +2053,24 @@ async fn vm_config_from_command_line(
          }
      }
  
@@ -1109,3 +1139,229 @@ index 7f4338c..0eb6062 100644
  async fn verify_pci_queue_msix_lifecycle(driver: DefaultDriver, vector: u16) {
      use vmcore::save_restore::AsyncSaveRestore;
  
+diff --git a/openhcl/underhill_core/src/worker.rs b/openhcl/underhill_core/src/worker.rs
+index 670396f..828e6f7 100644
+--- a/openhcl/underhill_core/src/worker.rs
++++ b/openhcl/underhill_core/src/worker.rs
+@@ -3836,6 +3836,7 @@ async fn new_underhill_vm(
+             uidevices_resources::SynthVideoHandle {
+                 framebuffer: video_core::SharedFramebufferHandle.into_resource(),
+                 dirt_send: remote_console_cfg.dirt_send,
++                resolution: None,
+             }
+             .into_resource(),
+         );
+diff --git a/petri/src/vm/openvmm/construct.rs b/petri/src/vm/openvmm/construct.rs
+index 99cacdc..95a9812 100644
+--- a/petri/src/vm/openvmm/construct.rs
++++ b/petri/src/vm/openvmm/construct.rs
+@@ -1316,6 +1316,7 @@ fn config_video(
+                     SynthVideoHandle {
+                         framebuffer: SharedFramebufferHandle.into_resource(),
+                         dirt_send: None,
++                        resolution: None,
+                     }
+                     .into_resource(),
+                 ))
+diff --git a/vm/devices/uidevices/src/resolver.rs b/vm/devices/uidevices/src/resolver.rs
+index f5b5ed6..ab4fa43 100644
+--- a/vm/devices/uidevices/src/resolver.rs
++++ b/vm/devices/uidevices/src/resolver.rs
+@@ -58,7 +58,7 @@ async fn resolve(
+             .map_err(VideoError::Framebuffer)?;
+         let device = SimpleDeviceWrapper::new(
+             input.driver_source.simple(),
+-            Video::new(framebuffer.0, resource.dirt_send).map_err(VideoError::Video)?,
++            Video::new(framebuffer.0, resource.dirt_send, resource.resolution).map_err(VideoError::Video)?,
+         );
+         Ok(device.into())
+     }
+diff --git a/vm/devices/uidevices/src/video/mod.rs b/vm/devices/uidevices/src/video/mod.rs
+index 7ae9d00..0687528 100644
+--- a/vm/devices/uidevices/src/video/mod.rs
++++ b/vm/devices/uidevices/src/video/mod.rs
+@@ -163,6 +163,8 @@ pub struct Video {
+     control: Box<dyn FramebufferControl>,
+     /// Channel to forward dirty rectangles from the guest to the VNC worker.
+     dirt_send: Option<mesh::Sender<Vec<DirtyRect>>>,
++    /// rhyper: the only resolution offered to the guest; `None`: the default list.
++    resolution: Option<(u16, u16)>,
+ }
+ 
+ impl Video {
+@@ -170,8 +172,9 @@ impl Video {
+     pub fn new(
+         control: Box<dyn FramebufferControl>,
+         dirt_send: Option<mesh::Sender<Vec<DirtyRect>>>,
++        resolution: Option<(u16, u16)>,
+     ) -> anyhow::Result<Self> {
+-        Ok(Self { control, dirt_send })
++        Ok(Self { control, dirt_send, resolution })
+     }
+ }
+ 
+@@ -353,7 +356,7 @@ async fn run(
+         let check = stop.check_handle()?;
+         stop.until_stopped(async {
+             match channel
+-                .process(&mut self.control, &self.dirt_send, &check)
++                .process(&mut self.control, &self.dirt_send, self.resolution, &check)
+                 .await
+             {
+                 Ok(()) => {}
+@@ -422,6 +425,7 @@ async fn process(
+         &mut self,
+         framebuffer: &mut Box<dyn FramebufferControl>,
+         dirt_send: &Option<mesh::Sender<Vec<DirtyRect>>>,
++        resolution: Option<(u16, u16)>,
+         check: &task_control::StopCheck<'_>,
+     ) -> Result<(), Error> {
+         process_channel(
+@@ -430,6 +434,7 @@ async fn process(
+             &mut self.packet_buf,
+             framebuffer,
+             dirt_send,
++            resolution,
+             check,
+         )
+         .await
+@@ -442,6 +447,7 @@ async fn process_channel(
+     packet_buf: &mut PacketBuffer,
+     framebuffer: &mut Box<dyn FramebufferControl>,
+     dirt_send: &Option<mesh::Sender<Vec<DirtyRect>>>,
++    resolution: Option<(u16, u16)>,
+     check: &task_control::StopCheck<'_>,
+ ) -> Result<(), Error> {
+     loop {
+@@ -598,18 +604,22 @@ async fn process_channel(
+                         .await?;
+                     } else {
+                         const RESOLUTIONS: &[(u16, u16)] = &[(1024, 768), (1280, 1024)];
++                        // rhyper: a configured resolution is the only one offered, so the guest takes it
++                        // even over a mode it saved before
++                        let single = resolution.map(|r| [r]);
++                        let resolutions: &[(u16, u16)] = single.as_ref().map_or(RESOLUTIONS, |r| r);
+ 
+                         let mut packet = Vec::new();
+                         packet.extend_from_slice(
+                             protocol::SupportedResolutionsResponseMessage {
+                                 edid_block: protocol::EDID_BLOCK,
+-                                resolution_count: RESOLUTIONS.len().try_into().unwrap(),
++                                resolution_count: resolutions.len().try_into().unwrap(),
+                                 default_resolution_index: 0,
+                                 is_standard: 0,
+                             }
+                             .as_bytes(),
+                         );
+-                        for r in RESOLUTIONS {
++                        for r in resolutions {
+                             packet.extend_from_slice(
+                                 protocol::ScreenInfo {
+                                     width: r.0.into(),
+@@ -689,6 +699,7 @@ async fn run(
+                     &mut self.packets,
+                     &mut self.control,
+                     &None,
++                    None,
+                     &check,
+                 ))
+                 .await?
+@@ -853,6 +864,7 @@ fn start_worker<T: RingMem + 'static + Unpin + Send + Sync>(
+         driver: &DefaultDriver,
+         mut control: Box<dyn FramebufferControl>,
+         dirt_send: Option<mesh::Sender<Vec<DirtyRect>>>,
++        resolution: Option<(u16, u16)>,
+         mut channel: MessagePipe<T>,
+     ) -> Task<Result<(), Error>> {
+         driver.spawn("video worker", async move {
+@@ -866,6 +878,7 @@ fn start_worker<T: RingMem + 'static + Unpin + Send + Sync>(
+                     &mut packet_buf,
+                     &mut control,
+                     &dirt_send,
++                    resolution,
+                     &check,
+                 )
+                 .await
+@@ -883,7 +896,7 @@ async fn test_channel_updates_framebuffer_and_forwards_dirt(driver: DefaultDrive
+         let (host, mut guest) = connected_message_pipes(16384);
+         let (_device, control, mut view) = framebuffer_fixture();
+         let (dirt_send, mut dirt_recv) = mesh::channel();
+-        let worker = start_worker(&driver, control, Some(dirt_send), host);
++        let worker = start_worker(&driver, control, Some(dirt_send), None, host);
+ 
+         let version = protocol::Version::new(protocol::VERSION_MAJOR, protocol::VERSION_MINOR_BLUE);
+         send_packet(
+@@ -988,7 +1001,7 @@ async fn test_channel_updates_framebuffer_and_forwards_dirt(driver: DefaultDrive
+     async fn test_channel_reports_bios_resolutions_and_capability(driver: DefaultDriver) {
+         let (host, mut guest) = connected_message_pipes(16384);
+         let (_device, control, _view) = framebuffer_fixture();
+-        let worker = start_worker(&driver, control, None, host);
++        let worker = start_worker(&driver, control, None, None, host);
+ 
+         send_packet(
+             &mut guest,
+@@ -1063,11 +1076,50 @@ async fn test_channel_reports_bios_resolutions_and_capability(driver: DefaultDri
+         worker.await.unwrap();
+     }
+ 
++    #[async_test]
++    async fn test_channel_offers_only_a_configured_resolution(driver: DefaultDriver) {
++        let (host, mut guest) = connected_message_pipes(16384);
++        let (_device, control, _view) = framebuffer_fixture();
++        let worker = start_worker(&driver, control, None, Some((1920, 1080)), host);
++
++        send_packet(
++            &mut guest,
++            protocol::MESSAGE_VERSION_REQUEST,
++            &protocol::VersionRequestMessage {
++                version: protocol::Version::new(
++                    protocol::VERSION_MAJOR,
++                    protocol::VERSION_MINOR_BLUE,
++                ),
++            },
++        )
++        .await;
++        let _ = recv_bytes(&mut guest).await;
++        send_packet(
++            &mut guest,
++            protocol::MESSAGE_SUPPORTED_RESOLUTIONS_REQUEST,
++            &protocol::SupportedResolutionsRequestMessage {
++                maximum_resolution_count: protocol::MAXIMUM_RESOLUTIONS_COUNT,
++            },
++        )
++        .await;
++        let packet = recv_bytes(&mut guest).await;
++        let (_, rest) = parse_header(&packet);
++        let (response, rest) =
++            Ref::<_, protocol::SupportedResolutionsResponseMessage>::from_prefix(rest).unwrap();
++        assert_eq!(response.resolution_count, 1);
++        assert_eq!(response.default_resolution_index, 0);
++        let (screens, _) = <[protocol::ScreenInfo]>::ref_from_prefix_with_elems(rest, 1).unwrap();
++        assert_eq!((screens[0].width.to_ne(), screens[0].height.to_ne()), (1920, 1080));
++
++        drop(guest);
++        worker.await.unwrap();
++    }
++
+     #[async_test]
+     async fn test_channel_rejects_out_of_order_request(driver: DefaultDriver) {
+         let (host, mut guest) = connected_message_pipes(16384);
+         let (_device, control, _view) = framebuffer_fixture();
+-        let worker = start_worker(&driver, control, None, host);
++        let worker = start_worker(&driver, control, None, None, host);
+ 
+         send_packet(
+             &mut guest,
+diff --git a/vm/devices/uidevices_resources/src/lib.rs b/vm/devices/uidevices_resources/src/lib.rs
+index f6992ed..390297d 100644
+--- a/vm/devices/uidevices_resources/src/lib.rs
++++ b/vm/devices/uidevices_resources/src/lib.rs
+@@ -44,6 +44,8 @@ pub struct SynthVideoHandle {
+     /// to a consumer (typically the VNC worker). `None` when no consumer is
+     /// wired up — the device still runs, it just doesn't publish hints.
+     pub dirt_send: Option<mesh::Sender<Vec<video_core::DirtyRect>>>,
++    /// rhyper: the only resolution (width, height) offered to the guest; `None`: the default list.
++    pub resolution: Option<(u16, u16)>,
+ }
+ 
+ impl ResourceId<VmbusDeviceHandleKind> for SynthVideoHandle {

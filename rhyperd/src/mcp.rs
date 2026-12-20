@@ -61,6 +61,7 @@ fn settings_schema(name: &Value) -> Value {
         "mac": { "type": "string", "description": "Static MAC XX-XX-XX-XX-XX-XX; empty = dynamic" },
         "port_forwards": { "type": "array", "items": s, "description": "Host-to-guest forwards like tcp::2222-:22" },
         "vnc_port": { "type": ["integer", "null"], "description": "Graphical console over VNC on 127.0.0.1:port; null = none" },
+        "display_resolution": { "type": "string", "enum": ["", "1024x768", "1280x720", "1280x1024", "1600x900", "1920x1080"], "description": "The only display resolution offered to the guest's Hyper-V video driver, so Windows (also an installed one) and Linux come up at it once that driver loads; needs vnc_port and UEFI firmware. The UEFI firmware's own screens (boot logo, PXE) stay 1024x768. Empty = OpenVMM's default (1024x768; 1280x1024 selectable in the guest)" },
         "boot_order": { "type": "array", "items": { "type": "string", "enum": ["optical", "hdd", "net", "floppy"] }, "description": "BIOS boot order" },
         "auto_start": { "type": "boolean", "description": "Start when the rhyper daemon starts" },
         "on_guest_reset": { "type": "string", "enum": ["reset", "halt"] },

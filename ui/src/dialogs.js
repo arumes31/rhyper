@@ -135,6 +135,8 @@
           </section>
           <section data-sec="console" data-title="Console">
             ${fld("Graphical console VNC port (empty = none)", `<input name="vnc_port" type="number" min="1024" max="65535">`)}
+            ${fld("Display resolution", `<select name="display_resolution"><option value="">Default</option>${["1024x768", "1280x720", "1280x1024", "1600x900", "1920x1080"].map((r) => `<option>${r}</option>`).join("")}</select>`)}
+            <p class="rx-hint full">UEFI VMs: the guest's Hyper-V video driver is offered only this resolution. The firmware's own screens stay 1024x768.</p>
           </section>
           <section data-sec="name" data-title="Name">
             ${fld("Name", `<input id="vmset-name" readonly>`)}
@@ -403,7 +405,7 @@
     const a = {
       cpus: +sf.cpus.value, memory_mb: +sf.memory_mb.value, max_memory_mb: +sf.max_memory_mb.value || 0, nested_virt: sf.nested_virt.checked, network: sf.network.checked, switch: sf.switch.value,
       auto_start: sf.auto_start.checked, mac: sf.mac.value.trim(), port_forwards: [...$("vmset-fwd").children].map(fwdText), notes: sf.notes.value,
-      on_guest_reset: sf.on_guest_reset.value, vnc_port: num(sf.vnc_port.value), start_order: +sf.start_order.value || 0,
+      on_guest_reset: sf.on_guest_reset.value, vnc_port: num(sf.vnc_port.value), display_resolution: sf.display_resolution.value, start_order: +sf.start_order.value || 0,
       auto_start_delay_s: +sf.auto_start_delay_s.value || 0, auto_stop_action: sf.auto_stop_action.value,
       drives: [...$("vmset-drives").children].map((li) => ({
         path: li.querySelector("[data-k=path]").value.trim(), dvd: li.querySelector("[data-k=dvd]").checked, read_only: li.querySelector("[data-k=read_only]").checked,
@@ -418,7 +420,7 @@
   const changed = () => { const v = values(); return Object.keys(v).filter((k) => JSON.stringify(v[k]) !== JSON.stringify(orig[k])); };
   // which keys each section edits, to mark the tree
   const SEC_KEYS = { firmware: ["firmware", "boot_order"], security: ["secure_boot", "secure_boot_template", "tpm"], memory: ["memory_mb", "max_memory_mb"], processor: ["cpus", "nested_virt"],
-    drives: ["drives"], network: ["network", "switch", "mac", "port_forwards"], console: ["vnc_port"], notes: ["notes"], auto: ["auto_start", "start_order", "auto_start_delay_s", "auto_stop_action", "on_guest_reset"] };
+    drives: ["drives"], network: ["network", "switch", "mac", "port_forwards"], console: ["vnc_port", "display_resolution"], notes: ["notes"], auto: ["auto_start", "start_order", "auto_start_delay_s", "auto_stop_action", "on_guest_reset"] };
   function marks() {
     if (!orig) return;
     const ch = new Set(changed());
@@ -463,7 +465,7 @@
     sf.reset();
     sf.cpus.value = c.cpus; sf.memory_mb.value = c.memory_mb; sf.max_memory_mb.value = c.max_memory_mb || "";
     for (const k of ["nested_virt", "secure_boot", "tpm", "network", "auto_start"]) sf[k].checked = !!c[k];
-    for (const k of ["firmware", "secure_boot_template", "mac", "on_guest_reset", "notes", "auto_stop_action"]) sf[k].value = c[k] ?? "";
+    for (const k of ["firmware", "secure_boot_template", "mac", "on_guest_reset", "notes", "auto_stop_action", "display_resolution"]) sf[k].value = c[k] ?? "";
     sf.boot_order.value = (c.boot_order || []).join(",");
     sf.vnc_port.value = c.vnc_port ?? "";
     sf.start_order.value = c.start_order ?? 0; sf.auto_start_delay_s.value = c.auto_start_delay_s ?? 0;

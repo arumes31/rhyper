@@ -78,6 +78,8 @@ This is a workflow illustration, not a recording of an installation.
   VM's docker CLI at such a VM.
 - **Memory hot-add**: a VM with `max_memory_mb` takes more (or less) memory while it runs, without a restart
   (virtio-mem; Linux 5.8+ guests, Windows guests with virtio-win's viomem driver).
+- **Display resolution**: `display_resolution` (up to 1920x1080) is the only mode the guest's Hyper-V video driver is
+  offered, so Windows, Windows Setup and Linux come up at it (UEFI VMs); the firmware's own screens stay 1024x768.
 
 The full list, the Hyper-V Manager parity checklist and the host migration notes are in
 [docs/FEATURES.md](docs/FEATURES.md).

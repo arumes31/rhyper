@@ -30,7 +30,8 @@ Server 2022 Setup did not get past its boot logo without VMBus (debug build, up 
 Linux's log shows the PCAT firmware still advertises VMBus, `hv_vmbus: hv_post_msg() failed`), so
 `vm_install_windows` refuses `nested_virt`.
 
-Stock OpenVMM refuses `--pcat` with `--no-vmbus` and has no `--virtio-input`. `scripts/install.ps1` therefore
+Stock OpenVMM refuses `--pcat` with `--no-vmbus` and has no `--virtio-input` (nor `--video-resolution`, for
+`display_resolution`). `scripts/install.ps1` therefore
 ships a patched OpenVMM: it makes `D:\BUILD\openvmm-nested` (`-NestedOpenVmm`) as a git worktree of the
 `-OpenVmm` checkout when missing, applies `scripts/openvmm-nested.patch` (against microsoft/openvmm 3410437) once,
 and builds there; the `-OpenVmm` checkout itself is not changed. If the patch no longer applies after updating

@@ -349,6 +349,9 @@ pub struct Settings {
     pub port_forwards: Vec<String>,
     /// Graphical console over VNC on this port (127.0.0.1); none: no video device.
     pub vnc_port: Option<u16>,
+    /// The only display resolution the guest's Hyper-V video driver is offered (one of DISPLAY_RESOLUTIONS); empty:
+    /// OpenVMM's default (1024x768, 1280x1024 selectable in the guest). The UEFI firmware's own screens stay 1024x768.
+    pub display_resolution: String,
     /// BIOS boot order, from optical, hdd, net, floppy.
     pub boot_order: Vec<String>,
     /// Start this VM when the rhyper daemon starts (automatic start action).
@@ -408,6 +411,9 @@ pub struct Drive {
     /// "scsi" (default) or "nvme" (OpenVMM --nvme; UEFI and Linux VMs).
     pub bus: String,
 }
+
+/// Resolutions that fit OpenVMM's 8 MiB framebuffer at 32 bpp.
+pub const DISPLAY_RESOLUTIONS: &[&str] = &["1024x768", "1280x720", "1280x1024", "1600x900", "1920x1080"];
 
 impl Settings {
     /// Whether the boot disk is mirrored on virtio-blk (`/dev/vda` in the guest): nested BIOS VMs with virtio_root.
@@ -495,6 +501,12 @@ impl Settings {
         if let Some(p) = self.vnc_port {
             if p < 1024 { return Err("vnc_port must be 1024-65535".into()); }
             if linux { return Err("the graphical console needs UEFI or BIOS firmware".into()); }
+        }
+        one_of(&self.display_resolution, DISPLAY_RESOLUTIONS, "display_resolution")?;
+        if !self.display_resolution.is_empty() {
+            if self.vnc_port.is_none() { return Err("display_resolution needs a graphical console (vnc_port)".into()); }
+            // the BIOS chipset's VGA device keeps the framebuffer at 1024x768: a larger mode shows garbled
+            if self.firmware == "bios" { return Err("display_resolution needs UEFI firmware (BIOS VMs keep the VGA display's 1024x768)".into()); }
         }
         Ok(())
     }
@@ -767,6 +779,7 @@ impl Store {
         // virtio-input keyboard and tablet (Linux inbox, Windows vioinput from virtio-win) over the PS/2 keyboard
         if let Some(port) = st.vnc_port {
             if nested { push(&["--vnc", "--vnc-port", &port.to_string(), "--virtio-input"]); } else { push(&["--gfx", "--vnc-port", &port.to_string()]); }
+            if !st.display_resolution.is_empty() { push(&["--video-resolution", &st.display_resolution]); }
         }
         if st.nested_virt { push(&["--nested-virt"]); }
         if st.on_guest_reset == "halt" { push(&["--guest-reset-action", "halt"]); }
@@ -1623,6 +1636,20 @@ mod tests {
         assert!(a.contains("--ide file:disk.img,ro,p,0") && a.contains("--ide file:seed.iso,dvd,p,1") && a.contains("--virtio-blk file:disk.img"), "{a}");
         assert!(a.contains("--virtio-net consomme") && !a.contains("--net "), "{a}");
         assert!(a.contains("--vnc --vnc-port 5999 --virtio-input") && !a.contains("--gfx"), "{a}");
+    }
+    #[test]
+    fn display_resolution_is_offered_through_the_video_device() {
+        // dev layout: the firmware is looked up two levels above target\<profile>, and only named, not opened
+        let store = Store { root: std::env::temp_dir(), openvmm: PathBuf::from(r"C:\x\target\debug\openvmm.exe") };
+        let st = Settings { vnc_port: Some(5998), display_resolution: "1920x1080".into(), ..Default::default() };
+        let vm = VmConfig { name: "r".into(), cpus: 1, memory_mb: 512, kernel: None, initrd: None, cmdline: String::new(),
+            disk: Some("disk.vhd".into()), pid: None, run: None, agent: false, settings: st };
+        let bad = |s: Settings| s.validate(false).unwrap_err();
+        assert!(bad(Settings { display_resolution: "1920x1200".into(), ..vm.settings.clone() }).contains("display_resolution must be one of"));
+        assert!(bad(Settings { vnc_port: None, ..vm.settings.clone() }).contains("vnc_port"));
+        assert!(bad(Settings { firmware: "bios".into(), ..vm.settings.clone() }).contains("UEFI"));
+        let a = store.settings_args(&vm).unwrap().join(" ");
+        assert!(a.contains("--gfx --vnc-port 5998 --video-resolution 1920x1080"), "{a}");
     }
     #[test]
     fn tail_reads_the_end() {
