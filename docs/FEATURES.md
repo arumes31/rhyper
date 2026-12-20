@@ -33,7 +33,8 @@ nested VM, with WSL and Docker Desktop running.
     marked, Revert/Apply/OK), start,
     turn off, restart, delete, serial console docked in the app. Graphical console for running local
     VMs with a VNC port: noVNC 1.7.0 (vendored in ui/src/vendor/novnc) over a one-shot WebSocket-to-TCP
-    bridge on 127.0.0.1, with Ctrl+Alt+Del, screenshot to PNG (Pictures\rhyper), scale to fit and fullscreen. Actions never interleave.
+    bridge on 127.0.0.1, with Ctrl+Alt+Del, screenshot to PNG (Pictures\rhyper), scale to fit and fullscreen; Settings > Console sets the display resolution (up to 1920x1080 once the guest's
+    Hyper-V video driver loads; the UEFI firmware's screens stay 1024x768). Actions never interleave.
   - **Docker**: containers grouped by compose stack (tree + grid), CPU and memory, start/stop/restart,
     logs and an interactive shell (`docker exec`) docked inside the app.
   - **Networks**: adapters (state, IPv4, MAC, speed) and NAT networks.
