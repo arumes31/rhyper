@@ -28,7 +28,7 @@ Define a new VM. Give kernel (+ initrd) for Linux direct boot, or disk for UEFI 
 | `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
 | `disk` | string |  |  |
 | `disk_size_gb` | integer |  | Create a new empty fixed VHD of this size in the VM's folder (firmware boot, no disk or kernel given), e.g. to install from an ISO in drives |
-| `display_resolution` | `""`, `"1024x768"`, `"1280x720"`, `"1280x1024"`, `"1600x900"`, `"1920x1080"` |  | The only display resolution offered to the guest's Hyper-V video driver, so Windows (also an installed one) and Linux come up at it once that driver loads; needs vnc_port, not with nested_virt. The UEFI firmware's own screens (boot logo, PXE) stay 1024x768. Empty = OpenVMM's default (1024x768; 1280x1024 selectable in the guest) |
+| `display_resolution` | `""`, `"1024x768"`, `"1280x720"`, `"1280x1024"`, `"1600x900"`, `"1920x1080"` |  | The only display resolution offered to the guest's Hyper-V video driver, so Windows (also an installed one) and Linux come up at it once that driver loads; needs vnc_port and UEFI firmware. The UEFI firmware's own screens (boot logo, PXE) stay 1024x768. Empty = OpenVMM's default (1024x768; 1280x1024 selectable in the guest) |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
 | `folder` | string |  | Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs |
@@ -270,7 +270,7 @@ Change a stopped VM's settings, like Hyper-V's Settings dialog. A running VM cha
 | `cpus` | integer |  |  |
 | `crash_dump_path` | string |  | Write a WinDbg .vmrs dump to this file on a guest crash; empty = none |
 | `disable_frontpage` | boolean |  | UEFI: power off instead of showing the frontpage when nothing boots |
-| `display_resolution` | `""`, `"1024x768"`, `"1280x720"`, `"1280x1024"`, `"1600x900"`, `"1920x1080"` |  | The only display resolution offered to the guest's Hyper-V video driver, so Windows (also an installed one) and Linux come up at it once that driver loads; needs vnc_port, not with nested_virt. The UEFI firmware's own screens (boot logo, PXE) stay 1024x768. Empty = OpenVMM's default (1024x768; 1280x1024 selectable in the guest) |
+| `display_resolution` | `""`, `"1024x768"`, `"1280x720"`, `"1280x1024"`, `"1600x900"`, `"1920x1080"` |  | The only display resolution offered to the guest's Hyper-V video driver, so Windows (also an installed one) and Linux come up at it once that driver loads; needs vnc_port and UEFI firmware. The UEFI firmware's own screens (boot logo, PXE) stay 1024x768. Empty = OpenVMM's default (1024x768; 1280x1024 selectable in the guest) |
 | `drives` | array |  | More drives: hard disks or DVD drives (ISO files) |
 | `firmware` | `"uefi"`, `"bios"` |  | uefi = Generation 2, bios = Generation 1 (disk-booted VMs) |
 | `folder` | string |  | Inventory folder, levels separated by /, e.g. Production/Web; empty = none. Can change while the VM runs |

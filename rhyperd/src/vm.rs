@@ -505,8 +505,8 @@ impl Settings {
         one_of(&self.display_resolution, DISPLAY_RESOLUTIONS, "display_resolution")?;
         if !self.display_resolution.is_empty() {
             if self.vnc_port.is_none() { return Err("display_resolution needs a graphical console (vnc_port)".into()); }
-            // without VMBus the display is VGA, which has no synthetic video device to offer the mode
-            if self.nested_virt { return Err("display_resolution is not possible with nested_virt (VGA display)".into()); }
+            // the BIOS chipset's VGA device keeps the framebuffer at 1024x768: a larger mode shows garbled
+            if self.firmware == "bios" { return Err("display_resolution needs UEFI firmware (BIOS VMs keep the VGA display's 1024x768)".into()); }
         }
         Ok(())
     }
@@ -1639,17 +1639,17 @@ mod tests {
     }
     #[test]
     fn display_resolution_is_offered_through_the_video_device() {
-        let store = Store { root: std::env::temp_dir(), openvmm: PathBuf::from(r"C:\x\openvmm.exe") };
-        let st = Settings { firmware: "bios".into(), vnc_port: Some(5998), display_resolution: "1920x1080".into(), ..Default::default() };
+        // dev layout: the firmware is looked up two levels above target\<profile>, and only named, not opened
+        let store = Store { root: std::env::temp_dir(), openvmm: PathBuf::from(r"C:\x\target\debug\openvmm.exe") };
+        let st = Settings { vnc_port: Some(5998), display_resolution: "1920x1080".into(), ..Default::default() };
         let vm = VmConfig { name: "r".into(), cpus: 1, memory_mb: 512, kernel: None, initrd: None, cmdline: String::new(),
             disk: Some("disk.vhd".into()), pid: None, run: None, agent: false, settings: st };
         let bad = |s: Settings| s.validate(false).unwrap_err();
         assert!(bad(Settings { display_resolution: "1920x1200".into(), ..vm.settings.clone() }).contains("display_resolution must be one of"));
         assert!(bad(Settings { vnc_port: None, ..vm.settings.clone() }).contains("vnc_port"));
-        assert!(bad(Settings { nested_virt: true, ..vm.settings.clone() }).contains("nested_virt"));
-        // the BIOS ROMs come from WinSxS: skip where Windows has none (CI images without Hyper-V files)
-        let Ok(a) = store.settings_args(&vm) else { return };
-        assert!(a.join(" ").contains("--gfx --vnc-port 5998 --video-resolution 1920x1080"), "{a:?}");
+        assert!(bad(Settings { firmware: "bios".into(), ..vm.settings.clone() }).contains("UEFI"));
+        let a = store.settings_args(&vm).unwrap().join(" ");
+        assert!(a.contains("--gfx --vnc-port 5998 --video-resolution 1920x1080"), "{a}");
     }
     #[test]
     fn tail_reads_the_end() {

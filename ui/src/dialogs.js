@@ -136,7 +136,7 @@
           <section data-sec="console" data-title="Console">
             ${fld("Graphical console VNC port (empty = none)", `<input name="vnc_port" type="number" min="1024" max="65535">`)}
             ${fld("Display resolution", `<select name="display_resolution"><option value="">Default</option>${["1024x768", "1280x720", "1280x1024", "1600x900", "1920x1080"].map((r) => `<option>${r}</option>`).join("")}</select>`)}
-            <p class="rx-hint full">The guest's Hyper-V video driver is offered only this resolution. The firmware's own screens stay 1024x768.</p>
+            <p class="rx-hint full">UEFI VMs: the guest's Hyper-V video driver is offered only this resolution. The firmware's own screens stay 1024x768.</p>
           </section>
           <section data-sec="name" data-title="Name">
             ${fld("Name", `<input id="vmset-name" readonly>`)}

@@ -32,7 +32,8 @@ grouped by date from `git log`, newest first.
 - Display resolution: `display_resolution` (vm_create, vm_configure, Settings > Console: 1024x768, 1280x720,
   1280x1024, 1600x900 or 1920x1080) is the only mode the guest's Hyper-V video driver is offered, so Windows
   (also one installed at another size), Windows Setup and Linux come up at it and VNC follows. The UEFI firmware's
-  own screens (boot logo, PXE) stay 1024x768: the firmware has that one mode built in. Not with nested_virt.
+  own screens (boot logo, PXE) stay 1024x768: the firmware has that one mode built in. UEFI VMs only (on BIOS
+  the VGA display keeps 1024x768).
 
 - Memory hot-add: `max_memory_mb` (vm_create, vm_configure, Settings → Memory) lets `memory_mb` grow and shrink
   while the VM runs, through a virtio-mem device. The host commits the whole maximum at start; the guest needs a
