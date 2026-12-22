@@ -3,6 +3,7 @@
 targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 
 [advisories]
+yanked = "deny"
 ignore = [
     # chrono is flagged unmaintained; it comes in through Tauri/WebView2 dependencies, not rhyper's own code
     { id = "RUSTSEC-2026-0543", reason = "unmaintained only; pulled in by the Tauri stack, no known vulnerability" },

@@ -14,8 +14,14 @@ function Check([string]$name, [bool]$ok) { Write-Host "$(if ($ok) { 'PASS' } els
 # git writes to stderr: see Invoke-Step in install.ps1
 function Invoke-Git { $ErrorActionPreference = 'Continue'; git @args 2>&1 | Out-Null; if ($LASTEXITCODE) { throw "git $args failed ($LASTEXITCODE)" } }
 
-if (Test-Path $Root) { Remove-Item $Root -Recurse -Force }
+function Remove-TreeSafe([string]$path) {
+  if (-not (Test-Path $path)) { return }
+  Get-ChildItem $path -Force -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { [IO.Directory]::Delete($_.FullName) }
+  Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue
+}
+Remove-TreeSafe $Root
 New-Item -ItemType Directory -Force $Root | Out-Null
+$origCeiling = $env:GIT_CEILING_DIRECTORIES
 $env:GIT_CEILING_DIRECTORIES = $Root   # a repository above $Root must not count
 try {
   $main = Join-Path $Root 'openvmm'
@@ -54,11 +60,48 @@ try {
   $inIf = $false
   for ($n = $step.Parent; $n; $n = $n.Parent) { if ($n -is [Management.Automation.Language.IfStatementAst]) { $inIf = $true } }
   Check 'the openvmm build is not behind a condition' (-not $inIf)
+
+  # firmware-logo.ps1 synthetic fixture: patches unchecksummed FFS bitmap + title, refuses checksummed title
+  $fwSrc = Join-Path $Root 'fw-in.fd'
+  $fwOut = Join-Path $Root 'fw-out.fd'
+  $bmp = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'firmware-logo.bmp'))
+  $titleBytes = [byte[]](@(0x14) + [Text.Encoding]::Unicode.GetBytes("Project MU`0"))
+  function New-FfsFile([Guid]$guid, [byte]$type, [byte]$attrs, [byte[]]$payload) {
+    $total = 24 + $payload.Length
+    $h = New-Object byte[] $total
+    [Array]::Copy($guid.ToByteArray(), 0, $h, 0, 16)
+    $h[18] = $type; $h[19] = $attrs
+    $h[20] = $total -band 0xFF; $h[21] = ($total -shr 8) -band 0xFF; $h[22] = ($total -shr 16) -band 0xFF
+    $h[23] = 0xF8
+    [int]$s = 0; for ($i = 0; $i -lt 23; $i++) { if ($i -ne 17) { $s = ($s + $h[$i]) -band 0xFF } }
+    $h[16] = (256 - $s) -band 0xFF
+    [Array]::Copy($payload, 0, $h, 24, $payload.Length)
+    return $h
+  }
+  $secLen = $bmp.Length + 4
+  $sec = New-Object byte[] $secLen
+  $sec[0] = $secLen -band 0xFF; $sec[1] = ($secLen -shr 8) -band 0xFF; $sec[2] = ($secLen -shr 16) -band 0xFF; $sec[3] = 0x19
+  [Array]::Copy($bmp, 0, $sec, 4, $bmp.Length)
+  $sec[34] = 0xAA  # differ past header so patching is observable
+  $f1 = New-FfsFile ([Guid]'7bb28b99-61bb-11d5-9a5d-0090273fc14d') 2 0 $sec
+  $pad1 = New-Object byte[] ((8 - ($f1.Length % 8)) % 8)
+  $f2 = New-FfsFile ([Guid]'11111111-1111-1111-1111-111111111111') 2 0 $titleBytes
+  $pad2 = New-Object byte[] ((8 - ($f2.Length % 8)) % 8)
+  $buf = [byte[]]($f1 + $pad1 + $f2 + $pad2)
+  [IO.File]::WriteAllBytes($fwSrc, $buf)
+  & (Join-Path $PSScriptRoot 'firmware-logo.ps1') -Source $fwSrc -Destination $fwOut 3>$null
+  $patched = [IO.File]::ReadAllBytes($fwOut)
+  $textP = [Text.Encoding]::GetEncoding(28591).GetString($patched)
+  Check 'firmware-logo patches bitmap and unchecksummed title' (($patched[28 + 30] -eq $bmp[30]) -and $textP.Contains([Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::Unicode.GetBytes('rhyper    '))))
+
+  $f3 = New-FfsFile ([Guid]'22222222-2222-2222-2222-222222222222') 2 0x40 $titleBytes
+  [IO.File]::WriteAllBytes($fwSrc, $f3)
+  & (Join-Path $PSScriptRoot 'firmware-logo.ps1') -Source $fwSrc -Destination $fwOut 3>$null
+  $textC = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($fwOut))
+  Check 'firmware-logo skips checksummed FFS title' $textC.Contains([Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::Unicode.GetBytes("Project MU`0")))
 } finally {
-  Remove-Item Env:GIT_CEILING_DIRECTORIES
-  $j = Join-Path $Root 'junction'
-  if (Test-Path $j) { [IO.Directory]::Delete($j) }   # the link only: Windows PowerShell 5.1 would follow it
-  Remove-Item $Root -Recurse -Force
+  if ($null -eq $origCeiling) { Remove-Item Env:GIT_CEILING_DIRECTORIES -ErrorAction SilentlyContinue } else { $env:GIT_CEILING_DIRECTORIES = $origCeiling }
+  Remove-TreeSafe $Root
 }
 if ($failed) { Write-Host "FAILED $failed"; exit 1 }
 Write-Host 'PASSED'

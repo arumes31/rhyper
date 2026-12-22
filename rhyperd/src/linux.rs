@@ -32,10 +32,12 @@ fn cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
 fn seed(a: &Value, name: &str, mac: &str, pw_hash: Option<String>, agent: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Vec<u8>)>, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     let host = s("hostname").unwrap_or(name);
-    crate::vm::valid_name(host).map_err(|_| "hostname: letters, digits, '-' or '_'".to_string())?;
+    if host.is_empty() || host.len() > 63 || host.starts_with('-') || host.ends_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("hostname: 1-63 letters, digits or '-', not starting or ending with '-'".into());
+    }
     let user = s("user").unwrap_or("rhyper");
-    if user.len() > 32 || !user.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || !user.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c)) {
-        return Err("user: lowercase letters, digits, '_' or '-'".into());
+    if user == "root" || user.len() > 32 || !user.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || !user.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c)) {
+        return Err("user: lowercase letters, digits, '_' or '-', not root".into());
     }
     let mut u = json!({ "name": user, "shell": "/bin/bash", "groups": ["sudo"], "sudo": "ALL=(ALL) NOPASSWD:ALL", "lock_passwd": pw_hash.is_none() });
     if let Some(h) = &pw_hash { u["hashed_passwd"] = json!(h); }
@@ -109,6 +111,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     if store.exists(&name) { return Err(format!("VM {name} already exists")); }
     if crate::vm::lock(&JOBS).as_ref().and_then(|j| j.get(&name)).is_some_and(|(done, _)| !done) { return Err(format!("{name} is being installed")); }
     let gb = a.get("disk_gb").and_then(Value::as_u64).unwrap_or(20);
+    if !(1..=65536).contains(&gb) { return Err("disk_gb must be 1-65536".into()); }
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
     // nested_virt VMs run on the BIOS chipset (no VMBus: VGA and IDE); the image boots either way
     if settings.nested_virt { settings.firmware = "bios".into(); settings.virtio_root = true; }
@@ -157,8 +160,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
             store.create(vm.clone())?;
             let files = seed(&a, &name, &vm.settings.mac, pw_hash, crate::agent_media::files(&store, &name, "linux")?)?;
             let iso = dir.join("seed.iso");
-            crate::agent_media::build_iso(&files, &iso, "cidata")?;
-            crate::agent_media::private(&iso)?; // the password hash
+            crate::agent_media::build_iso(&files, &iso, "cidata", true)?; // staging + ISO ACL'd before secrets are written
             let mut vm = store.load(&name)?;
             vm.settings.drives.push(Drive { path: iso.display().to_string(), dvd: true, read_only: true, ..Default::default() });
             store.save(&vm)?;
@@ -171,7 +173,11 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
             Ok(m) => job(&name, true, m),
             Err(e) => {
                 // nothing half-made stays behind unless the VM was created
-                if made.get() && !store.exists(&name) { let _ = std::fs::remove_dir_all(store.vm_dir(&name)); }
+                if made.get() && !store.exists(&name) {
+                    let d = store.vm_dir(&name);
+                    store.abandon_dir(&d);
+                    let _ = std::fs::remove_dir_all(d);
+                }
                 job(&name, true, format!("failed: {e}"));
             }
         }
@@ -200,13 +206,14 @@ pub fn status(store: &Store, name: &str) -> Result<String, String> {
     }
     match store.exec(name, "echo \"$(cloud-init status 2>/dev/null | sed -n 's/^status: //p')\"; hostname; hostname -I 2>/dev/null || hostname -i", Duration::from_secs(10)) {
         Err(e) => Ok(json!({ "phase": "booting", "detail": format!("the agent does not answer yet ({e})") }).to_string()),
-        Ok((_, out, _)) => {
+        Ok((0, out, _)) => {
             let l: Vec<&str> = out.lines().collect();
             let ci = l.first().copied().unwrap_or("");
             // ISO installs: no cloud-init (Debian, Alpine) or a disabled one
             let phase = match ci { "done" | "" | "disabled" => "ready", "error" | "degraded" => "ready_with_errors", _ => "cloud-init" };
             Ok(json!({ "phase": phase, "cloud_init": ci, "hostname": l.get(1), "ips": l.get(2).map(|x| x.split_whitespace().collect::<Vec<_>>()) }).to_string())
         }
+        Ok((code, out, err)) => Ok(json!({ "phase": "booting", "detail": format!("status probe exited {code}: {}{}", err.trim(), out.trim()) }).to_string()),
     }
 }
 
@@ -236,6 +243,7 @@ pub fn tools(name: &Value) -> Value {
 
 const APT: &str = "export DEBIAN_FRONTEND=noninteractive; cloud-init status --wait >/dev/null 2>&1; \
     apt_get() { apt-get -q -o DPkg::Lock::Timeout=600 \"$@\"; }; \
+    apt_install() { ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1 || apt_get update; apt_get install -y \"$@\"; }; \
     need_docker() { command -v docker >/dev/null || { echo 'install docker first'; exit 3; }; }; \
     run_once() { n=$1; shift; docker inspect \"$n\" >/dev/null 2>&1 && { docker start \"$n\" >/dev/null; echo \"$n already exists\"; return 0; }; docker run -d --name \"$n\" \"$@\"; }\n";
 
@@ -250,7 +258,9 @@ chmod a+r /etc/apt/keyrings/docker.asc
 printf 'Types: deb\nURIs: https://download.docker.com/linux/%s\nSuites: %s\nComponents: stable\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/docker.asc\n' "$ID" "${UBUNTU_CODENAME:-$VERSION_CODENAME}" "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/docker.sources
 apt_get update && apt_get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 # containers get the uplink's MTU when it is below Docker's 1500 (e.g. a host routing through Tailscale)
-mtu=$(ip -o link show "$(ip route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)" | sed -n 's/.* mtu \([0-9]*\).*/\1/p')
+dev=$(ip route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
+mtu=""
+[ -n "$dev" ] && mtu=$(ip -o link show "$dev" | sed -n 's/.* mtu \([0-9]*\).*/\1/p') || true
 if [ -n "$mtu" ] && [ "$mtu" -lt 1500 ] && [ ! -f /etc/docker/daemon.json ]; then mkdir -p /etc/docker; echo "{\"mtu\": $mtu}" > /etc/docker/daemon.json; fi
 systemctl enable --now docker
 systemctl restart docker
@@ -278,12 +288,12 @@ mtu=$(sed -n 's/.*"mtu": *\([0-9]*\).*/\1/p' /etc/docker/daemon.json 2>/dev/null
 docker compose up -d"#),
     // the maintained fork: containrrr/watchtower speaks a Docker API version current engines refuse
     ("watchtower", "need_docker; run_once watchtower --restart unless-stopped -v /var/run/docker.sock:/var/run/docker.sock nickfedor/watchtower"),
-    ("git", "apt_get install -y git"),
-    ("curl", "apt_get install -y curl"),
-    ("htop", "apt_get install -y htop"),
-    ("unattended-upgrades", "apt_get install -y unattended-upgrades"),
-    ("node", "apt_get install -y nodejs npm && node --version"),
-    ("python", "apt_get install -y python3 python3-pip python3-venv && python3 --version"),
+    ("git", "apt_install git"),
+    ("curl", "apt_install curl"),
+    ("htop", "apt_install htop"),
+    ("unattended-upgrades", "apt_install unattended-upgrades"),
+    ("node", "apt_install nodejs npm && node --version"),
+    ("python", "apt_install python3 python3-pip python3-venv && python3 --version"),
 ];
 
 /// vm_linux_apps: runs each app's script through the agent, in order; stops at the first failure.

@@ -83,23 +83,35 @@ pub fn migrate(from: &Path, to: &Path) -> Result<(), String> {
         let n = name.to_string_lossy();
         if !e.path().is_file() || dest.exists() || n.starts_with("daemon.") || n.starts_with("diagnostics-") { continue; }
         let raw = std::fs::read(e.path()).map_err(|e| e.to_string())?;
-        let out = if raw.starts_with(MAGIC) || raw.starts_with(MAGIC_USER) { protect_scope(&unprotect(&raw)?, true)? } else { raw };
-        std::fs::write(&dest, out).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let out = if raw.starts_with(MAGIC) || raw.starts_with(MAGIC_USER) {
+            let Ok(plain) = unprotect(&raw) else {
+                eprintln!("{}: sealed for another account, skipped", e.path().display());
+                continue;
+            };
+            protect_scope(&plain, true)?
+        } else {
+            raw
+        };
+        crate::write_atomic(&dest, &out).map_err(|e| format!("{}: {e}", dest.display()))?;
     }
     Ok(())
 }
 
-/// Re-seals every `<dir>\<vm>\agent.key` machine-wide, so the service (LocalSystem) can sign for VMs a user-mode
-/// daemon created. Runs as the user who sealed them; the store's ACL keeps other users out. Returns the count.
+/// Re-seals every `<dir>\<vm>\*.key` (`agent.key`, `db-*.key`) machine-wide, so the service (LocalSystem) can read
+/// secrets a user-mode daemon created. Runs as the user who sealed them; the store's ACL keeps other users out.
 pub fn reseal_store(dir: &Path) -> Result<usize, String> {
     let mut n = 0;
     for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
-        let key = e.path().join("agent.key");
-        let Ok(raw) = std::fs::read(&key) else { continue };
-        // sealed for another account (e.g. already for the service): not ours to re-seal
-        let Ok(plain) = unprotect(&raw) else { eprintln!("{}: sealed for another account, left as is", key.display()); continue };
-        std::fs::write(&key, protect_scope(&plain, true)?).map_err(|e| format!("{}: {e}", key.display()))?;
-        n += 1;
+        let Ok(files) = std::fs::read_dir(e.path()) else { continue };
+        for f in files.flatten() {
+            let key = f.path();
+            if key.extension().and_then(|x| x.to_str()) != Some("key") || !key.is_file() { continue; }
+            let Ok(raw) = std::fs::read(&key) else { continue };
+            // sealed for another account (e.g. already for the service): not ours to re-seal
+            let Ok(plain) = unprotect(&raw) else { eprintln!("{}: sealed for another account, left as is", key.display()); continue };
+            crate::write_atomic(&key, &protect_scope(&plain, true)?).map_err(|e| format!("{}: {e}", key.display()))?;
+            n += 1;
+        }
     }
     Ok(n)
 }
@@ -111,10 +123,13 @@ mod tests {
         let d = std::env::temp_dir().join(format!("rhyper-reseal-{}", std::process::id()));
         std::fs::create_dir_all(d.join("vm1")).unwrap();
         super::write(&d.join("vm1").join("agent.key"), b"seed").unwrap();
-        assert_eq!(super::reseal_store(&d).unwrap(), 1);
-        let raw = std::fs::read(d.join("vm1").join("agent.key")).unwrap();
-        assert!(raw.starts_with(super::MAGIC));
-        assert_eq!(*super::unprotect(&raw).unwrap(), b"seed");
+        super::write(&d.join("vm1").join("db-redis.key"), b"pw").unwrap();
+        assert_eq!(super::reseal_store(&d).unwrap(), 2);
+        for (name, want) in [("agent.key", &b"seed"[..]), ("db-redis.key", &b"pw"[..])] {
+            let raw = std::fs::read(d.join("vm1").join(name)).unwrap();
+            assert!(raw.starts_with(super::MAGIC));
+            assert_eq!(*super::unprotect(&raw).unwrap(), *want);
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]

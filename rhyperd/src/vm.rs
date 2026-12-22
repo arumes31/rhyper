@@ -48,22 +48,23 @@ impl Proc {
         unsafe { TerminateProcess(self.raw(), 1); WaitForSingleObject(self.raw(), 10_000); }
     }
     /// Creation time (FILETIME ticks): with the pid it identifies the process across pid reuse.
-    fn created(&self) -> u64 {
+    fn created(&self) -> Option<u64> {
         use windows_sys::Win32::Foundation::FILETIME;
         let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut c, mut a, mut b, mut d) = (z, z, z, z);
-        unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(self.raw(), &mut c, &mut a, &mut b, &mut d) };
-        (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64
+        if unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(self.raw(), &mut c, &mut a, &mut b, &mut d) } == 0 { return None; }
+        Some((c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
     }
     /// Re-opens a VM's OpenVMM process after a daemon restart; None when it is gone (or the pid was reused).
     fn adopt(run: &RunState, pid: u32) -> Option<Proc> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
         use windows_sys::Win32::System::Threading::*;
+        if run.created == 0 { return None; }
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_DUP_HANDLE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
         if h.is_null() { return None; }
         let mut p = Proc { h: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(h as _) }, pid, stdin: None };
-        if !p.alive() || p.created() != run.created { return None; }
+        if !p.alive() || p.created() != Some(run.created) { return None; }
         let mut dup = std::ptr::null_mut();
         if unsafe { DuplicateHandle(h, run.stdin_handle as _, GetCurrentProcess(), &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) } != 0 {
             p.stdin = Some(unsafe { fs::File::from_raw_handle(dup as _) });
@@ -95,7 +96,7 @@ pub struct RunState {
 const VIRTIO_MEM: &str = "pcie:mem0-virtio";
 
 /// VM memory in MB, and with hot-add (max > 0) its ceiling: virtio-mem plugs 2 MB blocks above the boot RAM.
-fn memory_ok(memory_mb: u32, max: u32) -> Result<(), String> {
+pub(crate) fn memory_ok(memory_mb: u32, max: u32) -> Result<(), String> {
     if !(128..=1_048_576).contains(&memory_mb) { return Err("memory_mb must be 128-1048576".into()); }
     if max == 0 { return Ok(()); }
     if max < memory_mb || max > 1_048_576 { return Err(format!("max_memory_mb must be at least memory_mb ({memory_mb}) and at most 1048576")); }
@@ -152,10 +153,23 @@ fn watch_for_halt(store: &Store, name: String, log: PathBuf, pid: u32) {
         let (mut pos, mut tail) = (0u64, String::new());
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            {
+            let dead = {
                 let mut g = lock(&VMS);
-                let Some(child) = g.get_or_insert_with(HashMap::new).get(&name) else { return };
-                if child.pid != pid || !child.alive() { return } // stopped, or restarted
+                let map = g.get_or_insert_with(HashMap::new);
+                let Some(child) = map.get(&name) else { return };
+                if child.pid != pid { return; } // restarted
+                !child.alive()
+            };
+            if dead {
+                let op = op_lock(&name);
+                let _og = lock(&op);
+                let removed = {
+                    let mut g = lock(&VMS);
+                    let map = g.get_or_insert_with(HashMap::new);
+                    if map.get(&name).is_some_and(|c| c.pid == pid && !c.alive()) { map.remove(&name).is_some() } else { false }
+                };
+                if removed { store.stopped_if(&name, Some(pid)); }
+                return;
             }
             if let Ok(mut f) = fs::File::open(&log) {
                 use std::io::{Read, Seek, SeekFrom};
@@ -170,6 +184,8 @@ fn watch_for_halt(store: &Store, name: String, log: PathBuf, pid: u32) {
             let complete = tail.rfind('\n').map(|i| i + 1).unwrap_or(0);
             let lines: String = tail.drain(..complete).collect();
             if !halted(&lines) { continue; }
+            let op = op_lock(&name);
+            let _og = lock(&op);
             let child = {
                 let mut g = lock(&VMS);
                 let map = g.get_or_insert_with(HashMap::new);
@@ -178,7 +194,7 @@ fn watch_for_halt(store: &Store, name: String, log: PathBuf, pid: u32) {
             };
             if let Some(c) = child { c.kill(); }
             crate::host::event(false, &format!("VM {name}: guest powered off"));
-            store.stopped(&name);
+            store.stopped_if(&name, Some(pid));
             return;
         }
     });
@@ -295,7 +311,7 @@ fn child_pids(pid: u32) -> Vec<u32> {
     g.as_ref().and_then(|(_, m)| m.get(&pid).cloned()).unwrap_or_default()
 }
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::CREATE_NO_WINDOW;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[derive(Default)]
@@ -420,6 +436,10 @@ impl Settings {
     pub fn virtio_root_disk(&self) -> bool { self.nested_virt && self.firmware == "bios" && self.virtio_root }
 
     pub fn validate(&self, linux: bool) -> Result<(), String> {
+        self.validate_with(linux, true)
+    }
+
+    pub(crate) fn validate_with(&self, linux: bool, check_ports: bool) -> Result<(), String> {
         let one_of = |v: &str, ok: &[&str], what: &str| if v.is_empty() || ok.contains(&v) { Ok(()) } else { Err(format!("{what} must be one of {}", ok.join(", "))) };
         one_of(&self.firmware, &["uefi", "bios"], "firmware")?;
         if self.nested_virt {
@@ -459,6 +479,7 @@ impl Settings {
         if !self.boot_order.is_empty() && self.firmware != "bios" { return Err("boot_order applies to BIOS firmware".into()); }
         let mut seen = Vec::new();
         for b in &self.boot_order {
+            if b.is_empty() { return Err("boot_order entries cannot be empty".into()); }
             one_of(b, &["optical", "hdd", "net", "floppy"], "boot_order entries")?;
             if seen.contains(&b) { return Err(format!("boot_order lists {b} twice")); }
             seen.push(b);
@@ -482,6 +503,9 @@ impl Settings {
             // ',' and '=' would split OpenVMM's --smbios key=value list
             if v.len() > 64 || v.chars().any(|c| !(' '..='~').contains(&c) || ",=:\"".contains(c)) { return Err(format!("{k}: at most 64 printable ASCII characters, without , = : or \"")); }
         }
+        if self.firmware == "bios" && (!self.smbios_manufacturer.is_empty() || !self.smbios_product.is_empty()) {
+            return Err("BIOS firmware takes only smbios_serial and smbios_uuid".into());
+        }
         let u = &self.smbios_uuid;
         let guid = u.len() == 36 && u.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() });
         if !u.is_empty() && u != "random" && !guid { return Err("smbios_uuid must be a GUID like 12345678-9abc-def0-1234-56789abcdef0 or \"random\"".into()); }
@@ -495,7 +519,7 @@ impl Settings {
             return Err("folder: up to 128 characters, levels separated by '/', each of letters, digits, spaces, '-', '_' or '.'".into());
         }
         if !self.port_forwards.is_empty() && !self.network { return Err("port_forwards need network: true (rhyper NAT)".into()); }
-        self.ports_free()?;
+        if check_ports { self.ports_free()?; }
         if !self.mac.is_empty() && !self.network && self.switch.is_empty() { return Err("mac needs a network adapter (network or switch)".into()); }
         if !self.switch.is_empty() { crate::switch::get(&self.switch)?; }
         if let Some(p) = self.vnc_port {
@@ -605,15 +629,15 @@ impl Store {
         v
     }
 
+    /// Removes a pre-created dir from NEW_DIRS when a caller abandons creation before store.create().
+    pub fn abandon_dir(&self, dir: &Path) {
+        lock(&NEW_DIRS).retain(|d| d != dir);
+    }
+
     pub fn save(&self, vm: &VmConfig) -> Result<(), String> {
         fs::create_dir_all(self.dir(&vm.name)).map_err(|e| e.to_string())?;
-        // write then rename: a crash mid-write must not leave a truncated vm.json
-        // a temp name per call: concurrent saves (a halt watcher and a client) must not share one
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (p, tmp) = (self.cfg_path(&vm.name), self.dir(&vm.name).join(format!("vm.json.{}-{n}.tmp", std::process::id())));
-        fs::write(&tmp, serde_json::to_string_pretty(vm).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &p).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })
+        let data = serde_json::to_string_pretty(vm).map_err(|e| e.to_string())?;
+        crate::write_atomic(&self.cfg_path(&vm.name), data.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn list(&self) -> Vec<(VmConfig, bool)> {
@@ -641,6 +665,7 @@ impl Store {
         }
         if let Some(d) = &vm.disk { no_comma(d)?; }
         vm.settings.validate(vm.kernel.is_some())?;
+        check_storage_rules(&vm.disk, &vm.settings)?;
         if vm.settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         self.mac_unique(&vm.name, &vm.settings.mac)?;
         if vm.agent && vm.kernel.is_some() && vm.initrd.is_none() {
@@ -890,7 +915,8 @@ impl Store {
         }
         // a running VM holds its own forwarded ports (and only its tags and folder change): do not test them
         let run = running(name);
-        Settings { port_forwards: if run { vec![] } else { settings.port_forwards.clone() }, ..settings.clone() }.validate(vm.kernel.is_some())?;
+        settings.validate_with(vm.kernel.is_some(), !run)?;
+        check_storage_rules(&vm.disk, &settings)?;
         if settings.auto_stop_action == "shut_down" && !vm.agent { return Err("auto_stop_action shut_down needs the guest agent (agent: true)".into()); }
         if vm.agent && settings.uefi_console == "com2" { return Err("the guest agent uses COM2: pick another uefi_console".into()); }
         self.mac_unique(name, &settings.mac)?;
@@ -920,9 +946,9 @@ impl Store {
         // OpenVMM's console prints the new value, or "error: ..." (it gives the device 1 s)
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let tail = fs::read(&out).ok().and_then(|b| b.get(from as usize..).map(|t| String::from_utf8_lossy(t).into_owned())).unwrap_or_default();
+            let tail = read_tail_from(&out, from);
             if let Some(e) = tail.lines().find(|l| l.contains("error:")) { return Err(format!("{}: OpenVMM refused the new memory size: {}", vm.name, e.trim())); }
-            if tail.lines().any(|l| l.trim().ends_with(&bytes)) { break; }
+            if tail.lines().any(|l| l.split_whitespace().last() == Some(bytes.as_str())) { break; }
             if std::time::Instant::now() > end { return Err(format!("{}: OpenVMM did not confirm the new memory size within 5 s", vm.name)); }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -1036,6 +1062,9 @@ impl Store {
     fn start_once(&self, name: &str, force: bool) -> Result<u32, String> {
         let mut vm = self.load(name)?;
         if running(name) { return Err(format!("{name} is already running")); }
+        // clear stale pause/agent state from any crashed prior instance before booting
+        lock(&PAUSED).retain(|n| n != name);
+        lock(&AGENTS).get_or_insert_with(HashMap::new).remove(name);
         if let Some(src) = crate::replica::replica_of(self, name) { return Err(format!("{name} is a replica of {src}: start it with vm_failover (op unplanned), or fail over from {src}")); }
         // another rhyperd on the same store may run it: a second OpenVMM on the same disk corrupts it
         if let (Some(pid), Some(run)) = (vm.pid, &vm.run) {
@@ -1138,7 +1167,7 @@ impl Store {
         }
         let pid = child.id();
         let proc = { use std::os::windows::io::{FromRawHandle, IntoRawHandle}; Proc { h: unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(child.into_raw_handle()) }, pid, stdin: Some(fs::File::from(std::os::windows::io::OwnedHandle::from(stdin_w))) } };
-        vm.run = Some(RunState { created: proc.created(), stdin_handle, agent_port, paused: false, boot_mb: vm.memory_mb, max_memory_mb: max });
+        vm.run = Some(RunState { created: proc.created().unwrap_or(0), stdin_handle, agent_port, paused: false, boot_mb: vm.memory_mb, max_memory_mb: max });
         watch_for_halt(self, name.to_string(), self.dir(name).join("openvmm.log"), pid);
         lock(&VMS).get_or_insert_with(HashMap::new).insert(name.to_string(), proc);
         if let Some(port) = agent_port {
@@ -1155,25 +1184,35 @@ impl Store {
     }
 
     pub fn stop(&self, name: &str) -> Result<(), String> {
-        let mut vm = self.load(name)?;
+        let vm = self.load(name)?;
         let child = lock(&VMS).get_or_insert_with(HashMap::new).remove(name);
         let Some(child) = child else { return Err(format!("{name} is not running")) };
-        if !child.alive() { return Err(format!("{name} is not running")); }
+        let pid = child.pid;
+        if !child.alive() {
+            self.stopped_if(name, Some(pid));
+            return Err(format!("{name} is not running"));
+        }
         child.kill();
+        let mut vm = vm;
         vm.pid = None;
         vm.run = None;
         self.save(&vm)?;
-        self.stopped(name);
+        self.stopped_if(name, Some(pid));
         Ok(())
     }
 
     /// Bookkeeping once a VM's OpenVMM is gone (stop, shutdown, guest power-off): forget its agent channel and
     /// pause state, clear its pid in vm.json, and delete vm_install_windows answer media once setup finished.
-    pub(crate) fn stopped(&self, name: &str) {
-        lock(&AGENTS).get_or_insert_with(HashMap::new).remove(name);
-        lock(&PAUSED).retain(|n| n != name);
-        let _ = fs::remove_file(self.dir(name).join(CHECKPOINTING));
+    /// Guards against wiping a newly restarted VM by checking `running(name)` and matching `expected_pid`.
+    pub(crate) fn stopped_if(&self, name: &str, expected_pid: Option<u32>) {
+        if running(name) { return; }
         if let Ok(mut vm) = self.load(name) {
+            if let Some(exp) = expected_pid {
+                if vm.pid.is_some_and(|cur| cur != exp) { return; }
+            }
+            lock(&AGENTS).get_or_insert_with(HashMap::new).remove(name);
+            lock(&PAUSED).retain(|n| n != name);
+            let _ = fs::remove_file(self.dir(name).join(CHECKPOINTING));
             let media = self.dir(name).join("install");
             let done = media.exists() && fs::read(self.serial_log(name)).is_ok_and(|b| b.windows(17).any(|w| w == b"RHYPER-SETUP-DONE"));
             let before = vm.settings.drives.len();
@@ -1185,20 +1224,27 @@ impl Store {
             }
             // the media holds the setup passwords
             if done && fs::remove_dir_all(&media).is_ok() { crate::host::event(false, &format!("VM {name}: deleted the install answer media")); }
+        } else {
+            lock(&AGENTS).get_or_insert_with(HashMap::new).remove(name);
+            lock(&PAUSED).retain(|n| n != name);
         }
     }
 
-
 /// Clean guest shutdown through the agent (Hyper-V "Shut down"), waiting for the VM to power off.
+/// Note: callers (e.g. vm_failover) may already hold op_lock(name), so shutdown must not acquire it.
     pub fn shutdown(&self, name: &str, timeout: std::time::Duration) -> Result<(), String> {
+        let vm = self.load(name)?;
+        if !running(name) { return Err(format!("{name} is not running")); }
+        if !vm.agent { return Err(format!("{name} has no guest agent (create it with agent: true)")); }
+        let expected_pid = lock(&VMS).as_ref().and_then(|m| m.get(name)).map(|p| p.pid);
         // the reply may never come: the guest powers off underneath the agent
         // a Windows guest's PowerShell answers the Linux command with an error: shut it down its way
         let end = std::time::Instant::now() + timeout;
         // reached: some request got an answer from the guest. A lost reply after that means it is going down
         let reached = std::cell::Cell::new(false);
-        let ask = || if let Ok((code, _, _)) = self.exec(name, "sync; poweroff -f >/dev/null 2>&1 || poweroff", std::time::Duration::from_secs(5)) {
+        let ask = || if let Ok((code, _, _)) = self.exec(name, "sync; poweroff -f >/dev/null 2>&1 || poweroff", std::time::Duration::from_secs(15)) {
             reached.set(true);
-            if code != 0 { let _ = self.exec(name, "Stop-Computer -Force", std::time::Duration::from_secs(5)); }
+            if code != 0 { let _ = self.exec(name, "Stop-Computer -Force", std::time::Duration::from_secs(15)); }
         };
         ask();
         let mut again = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -1214,7 +1260,7 @@ impl Store {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        self.stopped(name);
+        self.stopped_if(name, expected_pid);
         Ok(())
     }
 
@@ -1267,6 +1313,7 @@ impl Store {
             write_meta(new, &m)?;
             return Ok(format!("renamed checkpoint {cp} to {new}"));
         }
+        if notes.is_some_and(|n| n.len() > 4096) { return Err("notes: at most 4096 bytes".into()); }
         let disk = vm.disk.as_ref().ok_or(format!("{name} has no disk to checkpoint"))?;
         let live = running(name);
         match op {
@@ -1290,6 +1337,8 @@ impl Store {
                 if found.is_none() { return Err(format!("no checkpoint {cp}")); }
                 // a running VM is turned off first: what it holds in memory belongs to the disk being replaced
                 if live { self.stop(name)?; }
+                // refuse if another running VM also attaches this disk
+                self.refuse_if_in_use(&[disk.as_str()])?;
                 // copy to a temp file first, so a failed copy never leaves a half-written disk
                 let tmp = PathBuf::from(format!("{disk}.restoring"));
                 let built = if file.extension().is_some_and(|x| x == "disk") { fs::copy(&file, &tmp).map(|_| ()).map_err(|e| e.to_string()) }
@@ -1411,7 +1460,7 @@ impl Store {
         // (in-flight disk I/O included) have stopped, and only then is the VM paused
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            let tail = fs::read(&log).ok().and_then(|b| b.get(from as usize..).map(|t| String::from_utf8_lossy(t).into_owned())).unwrap_or_default();
+            let tail = read_tail_from(&log, from);
             if tail.contains("pause complete") || tail.contains("already paused") { remember(); return Ok(()); }
             if std::time::Instant::now() > end || !running(name) {
                 // not paused as far as anyone knows: a live checkpoint must not take this VM for one whose disk rests
@@ -1462,7 +1511,10 @@ impl Store {
             if key.exists() { fs::copy(&key, dir.join("agent.key")).map_err(|e| format!("copying the agent key: {e}"))?; }
             self.create(vm)
         })();
-        if r.is_err() { let _ = fs::remove_dir_all(&dir); }
+        if r.is_err() {
+            self.abandon_dir(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
         r
     }
 
@@ -1476,6 +1528,7 @@ impl Store {
         lock(&PAUSED).retain(|n| n != name);
         lock(&AGENT_CALLS).remove(name);
         crate::linux::forget_job(name);
+        crate::database::forget_vm(name);
         Ok(())
     }
 
@@ -1498,18 +1551,22 @@ impl Store {
             let e = g.get_or_insert_with(HashMap::new).get_mut(name).ok_or(format!("{name}: agent port unknown"))?;
             (e.0, e.1.take())
         };
+        let started = std::time::Instant::now();
         let mut conn = match conn {
             Some(c) => c,
             None => {
                 let mut c = crate::agent::AgentConn::connect(port, crate::agent::vm_key(&self.dir(name), false)?)?;
-                c.wait_ready(std::time::Duration::from_secs(90))?;
+                c.wait_ready(timeout.min(std::time::Duration::from_secs(90)))?;
                 c
             }
         };
-        let r = conn.call(op, sh, shell, timeout);
-        // a refused op still leaves a working connection
+        let left = timeout.saturating_sub(started.elapsed()).max(std::time::Duration::from_secs(1));
+        let r = conn.call(op, sh, shell, left);
+        // a refused op still leaves a working connection (only put back if the VM was not restarted on a new port)
         if r.as_ref().is_ok() || r.as_ref().is_err_and(|e| e.starts_with("guest agent: ")) {
-            if let Some(e) = lock(&AGENTS).get_or_insert_with(HashMap::new).get_mut(name) { e.1 = Some(conn); }
+            if let Some(e) = lock(&AGENTS).get_or_insert_with(HashMap::new).get_mut(name) {
+                if e.0 == port { e.1 = Some(conn); }
+            }
         } // on error the connection is dropped and re-established next time
         r
     }
@@ -1547,6 +1604,27 @@ pub(crate) fn tail_lines(path: &Path, lines: usize) -> String {
         if from == 0 || all.len() > lines { return all[all.len().saturating_sub(lines)..].join("\n"); }
         want = want.saturating_mul(4);
     }
+}
+
+/// Reads only newly appended bytes of `path` starting at `from` (bounded to 4 MiB).
+fn read_tail_from(path: &Path, from: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else { return String::new() };
+    let mut b = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_err() || f.take(4 << 20).read_to_end(&mut b).is_err() { return String::new(); }
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+/// Checks BIOS IDE drive-count and virtio_root disk-format rules at create/configure time, not only at start.
+fn check_storage_rules(disk: &Option<String>, st: &Settings) -> Result<(), String> {
+    if st.firmware == "bios" {
+        let ide_count = usize::from(disk.is_some()) + st.drives.iter().filter(|d| d.bus != "nvme").count();
+        if ide_count > 4 { return Err("BIOS VMs have 2 IDE channels: at most 4 drives".into()); }
+    }
+    if st.virtio_root_disk() && disk.as_deref().is_some_and(|d| [".vhd", ".vhdx", ".vmdk"].iter().any(|e| d.to_ascii_lowercase().ends_with(e))) {
+        return Err("virtio_root needs a raw disk image (like disk.img), not a VHD, VHDX or VMDK".into());
+    }
+    Ok(())
 }
 
 /// Disk paths go into OpenVMM's comma-separated `file:PATH,ro,...` options: a comma would add options.
@@ -1673,5 +1751,41 @@ mod tests {
     fn names() {
         assert!(valid_name("web-01_a").is_ok());
         for bad in ["", "../x", "a b", "a\\b", &"x".repeat(65)] { assert!(valid_name(bad).is_err(), "{bad}"); }
+    }
+
+    #[test]
+    fn checkpoint_crud_shutdown_and_bios_rules() {
+        let root = std::env::temp_dir().join(format!("rhyper-vm-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Store { root: root.clone(), openvmm: "openvmm.exe".into() };
+        if store.roots().len() != 1 { return; }
+        let disk = root.join("d.raw");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&disk, vec![1u8; 4096]).unwrap();
+        // shutdown fails cleanly on missing VM
+        assert!(store.shutdown("missing", std::time::Duration::from_secs(5)).is_err());
+        // empty boot_order and BIOS SMBIOS rules rejected upfront
+        assert!(Settings { firmware: "bios".into(), boot_order: vec!["".into()], ..Default::default() }.validate(false).is_err());
+        assert!(Settings { firmware: "bios".into(), smbios_manufacturer: "Acme".into(), ..Default::default() }.validate(false).is_err());
+        let vm = VmConfig { name: "cpvm".into(), cpus: 1, memory_mb: 512, disk: Some(disk.display().to_string()), ..Default::default() };
+        store.create(vm).unwrap();
+        // checkpoint create enforces 4096-byte notes limit
+        assert!(store.checkpoint("cpvm", "create", Some("c1"), None, Some(&"x".repeat(4097))).is_err());
+        store.checkpoint("cpvm", "create", Some("c1"), None, Some("initial")).unwrap();
+        fs::write(&disk, vec![2u8; 4096]).unwrap();
+        store.checkpoint("cpvm", "rename", Some("c1"), Some("c2"), None).unwrap();
+        store.checkpoint("cpvm", "restore", Some("c2"), None, None).unwrap();
+        assert_eq!(fs::read(&disk).unwrap(), vec![1u8; 4096]);
+        store.checkpoint("cpvm", "delete", Some("c2"), None, None).unwrap();
+        assert_eq!(store.checkpoint_count("cpvm"), 0);
+        // clear_partial only deletes files inside checkpoints/
+        let cp_dir = store.dir("cpvm").join("checkpoints");
+        fs::create_dir_all(&cp_dir).unwrap();
+        let outside = root.join("keep.txt");
+        fs::write(&outside, b"keep").unwrap();
+        fs::write(store.dir("cpvm").join(CHECKPOINTING), outside.display().to_string()).unwrap();
+        store.clear_partial("cpvm");
+        assert!(outside.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

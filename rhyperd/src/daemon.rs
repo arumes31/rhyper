@@ -1,7 +1,7 @@
 //! The daemon: newline-delimited JSON-RPC (the MCP message set) on 127.0.0.1.
 //! A client's first line must be the token from the per-user endpoint file.
 
-use crate::{mcp, vm::Store};
+use crate::{mcp, vm::Store, CREATE_NO_WINDOW};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,27 +12,27 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// The service's runtime folder (ProgramData\rhyper\runtime, ACL'd to SYSTEM, Administrators and the installing user).
 pub fn machine_runtime() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or("C:\\ProgramData".into())).join("rhyper").join("runtime")
+    PathBuf::from(crate::env_os("ProgramData").unwrap_or("C:\\ProgramData".into())).join("rhyper").join("runtime")
 }
 
 /// RHYPER_RUNTIME (tests, a separate dev daemon); else the service's folder once installed; else per user
 /// (LOCALAPPDATA is private to the user).
 pub(crate) fn runtime_dir() -> PathBuf {
-    std::env::var_os("RHYPER_RUNTIME").map(PathBuf::from).unwrap_or_else(|| {
+    crate::env_os("RHYPER_RUNTIME").map(PathBuf::from).unwrap_or_else(|| {
         let m = machine_runtime();
         if m.is_dir() { return m; }
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or(".".into())).join("rhyper")
+        PathBuf::from(crate::env_os("LOCALAPPDATA").unwrap_or(".".into())).join("rhyper")
     })
 }
 
 /// The daemon runs as the service: secrets are sealed machine-wide (LocalSystem has no user profile to tie them to).
 pub(crate) fn machine_scope() -> bool {
-    crate::service::active() || runtime_dir() == machine_runtime()
+    let norm = |p: PathBuf| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    crate::service::active() || norm(runtime_dir()) == norm(machine_runtime())
 }
 
 fn endpoint_file() -> PathBuf {
@@ -52,9 +52,10 @@ impl<T: Read + Write + Send> Stream for T {}
 /// The --listen address this daemon serves remote nodes on (node_info).
 pub static LISTEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Longest token line and request line a client may send.
+/// Longest token line, request line and reply line (aligned with agent's 8 MiB/stream worst-case JSON).
 const MAX_TOKEN: u64 = 512;
 const MAX_REQUEST: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_REPLY: u64 = 100 * 1024 * 1024;
 /// Connections that have not authenticated yet, and all remote sessions: more are dropped at once.
 const MAX_PENDING: usize = 64;
 const MAX_REMOTE: usize = 256;
@@ -95,6 +96,7 @@ fn lock_store(store: &Store) -> Result<std::fs::File, String> {
 fn fail(msg: &str) -> ! {
     eprintln!("rhyperd: {msg}");
     crate::host::event(true, msg);
+    crate::service::stopped(2);
     std::process::exit(2)
 }
 
@@ -110,7 +112,8 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     let sealed = crate::secret::hex(&crate::secret::protect_token(token.as_bytes()).unwrap_or_else(|e| fail(&format!("protect token: {e}"))));
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let ep = json!({ "port": port, "token": sealed, "pid": std::process::id() });
-    std::fs::write(endpoint_file(), ep.to_string()).unwrap_or_else(|e| fail(&format!("write endpoint file: {e}")));
+    crate::write_atomic(&endpoint_file(), ep.to_string().as_bytes()).unwrap_or_else(|e| fail(&format!("write endpoint file: {e}")));
+    crate::service::running();
     let store = Arc::new(store);
     let st = store.clone();
     let _ = crate::disk::VM_DISK.set(Box::new(move |p| st.is_vm_disk(p)));
@@ -126,16 +129,16 @@ pub fn serve(store: Store, listen: Option<String>) -> ! {
     let st = store.clone();
     std::thread::spawn(move || for vm in auto {
         std::thread::sleep(Duration::from_secs(vm.settings.auto_start_delay_s.into()));
+        // re-check after sleeping: the user may have deleted, disabled or manually started the VM meanwhile
+        let Ok(cur) = st.load(&vm.name) else { continue };
+        if !cur.settings.auto_start || crate::vm::running(&vm.name) { continue; }
         match st.start_locked(&vm.name, false) {
             Ok(pid) => crate::host::event(false, &format!("VM {}: auto-started (openvmm pid {pid})", vm.name)),
             Err(e) => crate::host::event(true, &format!("VM {}: auto start failed: {e}", vm.name)),
         }
     });
     if let Some(remote) = remote {
-        let (cfg, rtoken) = match (crate::node::server_config(), crate::node::identity()) {
-            (Ok(c), Ok((_, _, t))) => (c, t),
-            (Err(e), _) | (_, Err(e)) => fail(&format!("node identity: {e}")),
-        };
+        let (cfg, rtoken) = crate::node::server_config().unwrap_or_else(|e| fail(&format!("node identity: {e}")));
         let store = store.clone();
         std::thread::spawn(move || {
             for conn in remote.incoming().flatten() {
@@ -179,8 +182,9 @@ fn send(out: &mut dyn Stream, v: &Value) -> std::io::Result<()> {
 /// `local`: a client on this machine. Remote clients get the VM tools only: no shutdown, no node tools.
 /// `sock` is the connection's socket, for timeouts; `pending` is released once the client authenticated.
 fn session(store: &Store, token: &str, conn: Box<dyn Stream>, sock: &TcpStream, local: bool, peer: &str, pending: Slot) -> std::io::Result<()> {
-    // the TLS handshake and the token must come promptly
+    // the TLS handshake and the token must come promptly; cap writes so zero-window peers cannot wedge remote slots
     sock.set_read_timeout(Some(Duration::from_secs(if local { 10 } else { 30 }))).ok();
+    if !local { sock.set_write_timeout(Some(Duration::from_secs(30))).ok(); }
     let mut r = BufReader::new(conn);
     let mut line = String::new();
     let authed = read_line_max(&mut r, MAX_TOKEN, &mut line).unwrap_or(false) && constant_time_eq(line.trim().as_bytes(), token.as_bytes());
@@ -204,6 +208,7 @@ fn session(store: &Store, token: &str, conn: Box<dyn Stream>, sock: &TcpStream, 
             store.stop_all(); // VMs belong to this daemon: none may outlive it unmanaged
             let _ = std::fs::remove_file(endpoint_file());
             send(out.as_mut(), &json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }))?;
+            crate::service::stopped(0);
             std::process::exit(0);
         }
         let t = Instant::now();
@@ -244,12 +249,17 @@ impl Client {
         let ep: Value = serde_json::from_str(&std::fs::read_to_string(endpoint_file()).ok()?).ok()?;
         let addr = format!("127.0.0.1:{}", ep["port"].as_u64()?);
         let tcp = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(500)).ok()?;
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        let probe = tcp.try_clone().ok()?;
         let hex = ep["token"].as_str()?;
         let sealed = crate::secret::unhex(hex)?;
         // a plain hex token: written by an older daemon that is still running
         let token = if sealed.starts_with(crate::secret::MAGIC) { String::from_utf8(crate::secret::unprotect(&sealed).ok()?.to_vec()).ok()? } else { hex.to_string() };
         let mut c = Client::over(Box::new(tcp), &token).ok()?;
         c.request("ping", json!({})).ok()?; // stale endpoint files point at dead ports
+        probe.set_read_timeout(None).ok();
+        probe.set_write_timeout(None).ok();
         Some(c)
     }
 
@@ -304,7 +314,7 @@ impl Client {
             return Ok(None); // notifications get no reply
         }
         let mut reply = String::new();
-        if !read_line_max(&mut self.stream, MAX_REQUEST * 4, &mut reply)? {
+        if !read_line_max(&mut self.stream, MAX_REPLY, &mut reply)? {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
         }
         Ok(Some(reply.trim_end().to_string()))

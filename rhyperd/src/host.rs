@@ -28,18 +28,21 @@ fn daemon_log() -> PathBuf { runtime_dir().join("daemon.log") }
 
 /// A line in the daemon log and an event under source "rhyper" in the Application log.
 pub fn event(error: bool, msg: &str) {
+    static LOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // one record per line: a message with line breaks (an error text from a client) cannot forge log lines
     let msg = &msg.replace('\r', "\\r").replace('\n', "\\n");
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    rotate(&daemon_log());
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(daemon_log()) {
-        let _ = writeln!(f, "{secs} {} {msg}", if error { "ERROR" } else { "INFO" });
+    {
+        let _g = crate::vm::lock(&LOG);
+        rotate(&daemon_log());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(daemon_log()) {
+            let _ = writeln!(f, "{secs} {} {msg}", if error { "ERROR" } else { "INFO" });
+        }
     }
     // An unregistered source still logs (Event Viewer shows a generic "description not found" text around msg);
     // registering it needs admin rights, so it is left to an installer.
     use windows_sys::Win32::System::EventLog::*;
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (src, text) = (wide("rhyper"), wide(msg));
+    let (src, text) = (crate::wide("rhyper"), crate::wide(msg));
     unsafe {
         let h = RegisterEventSourceW(std::ptr::null(), src.as_ptr());
         if h.is_null() { return; }
@@ -51,6 +54,13 @@ pub fn event(error: bool, msg: &str) {
 
 use crate::system32;
 
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    use windows_sys::Win32::System::SystemInformation::*;
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
+}
+
 fn health(store: &Store) -> Value {
     let vms = store.list();
     let running = vms.iter().filter(|(_, r)| *r).count();
@@ -58,15 +68,19 @@ fn health(store: &Store) -> Value {
     let whp = system32("WinHvPlatform.dll").is_file();
     // the Hyper-V management service exists only while the Hyper-V role is installed
     let hyperv = service_exists("vmms");
-    use windows_sys::Win32::System::SystemInformation::*;
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    unsafe { GlobalMemoryStatusEx(&mut m) };
+    let mem = memory_status();
+    let mb = |b: u64| b / (1024 * 1024);
+    let mem_json = mem.map(|m| json!({
+        "total_mb": mb(m.ullTotalPhys),
+        "available_mb": mb(m.ullAvailPhys),
+        "commit_limit_mb": mb(m.ullTotalPageFile),
+        "committed_mb": mb(m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile)),
+    })).unwrap_or(Value::Null);
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "cpu_percent": cpu_percent(),
-        "memory_total_bytes": m.ullTotalPhys,
-        "memory_avail_bytes": m.ullAvailPhys,
+        "memory_total_bytes": mem.map(|m| m.ullTotalPhys).unwrap_or(0),
+        "memory_avail_bytes": mem.map(|m| m.ullAvailPhys).unwrap_or(0),
         "uptime_s": STARTED.get().map(|t| t.elapsed().as_secs()).unwrap_or(0),
         "vms_running": running,
         "vms_stopped": vms.len() - running,
@@ -75,14 +89,14 @@ fn health(store: &Store) -> Value {
         "warning": hyperv.then_some("The Hyper-V role (Microsoft-Hyper-V-Hypervisor, vmms) is enabled: Hyper-V and rhyper VMs share the hypervisor; Hyper-V's own VMs and settings are managed separately."),
         "openvmm": store.openvmm.display().to_string(),
         "openvmm_exists": store.openvmm.is_file(),
-        "memory": memory(),
+        "memory": mem_json,
     })
 }
 
 /// Whether a Windows service is installed (asked of the service control manager, no process spawned).
 fn service_exists(name: &str) -> bool {
     use windows_sys::Win32::System::Services::*;
-    let n: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let n = crate::wide(name);
     // SAFETY: plain SCM calls; every handle opened here is closed before returning
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
@@ -100,12 +114,12 @@ fn cpu_percent() -> f64 {
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::FILETIME;
     static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    let mut last = crate::vm::lock(&LAST);
     let (mut idle, mut kernel, mut user): (FILETIME, FILETIME, FILETIME) = unsafe { std::mem::zeroed() };
     if unsafe { windows_sys::Win32::System::Threading::GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 { return 0.0; }
     let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-    let (i, t) = (ft(idle), ft(kernel) + ft(user)); // kernel time includes idle time
-    let mut last = LAST.lock().unwrap();
-    let (di, dt) = (i - last.0, t - last.1);
+    let (i, t) = (ft(idle), ft(kernel).saturating_add(ft(user))); // kernel time includes idle time
+    let (di, dt) = (i.saturating_sub(last.0), t.saturating_sub(last.1));
     *last = (i, t);
     if dt == 0 { 0.0 } else { ((dt - di.min(dt)) as f64 * 100.0 / dt as f64 * 10.0).round() / 10.0 }
 }
@@ -146,22 +160,38 @@ impl Default for HostSettings { fn default() -> Self { HostSettings { reserve_mb
 
 fn settings_file() -> PathBuf { runtime_dir().join("host_settings.json") }
 
+fn load_settings() -> Result<HostSettings, String> {
+    match std::fs::read_to_string(settings_file()) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("host_settings.json: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostSettings::default()),
+        Err(e) => Err(format!("host_settings.json: {e}")),
+    }
+}
+
 pub fn settings() -> HostSettings {
-    std::fs::read_to_string(settings_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    load_settings().unwrap_or_default()
+}
+
+fn is_local_abs_disk(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    p.is_absolute() && matches!(p.components().next(), Some(Component::Prefix(pre)) if matches!(pre.kind(), Prefix::Disk(_)))
 }
 
 fn set_settings(store: &Store, a: &Value) -> Result<String, String> {
-    let mut v = serde_json::to_value(settings()).unwrap();
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = crate::vm::lock(&LOCK);
+    let cur = load_settings()?;
+    let old = cur.vm_dir.clone();
+    let mut v = serde_json::to_value(cur).unwrap();
     for (k, val) in v.as_object_mut().unwrap().iter_mut() { if let Some(x) = a.get(k) { *val = x.clone(); } }
     let s: HostSettings = serde_json::from_value(v).map_err(|e| format!("invalid host settings: {e}"))?;
     if s.reserve_mb > 1_048_576 { return Err("reserve_mb must be 0-1048576".into()); }
     for d in s.remote_roots.iter() {
         let p = Path::new(d);
-        if !p.is_absolute() || d.starts_with("\\\\") || !p.is_dir() { return Err(format!("remote_roots: {d} must be an existing local folder")); }
+        if !is_local_abs_disk(p) || !p.is_dir() { return Err(format!("remote_roots: {d} must be an existing local folder")); }
     }
     // the daemon finds VMs in RHYPER_HOME and the current vm_dir only: VMs left in the old folder would vanish
     // from every tool, running ones included
-    let old = settings().vm_dir;
     // RHYPER_HOME is searched whatever vm_dir says; a folder that is gone (or whose drive is away) is not
     // checked, or vm_dir could never be changed again; one that is there but cannot be read may hold VMs
     // shortcut: a vm_create that runs at this very moment can still land in the old folder; a store-wide lock if that ever happens
@@ -171,7 +201,7 @@ fn set_settings(store: &Store, a: &Value) -> Result<String, String> {
     }
     for d in [&s.vm_dir, &s.disk_dir] {
         if d.is_empty() { continue; }
-        if !Path::new(d).is_absolute() { return Err(format!("{d}: give an absolute path")); }
+        if !is_local_abs_disk(Path::new(d)) { return Err(format!("{d}: give an absolute local path")); }
         std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
     }
     std::fs::create_dir_all(runtime_dir()).map_err(|e| e.to_string())?;
@@ -179,23 +209,9 @@ fn set_settings(store: &Store, a: &Value) -> Result<String, String> {
     Ok(serde_json::to_string_pretty(&s).unwrap())
 }
 
-/// Host physical memory and commit charge in MB (null if Windows cannot say).
-fn memory() -> Value {
-    use windows_sys::Win32::System::SystemInformation::*;
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return Value::Null; }
-    let mb = |b: u64| b / (1024 * 1024);
-    json!({ "total_mb": mb(m.ullTotalPhys), "available_mb": mb(m.ullAvailPhys), "commit_limit_mb": mb(m.ullTotalPageFile), "committed_mb": mb(m.ullTotalPageFile - m.ullAvailPageFile) })
-}
-
 /// Available physical memory of the host, in MB.
 pub fn avail_mb() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::*;
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return u64::MAX / 2; } // unknown: do not block starts
-    m.ullAvailPhys / (1024 * 1024)
+    memory_status().map(|m| m.ullAvailPhys / (1024 * 1024)).unwrap_or(u64::MAX / 2) // unknown: do not block starts
 }
 
 /// The host reserve (host_settings reserve_mb). WSL's memory is not added: what its VM uses now is already
@@ -249,6 +265,9 @@ fn diagnostics(store: &Store) -> Result<String, String> {
     let stage = runtime_dir().join(format!("diagnostics-{tag}"));
     let zip = runtime_dir().join(format!("diagnostics-{tag}.zip"));
     std::fs::create_dir_all(stage.join("vms")).map_err(|e| e.to_string())?;
+    struct Clean<'a>(&'a Path);
+    impl Drop for Clean<'_> { fn drop(&mut self) { let _ = std::fs::remove_dir_all(self.0); } }
+    let _clean = Clean(&stage);
     let log = daemon_log();
     put(&stage, "daemon.log", &log);
     for i in 1..=KEEP { put(&stage, &format!("daemon.log.{i}"), Path::new(&format!("{}.{i}", log.display()))); }
@@ -259,13 +278,12 @@ fn diagnostics(store: &Store) -> Result<String, String> {
         std::fs::write(stage.join("vms").join(format!("{}.json", vm.name)), serde_json::to_string_pretty(&vm).unwrap()).map_err(|e| e.to_string())?;
     }
     std::fs::write(stage.join("health.json"), serde_json::to_string_pretty(&health(store)).unwrap()).map_err(|e| e.to_string())?;
-    // no zip crate in the tree: PowerShell's Compress-Archive; paths are passed in the environment, not spliced into the script
+    // no zip crate in the tree: PowerShell's Compress-Archive; paths are passed in the environment and -LiteralPath avoids wildcard issues
     let out = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", "Compress-Archive -Path (Join-Path $env:RHYPER_DIAG_SRC '*') -DestinationPath $env:RHYPER_DIAG_ZIP -Force"])
+        .args(["-NoProfile", "-NonInteractive", "-Command", "Get-ChildItem -LiteralPath $env:RHYPER_DIAG_SRC | Compress-Archive -DestinationPath $env:RHYPER_DIAG_ZIP -Force"])
         .env("RHYPER_DIAG_SRC", &stage).env("RHYPER_DIAG_ZIP", &zip)
-        .creation_flags(0x0800_0000)
+        .creation_flags(crate::CREATE_NO_WINDOW)
         .output().map_err(|e| format!("powershell: {e}"))?;
-    let _ = std::fs::remove_dir_all(&stage);
     if !out.status.success() { return Err(format!("Compress-Archive failed: {}", String::from_utf8_lossy(&out.stderr).trim())); }
     Ok(zip.display().to_string())
 }

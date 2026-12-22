@@ -29,8 +29,8 @@
 .tab { padding: 6px 18px; font-size: 12px; letter-spacing: .04em; }
 .tab.active, .tab.ctx.active { background: var(--rib); color: var(--fg); }
 .qat { display: flex; align-items: center; gap: 2px; margin-left: 18px; }
-.qat button, .ttl-btn { border: 0; background: none; color: #fff; height: 26px; min-width: 26px; padding: 0 5px; display: inline-flex; align-items: center; gap: 5px; border-radius: 3px; cursor: pointer; font-size: 12px; }
-.qat button svg, .ttl-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.qat button { border: 0; background: none; color: #fff; height: 26px; min-width: 26px; padding: 0 5px; display: inline-flex; align-items: center; gap: 5px; border-radius: 3px; cursor: pointer; font-size: 12px; }
+.qat button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .qat button:hover:not(:disabled) { background: rgba(255,255,255,.16); }
 .qat button:disabled { opacity: .4; cursor: default; }
 .qat .sep { width: 1px; height: 16px; background: rgba(255,255,255,.35); margin: 0 4px; }
@@ -90,7 +90,6 @@
 .banner { display: flex; gap: 12px; align-items: center; padding: 10px 16px; font-size: 13px; background: var(--warn-bg); border-bottom: 1px solid var(--ln); }
 .banner b { color: var(--warn); }
 .banner button { border: 0; background: none; cursor: pointer; padding: 2px 6px; border-radius: 3px; }
-.banner .review { color: var(--hd-fg); font-weight: 600; }
 .banner .x { margin-left: auto; display: grid; place-items: center; }
 .banner .x svg { width: 12px; height: 12px; fill: none; stroke: var(--fg); stroke-width: 2; }
 .banner button:hover { background: rgba(127,140,160,.18); }

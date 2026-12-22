@@ -6,7 +6,6 @@
   const h = (tag, props = {}, kids = []) => el(tag, props, kids);
   const ENGINES = { postgresql: "PostgreSQL", mariadb: "MariaDB", redis: "Redis", mssql: "SQL Server" };
   const PORTS = { postgresql: 5432, mariadb: 3306, redis: 6379, mssql: 1433 };
-  const fmtB = (b) => (b == null || b === "" ? "" : b >= 1073741824 ? `${(b / 1073741824).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1048576))} MB`);
   const st = { rows: [], fails: [], t: 0, sel: null, busy: false, out: "", sub: null, rescan: false };
   const at = (r) => (r.node ? { name: r.vm, node: r.node } : { name: r.vm });
   const db = (r, action, args = {}) => rhyper("vm_database", { ...at(r), engine: r.engine, port: r.port, action, ...args });
@@ -14,6 +13,7 @@
   async function scan(rescan) {
     const fails = []; // { node, error } per host whose scan was refused: its servers are unknown, not none
     const nl = await rhyper("node_list").then(JSON.parse).catch(() => []);
+    nodes = nl;
     const one = (node) => rhyper("vm_databases", node ? { node, rescan } : { rescan }).then(JSON.parse).then((l) => l.map((d) => ({ ...d, node }))).catch((e) => { fails.push({ node, error: String(e) }); return []; });
     const all = (await Promise.all([one(undefined), ...nl.filter((n) => n.online).map((n) => one(n.name))])).flat();
     st.fails = fails;
@@ -104,7 +104,11 @@
   }
   /// Makes sure the target server exists (installing it, or creating a VM first) and returns its row-like target.
   async function resolveTarget(v) {
-    if (v.target.startsWith("s:")) return st.rows.find((r) => "s:" + r.id === v.target);
+    if (v.target.startsWith("s:")) {
+      const found = st.rows.find((r) => "s:" + r.id === v.target);
+      if (!found) throw new Error("Selected server is no longer available");
+      return found;
+    }
     let vm, node;
     if (v.target === "new") {
       const n = await ask("New VM for the database", [
@@ -116,12 +120,14 @@
       if (!n) throw new Error("cancelled");
       const fw = v.host_port ? [`tcp::${v.host_port}-:${v.port || PORTS[v.engine]}`] : [];
       await rhyper("vm_install_linux", { name: n.name, image: n.image, memory_mb: +n.memory_mb, password: n.vm_password, network: true, port_forwards: fw });
+      let ready = false;
       for (let i = 0; i < 180; i++) {
         const s = JSON.parse(await rhyper("vm_install_status", { name: n.name }));
-        if (String(s.phase).startsWith("ready")) break;
+        if (String(s.phase).startsWith("ready")) { ready = true; break; }
         if (s.phase === "failed" || s.phase === "stopped") throw new Error(`VM ${n.name}: ${s.phase}`);
         await new Promise((r) => setTimeout(r, 5000));
       }
+      if (!ready) throw new Error(`VM ${n.name} did not finish installing within 15 minutes`);
       vm = n.name;
     } else [node, vm] = v.target.slice(2).split("/");
     const r = { vm, node: node || undefined, engine: v.engine, port: v.port ? +v.port : PORTS[v.engine] };
@@ -134,7 +140,9 @@
       onchange: (f) => { const m = f.elements.engine.value === "mssql"; f.querySelector("[data-f=accept_eula]").hidden = !m; f.querySelector("[data-f=edition]").hidden = !m; } },
     { name: "version", label: "Version (empty: the default)", placeholder: "e.g. 17, 11.4, 2025" },
     { name: "edition", label: "SQL Server edition", type: "select", options: [{ value: "developer", label: "Developer (free, development and test only)" }, { value: "express", label: "Express (free, limited)" }] },
-    { name: "accept_eula", label: "I accept the Microsoft SQL Server licence terms", type: "checkbox" },
+    { name: "accept_eula", label: "I accept the Microsoft SQL Server licence terms", type: "checkbox",
+      hidden: (all) => all.target?.startsWith("s:") || all.engine !== "mssql",
+      check: (x, all) => (!all.target?.startsWith("s:") && all.engine === "mssql" && !x ? "SQL Server needs the licence terms accepted" : "") },
     { name: "port", label: "Port in the VM (empty: default)", type: "number" },
     { name: "host_port", label: "Host port to forward (new VM; existing VMs: Config while stopped)", type: "number" },
   ];
@@ -159,14 +167,14 @@
       return out.join("\n");
     });
   }
-  async function importDialog(src) {
+  async function importDialog(src, sourceDb) {
     const opts = await targetOptions(src?.engine);
     const v = await ask(src ? `Copy a database from ${src.vm}` : "Import a database", [
       { name: "target", label: "Into server", type: "select", options: opts },
-      ...(src ? [{ name: "source_db", label: `Database on ${src.vm}`, required: true }] : [...engineFields(), { name: "source", label: "Host file path or http(s) URL", required: true, placeholder: "C:\\dumps\\shop.sql.gz or https://…" }]),
+      ...(src ? [{ name: "source_db", label: `Database on ${src.vm}`, required: true, value: sourceDb || "" }] : [...engineFields(), { name: "source", label: "Host file path or http(s) URL", required: true, placeholder: "C:\\dumps\\shop.sql.gz or https://…" }]),
       { name: "database", label: "Target database name", required: true, check: (x) => (/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(x) ? "" : "Database: letters, digits and _") },
       { name: "user", label: "Owner user (optional)" },
-      { name: "password", label: "Admin password (new server only)", type: "password", check: pw },
+      { name: "password", label: "Admin password (new server only)", type: "password", check: (x, all) => (!all.target.startsWith("s:") && !x ? "A new server needs a password" : pw(x)) },
       { name: "replace", label: "Replace the database if it exists", type: "checkbox" },
     ], src ? "Copy" : "Import");
     if (!v) return;
@@ -182,12 +190,13 @@
         const s = /^https?:\/\//i.test(v.source) ? { url: v.source } : { host_path: v.source };
         await db(r, "import", { ...common, ...s });
       }
-      for (;;) {
+      for (let i = 0; i < 600; i++) {
         await new Promise((res) => setTimeout(res, 3000));
         const j = JSON.parse(await db(r, "import_status"));
         if (j.state === "done") return `${j.format || ""} imported into ${v.database}: ${(j.verify || []).join("; ")}`;
         if (j.state === "failed") throw new Error(j.error || "import failed");
       }
+      throw new Error(`import into ${v.database} timed out after 30 minutes`);
     });
   }
 
@@ -196,12 +205,12 @@
 
   // ---------- running an action: busy state, output, refresh ----------
   async function run(label, fn) {
-    st.busy = true; st.out = `${label}…`; render();
+    st.busy = true; st.out = `${label}…`; render(true);
     try {
       const t = await task(label, fn());
       st.out = pretty(t);
     } catch (e) { st.out = `${label} failed: ${pretty(String(e))}`; }
-    st.busy = false; st.t = 0; await refresh();
+    st.busy = false; st.t = 0; await refresh(true);
   }
   function pretty(t) {
     try {
@@ -221,7 +230,7 @@
       const tr = h("tr", { className: r.id === st.sel ? "sel" : "", tabIndex: 0 }, [
         h("td", { textContent: ENGINES[r.engine] || r.engine }), h("td", { textContent: r.node || "This computer" }), h("td", { textContent: r.vm }),
         h("td", { textContent: r.version }), h("td", { textContent: r.port }), h("td", { className: r.healthy ? "" : "orphan", textContent: r.healthy ? "Running" : r.state || "Stopped" }),
-        h("td", { textContent: fmtB(r.size_bytes) }), h("td", { textContent: r.host_forward || "" }),
+        h("td", { textContent: fmtB(r.size_bytes, "", 1) }), h("td", { textContent: r.host_forward || "" }),
       ]);
       tr.dataset.id = r.id;
       tr.onclick = () => { st.sel = r.id; st.sub = null; st.out = ""; render(); };
@@ -240,22 +249,22 @@
   }
 
   function detail(r) {
-    const b = (text, fn, title) => { const x = h("button", { className: "btn", textContent: text, disabled: st.busy }); if (title) x.title = title; x.onclick = fn; return x; };
+    const b = (text, fn) => { const x = h("button", { className: "btn", textContent: text, disabled: st.busy }); x.onclick = fn; return x; };
     const act = (label, action, args) => run(`${label} ${ENGINES[r.engine]} on ${r.vm}`, () => db(r, action, args));
     const show = async (what) => {
-      st.busy = true; render();
+      st.busy = true; render(true);
       let sub = null, out = "";
       try { sub = { what, data: JSON.parse(await db(r, what)) }; } catch (e) { out = pretty(String(e)); }
       st.busy = false;
       // another server was picked meanwhile: this list is not its list, and Drop or Restore under it would hit the wrong one
       if (st.sel === r.id) { st.sub = sub; st.out = out; }
-      render();
+      render(true);
     };
     const sub = [];
     if (st.sub?.what === "databases") {
       sub.push(h("table", { className: "grid" }, [h("thead", {}, [h("tr", {}, ["DATABASE", "SIZE", "OWNER", ""].map((t) => h("th", { textContent: t })))]),
-        h("tbody", {}, (st.sub.data.databases || []).map((d) => h("tr", {}, [h("td", { textContent: d.name }), h("td", { textContent: fmtB(d.size_bytes) }), h("td", { textContent: d.owner }),
-          h("td", {}, [b("Backup", () => act("Backup", "backup", { database: d.name })), b("Copy to…", () => importDialog(r)),
+        h("tbody", {}, (st.sub.data.databases || []).map((d) => h("tr", {}, [h("td", { textContent: d.name }), h("td", { textContent: fmtB(d.size_bytes, "", 1) }), h("td", { textContent: d.owner }),
+          h("td", {}, [b("Backup", () => act("Backup", "backup", { database: d.name })), b("Copy to…", () => importDialog(r, d.name)),
             b("Drop", () => confirm(`Drop database ${d.name} on ${r.vm}? Its data is deleted.`) && act("Drop", "drop_database", { database: d.name, confirm: true }))])])))]));
     }
     if (st.sub?.what === "users") {
@@ -269,7 +278,7 @@
     }
     if (st.sub?.what === "backups") {
       sub.push(h("table", { className: "grid" }, [h("thead", {}, [h("tr", {}, ["FILE", "SIZE", "TIME", ""].map((t) => h("th", { textContent: t })))]),
-        h("tbody", {}, (st.sub.data.backups || []).map((f) => h("tr", {}, [h("td", { textContent: f.file }), h("td", { textContent: fmtB(f.size_bytes) }), h("td", { textContent: new Date(f.modified * 1000).toLocaleString() }),
+        h("tbody", {}, (st.sub.data.backups || []).map((f) => h("tr", {}, [h("td", { textContent: f.file }), h("td", { textContent: fmtB(f.size_bytes, "", 1) }), h("td", { textContent: new Date(f.modified * 1000).toLocaleString() }),
           h("td", {}, [
             b("Restore…", async () => { const v = await ask(`Restore ${f.file}`, [{ name: "database", label: "Into database", required: r.engine !== "redis" }]); if (v && confirm(`Restore ${f.file} into ${v.database || "Redis"}? Current contents are replaced.`)) act("Restore", "restore", { file: f.file, database: v.database || undefined, confirm: true }); }),
             b("Download…", async () => { const v = await ask(`Download ${f.file}`, [{ name: "host_path", label: "Save to (host path)", required: true, value: `C:\\Users\\Public\\${f.file}` }]); if (v) act("Download", "download", { file: f.file, host_path: v.host_path }); })])])))]));

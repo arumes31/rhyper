@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -24,51 +24,23 @@ struct Vm {
     protected: bool,
 }
 
-/// Runs wsl.exe hidden; it prints UTF-16LE.
-fn wsl(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("wsl.exe")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("wsl.exe: {e}"))?;
-    let decode = |b: &[u8]| {
-        let u: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&u).replace('\0', "")
-    };
-    if out.status.success() {
-        Ok(decode(&out.stdout))
-    } else {
-        let msg = decode(&out.stdout) + &decode(&out.stderr);
-        Err(msg.trim().to_string())
-    }
+fn map_wsl_row(d: &serde_json::Value) -> Option<Vm> {
+    Some(Vm {
+        name: d["name"].as_str()?.to_string(),
+        kind: "wsl",
+        running: d["state"].as_str() == Some("Running"),
+        version: d["version"].as_u64()? as u8,
+        default: d["default"].as_bool().unwrap_or(false),
+        protected: true,
+    })
 }
 
-/// Parses `wsl -l -v`: a header line, then `[*] NAME STATE VERSION` rows.
-fn parse_list(s: &str) -> Vec<Vm> {
-    s.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let line = line.trim();
-            let (default, line) = match line.strip_prefix('*') {
-                Some(rest) => (true, rest.trim_start()),
-                None => (false, line),
-            };
-            let mut cols = line.split_whitespace();
-            let (name, state, version) = (cols.next()?, cols.next()?, cols.next()?);
-            Some(Vm {
-                name: name.to_string(),
-                kind: "wsl",
-                running: state == "Running",
-                version: version.parse().ok()?,
-                default,
-                protected: true,
-            })
-        })
-        .collect()
+fn wsl_vms() -> Result<Vec<Vm>, String> {
+    Ok(rhyperd::wsl::list_checked()?.iter().filter_map(map_wsl_row).collect())
 }
 
 fn find(name: &str) -> Result<Vm, String> {
-    parse_list(&wsl(&["-l", "-v"])?)
+    wsl_vms()?
         .into_iter()
         .find(|v| v.name == name)
         .ok_or_else(|| format!("unknown WSL distribution: {name}"))
@@ -82,7 +54,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 #[tauri::command]
 async fn list_vms() -> Result<Vec<Vm>, String> {
     // wsl -l -v fails when no distro is installed; that is an empty list, not an error.
-    blocking(|| Ok(wsl(&["-l", "-v"]).map(|s| parse_list(&s)).unwrap_or_default())).await
+    blocking(|| Ok(wsl_vms().unwrap_or_default())).await
 }
 
 /// WSL actions go through rhyperd's WSL module, which keeps Docker Desktop's distros running and never deletes one.
@@ -90,13 +62,17 @@ fn wsl_tool(args: serde_json::Value) -> Result<(), String> {
     rhyperd::wsl::call("wsl_action", &args).unwrap_or_else(|| Err("WSL tools unavailable".into())).map(drop)
 }
 
+fn map_wsl_action(name: &str, action: &str) -> Result<String, String> {
+    match action {
+        "default" => Ok("set_default".to_string()),
+        "delete" => Err(format!("{name} is a protected WSL distribution and cannot be deleted here")),
+        a => Ok(a.to_string()),
+    }
+}
+
 #[tauri::command]
 async fn wsl_action(name: String, action: String) -> Result<(), String> {
-    let action = match action.as_str() {
-        "default" => "set_default".to_string(),
-        "delete" => return Err(format!("{name} is a protected WSL distribution and cannot be deleted here")),
-        a => a.to_string(),
-    };
+    let action = map_wsl_action(&name, &action)?;
     blocking(move || wsl_tool(serde_json::json!({ "name": name, "action": action }))).await
 }
 
@@ -138,14 +114,19 @@ fn known_container(id: &str) -> Result<(), String> {
     if known { Ok(()) } else { Err(format!("unknown container: {id}")) }
 }
 
+fn validate_docker_action(action: &str) -> Result<&str, String> {
+    match action {
+        "start" | "stop" | "restart" => Ok(action),
+        _ => Err(format!("unknown action: {action}")),
+    }
+}
+
 #[tauri::command]
 async fn docker_action(id: String, action: String) -> Result<(), String> {
+    let action = validate_docker_action(&action)?.to_string();
     blocking(move || {
         known_container(&id)?;
-        match action.as_str() {
-            "start" | "stop" | "restart" => run("docker", &[action.as_str(), id.as_str()]).map(drop),
-            _ => Err(format!("unknown action: {action}")),
-        }
+        run("docker", &[action.as_str(), id.as_str()]).map(drop)
     }).await
 }
 
@@ -171,7 +152,8 @@ fn docker_logs_now(id: &str, tail: u32) -> Result<String, String> {
 
 /// Fixed PowerShell scripts only; nothing from the UI is interpolated.
 fn ps_json(script: &str) -> Result<serde_json::Value, String> {
-    let out = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])?;
+    let ps = rhyperd::system32(r"WindowsPowerShell\v1.0\powershell.exe");
+    let out = run(ps.to_str().unwrap_or("powershell.exe"), &["-NoProfile", "-NonInteractive", "-Command", script])?;
     serde_json::from_str(&out).map_err(|e| format!("bad JSON from PowerShell: {e}"))
 }
 
@@ -209,112 +191,126 @@ $cs = Get-CimInstance Win32_ComputerSystem; $os = Get-CimInstance Win32_Operatin
 } | ConvertTo-Json -Compress
 "#)?;
     let first_line = |r: Result<String, String>| r.ok().and_then(|s| s.lines().next().map(|l| l.trim().to_string())).unwrap_or_else(|| "not available".into());
-    let wsl_version = wsl(&["--version"]).map(|s| s.lines().next().unwrap_or("").trim().to_string()).unwrap_or_else(|_| "not available".into());
+    let wsl_version = rhyperd::wsl::run(&["--version"]).map(|s| s.lines().next().unwrap_or("").trim().to_string()).unwrap_or_else(|_| "not available".into());
     info["WSL"] = wsl_version.into();
     info["Docker engine"] = first_line(run("docker", &["version", "--format", "{{.Server.Version}}"])).into();
     Ok(info)
 }
 
 struct Term {
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn PtyChild + Send + Sync>,
 }
 
 #[derive(Default)]
 struct Terms {
     next: AtomicU32,
-    map: Mutex<HashMap<u32, Term>>,
+    map: Arc<Mutex<HashMap<u32, Term>>>,
 }
 
 /// Splits off a trailing incomplete UTF-8 sequence so characters are never cut between reads.
-fn split_utf8(buf: &[u8]) -> (String, Vec<u8>) {
-    match std::str::from_utf8(buf) {
-        Ok(s) => (s.to_string(), vec![]),
-        Err(e) if e.error_len().is_none() => {
-            let (ok, rest) = buf.split_at(e.valid_up_to());
-            (String::from_utf8_lossy(ok).into_owned(), rest.to_vec())
+fn split_utf8(mut buf: &[u8]) -> (String, Vec<u8>) {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(buf) {
+            Ok(s) => { out.push_str(s); return (out, vec![]); }
+            Err(e) => {
+                out.push_str(std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap());
+                match e.error_len() {
+                    None => return (out, buf[e.valid_up_to()..].to_vec()),
+                    Some(n) => { out.push('\u{fffd}'); buf = &buf[e.valid_up_to() + n..]; }
+                }
+            }
         }
-        Err(_) => (String::from_utf8_lossy(buf).into_owned(), vec![]),
     }
 }
 
 /// Opens an interactive shell in a pseudo console: a WSL distro or a running container.
 #[tauri::command]
 async fn term_open(app: AppHandle, terms: State<'_, Terms>, kind: String, id: String, cols: u16, rows: u16) -> Result<u32, String> {
-    let mut cmd = match kind.as_str() {
-        "wsl" => {
-            let vm = find(&id)?;
-            let mut c = CommandBuilder::new("wsl.exe");
-            c.args(["-d", vm.name.as_str(), "--cd", "~"]);
-            c
-        }
-        "docker" => {
-            known_container(&id)?;
-            // "docker.exe": a bare "docker" resolves to Docker Desktop's extensionless shell script.
-            let mut c = CommandBuilder::new("docker.exe");
-            c.args(["exec", "-it", id.as_str(), "sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]);
-            c
-        }
-        _ => return Err(format!("unknown terminal kind: {kind}")),
-    };
-    cmd.env("TERM", "xterm-256color");
-    let size = PtySize { rows: rows.clamp(2, 500), cols: cols.clamp(2, 1000), pixel_width: 0, pixel_height: 0 };
-    let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
-    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
-    drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let sid = terms.next.fetch_add(1, Ordering::Relaxed) + 1;
-    lock(&terms.map).insert(sid, Term { master: pair.master, writer, child });
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        let mut carry = Vec::new();
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    carry.extend_from_slice(&buf[..n]);
-                    let (text, rest) = split_utf8(&carry);
-                    carry = rest;
-                    if !text.is_empty() {
-                        let _ = app.emit("term-data", (sid, text));
+    let map = terms.map.clone();
+    blocking(move || {
+        let mut cmd = match kind.as_str() {
+            "wsl" => {
+                let vm = find(&id)?;
+                let mut c = CommandBuilder::new(rhyperd::system32("wsl.exe"));
+                c.args(["-d", vm.name.as_str(), "--cd", "~"]);
+                c
+            }
+            "docker" => {
+                known_container(&id)?;
+                // "docker.exe": a bare "docker" resolves to Docker Desktop's extensionless shell script.
+                let mut c = CommandBuilder::new("docker.exe");
+                c.args(["exec", "-it", id.as_str(), "sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]);
+                c
+            }
+            _ => return Err(format!("unknown terminal kind: {kind}")),
+        };
+        cmd.env("TERM", "xterm-256color");
+        let size = PtySize { rows: rows.clamp(2, 500), cols: cols.clamp(2, 1000), pixel_width: 0, pixel_height: 0 };
+        let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
+        let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        lock(&map).insert(sid, Term { master: Arc::new(Mutex::new(pair.master)), writer: Arc::new(Mutex::new(writer)), child });
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut carry = Vec::new();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        carry.extend_from_slice(&buf[..n]);
+                        let (text, rest) = split_utf8(&carry);
+                        carry = rest;
+                        if !text.is_empty() {
+                            let _ = app.emit("term-data", (sid, text));
+                        }
                     }
                 }
             }
-        }
-        let _ = app.emit("term-exit", sid);
-        // the shell ended: drop its pseudo console even if the page never calls term_close
-        use tauri::Manager;
-        let gone = lock(&app.state::<Terms>().map).remove(&sid);
-        drop(gone);
-    });
-    Ok(sid)
+            let _ = app.emit("term-exit", sid);
+            // the shell ended: drop its pseudo console even if the page never calls term_close
+            use tauri::Manager;
+            let gone = lock(&app.state::<Terms>().map).remove(&sid);
+            drop(gone);
+        });
+        Ok(sid)
+    }).await
 }
 
 #[tauri::command]
 async fn term_write(terms: State<'_, Terms>, sid: u32, data: String) -> Result<(), String> {
-    let mut map = lock(&terms.map);
-    let t = map.get_mut(&sid).ok_or("terminal closed")?;
-    t.writer.write_all(data.as_bytes()).and_then(|_| t.writer.flush()).map_err(|e| e.to_string())
+    let writer = lock(&terms.map).get(&sid).map(|t| t.writer.clone()).ok_or("terminal closed")?;
+    blocking(move || {
+        let mut w = lock(&writer);
+        w.write_all(data.as_bytes()).and_then(|_| w.flush()).map_err(|e| e.to_string())
+    }).await
 }
 
 #[tauri::command]
 async fn term_resize(terms: State<'_, Terms>, sid: u32, cols: u16, rows: u16) -> Result<(), String> {
-    let map = lock(&terms.map);
-    let t = map.get(&sid).ok_or("terminal closed")?;
-    t.master
-        .resize(PtySize { rows: rows.clamp(2, 500), cols: cols.clamp(2, 1000), pixel_width: 0, pixel_height: 0 })
-        .map_err(|e| e.to_string())
+    let master = lock(&terms.map).get(&sid).map(|t| t.master.clone()).ok_or("terminal closed")?;
+    blocking(move || {
+        lock(&master)
+            .resize(PtySize { rows: rows.clamp(2, 500), cols: cols.clamp(2, 1000), pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| e.to_string())
+    }).await
 }
 
 #[tauri::command]
 async fn term_close(terms: State<'_, Terms>, sid: u32) -> Result<(), String> {
-    let t = lock(&terms.map).remove(&sid); // the lock is released before the kill
-    if let Some(mut t) = t {
-        let _ = t.child.kill();
-    }
-    Ok(())
+    let map = terms.map.clone();
+    blocking(move || {
+        let t = lock(&map).remove(&sid); // the lock is released before the kill
+        if let Some(mut t) = t {
+            let _ = t.child.kill();
+        }
+        Ok(())
+    }).await
 }
 
 /// Locks a mutex, also after a panic in another thread poisoned it.
@@ -327,7 +323,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_el
 struct Daemon(std::sync::Arc<Mutex<Option<rhyperd::daemon::Client>>>);
 
 /// The rhyper_tool allowlist: what the webview may ask the daemon for.
-const TOOLS: [&str; 36] = ["vm_database", "vm_databases", "vm_install_linux", "vm_install_status", "vm_list", "vm_guest_info", "vm_clone", "vm_open_folder", "vm_create", "vm_configure", "vm_start", "vm_stop", "vm_pause", "vm_resume", "vm_shutdown", "vm_checkpoint", "vm_delete", "vm_serial", "disk_create", "disk_convert", "disk_info", "node_list", "node_add", "node_remove", "node_info", "switch_create", "switch_list", "switch_delete", "host_health", "host_settings", "host_storage", "wsl_list", "disk_compact", "disk_resize", "disk_check", "disk_orphans"];
+const TOOLS: [&str; 36] = ["vm_database", "vm_databases", "vm_install_linux", "vm_install_status", "vm_list", "vm_guest_info", "vm_clone", "vm_open_folder", "vm_create", "vm_configure", "vm_start", "vm_stop", "vm_pause", "vm_resume", "vm_shutdown", "vm_checkpoint", "vm_delete", "vm_serial", "vm_replicate", "vm_failover", "disk_create", "disk_convert", "disk_info", "node_list", "node_add", "node_remove", "switch_create", "switch_list", "switch_delete", "host_health", "host_storage", "wsl_list", "disk_compact", "disk_resize", "disk_check", "disk_orphans"];
 
 impl Daemon {
     /// Calls a tool; reconnects (starting the daemon) first when the kept connection is dead.
@@ -335,7 +331,8 @@ impl Daemon {
         use rhyperd::daemon::{Client, CONNECTION};
         // a kept connection may be dead (the daemon restarted): a ping finds out. The tool itself is sent once:
         // when its reply is lost nobody knows whether it ran, and sending it again could delete or write twice.
-        let kept = lock(&self.0).take().and_then(|mut c| {
+        let taken = lock(&self.0).take(); // lock released before ping
+        let kept = taken.and_then(|mut c| {
             let dead = matches!(c.request("ping", serde_json::json!({})), Err(e) if e.starts_with(CONNECTION));
             (!dead).then_some(c)
         });
@@ -443,17 +440,24 @@ fn forbidden() -> tokio_tungstenite::tungstenite::handshake::server::ErrorRespon
     e
 }
 
-/// Saves a console screenshot (PNG bytes) to Pictures\rhyper and returns its path.
-#[tauri::command]
-async fn save_screenshot(name: String, png: Vec<u8>) -> Result<String, String> {
+const MAX_SCREENSHOT: usize = 32 << 20;
+
+fn save_screenshot_now(name: &str, png: Vec<u8>) -> Result<String, String> {
+    if png.len() > MAX_SCREENSHOT { return Err("screenshot too large".into()); }
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("not a PNG image".into()); }
-    let safe = safe_name(&name);
+    let safe = safe_name(name);
     let dir = std::path::PathBuf::from(std::env::var_os("USERPROFILE").ok_or("USERPROFILE not set")?).join("Pictures").join("rhyper");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let path = dir.join(format!("{safe}-{secs}.png"));
     std::fs::write(&path, png).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+/// Saves a console screenshot (PNG bytes) to Pictures\rhyper and returns its path.
+#[tauri::command]
+async fn save_screenshot(name: String, png: Vec<u8>) -> Result<String, String> {
+    blocking(move || save_screenshot_now(&name, png)).await
 }
 
 /// A file name part from a VM name: letters, digits, '-' and '_' only, so no path can be formed.
@@ -464,12 +468,12 @@ fn safe_name(name: &str) -> String {
 /// Native clipboard: WebView2's navigator.clipboard.readText waits on a permission prompt.
 #[tauri::command]
 async fn clipboard_read() -> Result<String, String> {
-    arboard::Clipboard::new().and_then(|mut c| c.get_text()).map_err(|e| e.to_string())
+    blocking(|| arboard::Clipboard::new().and_then(|mut c| c.get_text()).map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]
 async fn clipboard_write(text: String) -> Result<(), String> {
-    arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).map_err(|e| e.to_string())
+    blocking(move || arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]
@@ -535,7 +539,8 @@ mod tests {
         let mut joined = rest;
         joined.push(euro[2]);
         assert_eq!(split_utf8(&joined), ("€".to_string(), vec![]));
-        assert_eq!(split_utf8(&[0xff, b'x']).0, "\u{fffd}x"); // invalid bytes don't stall the stream
+        assert_eq!(split_utf8(&[0xff, b'x']), ("\u{fffd}x".to_string(), vec![])); // invalid bytes don't stall the stream
+        assert_eq!(split_utf8(&[0xff, b'a', 0xe2, 0x82]), ("\u{fffd}a".to_string(), vec![0xe2, 0x82]));
     }
 
     #[test]
@@ -547,9 +552,36 @@ mod tests {
 
     #[test]
     fn tool_allowlist_and_names() {
-        assert!(TOOLS.contains(&"vm_start") && !TOOLS.iter().any(|t| t.starts_with("vm_exec") || *t == "host_diagnostics" || *t == "vm_install_windows"));
+        assert!(TOOLS.contains(&"vm_start") && TOOLS.contains(&"vm_replicate") && TOOLS.contains(&"vm_failover"));
+        assert!(!TOOLS.iter().any(|t| t.starts_with("vm_exec") || *t == "host_diagnostics" || *t == "vm_install_windows" || *t == "node_info" || *t == "host_settings"));
         assert_eq!(safe_name("../..\\x:y"), "______x_y");
         assert_eq!(safe_name(&"a".repeat(100)).len(), 64);
+        // every string literal passed to rhyper("...") in ui/src/*.js must be in TOOLS
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
+        for e in std::fs::read_dir(src_dir).unwrap().flatten() {
+            if e.path().extension().and_then(|x| x.to_str()) != Some("js") { continue; }
+            let text = std::fs::read_to_string(e.path()).unwrap();
+            let mut rest = text.as_str();
+            while let Some(i) = rest.find("rhyper(\"") {
+                rest = &rest[i + 8..];
+                if let Some(j) = rest.find('"') {
+                    let name = &rest[..j];
+                    if name.ends_with('_') { continue; } // dynamic prefix like "vm_"
+                    assert!(TOOLS.contains(&name), "UI calls {name} in {}, missing from TOOLS", e.path().display());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn screenshot_and_action_guards() {
+        assert!(save_screenshot_now("vm", b"not png".to_vec()).unwrap_err().contains("PNG"));
+        assert!(save_screenshot_now("vm", vec![0; MAX_SCREENSHOT + 1]).unwrap_err().contains("too large"));
+        assert!(map_wsl_action("Ubuntu", "delete").unwrap_err().contains("protected"));
+        assert_eq!(map_wsl_action("Ubuntu", "default").unwrap(), "set_default");
+        assert_eq!(map_wsl_action("Ubuntu", "start").unwrap(), "start");
+        assert!(validate_docker_action("rm").is_err());
+        assert_eq!(validate_docker_action("restart").unwrap(), "restart");
     }
 
     #[test]
@@ -571,7 +603,7 @@ mod tests {
     #[test]
     fn parses_wsl_list() {
         let out = "  NAME              STATE           VERSION\r\n* Ubuntu            Running         2\r\n  docker-desktop    Stopped         2\r\n  Legacy            Stopped         1\r\n";
-        let vms = parse_list(out);
+        let vms: Vec<Vm> = rhyperd::wsl::parse_list(out).iter().filter_map(map_wsl_row).collect();
         assert_eq!(vms.len(), 3);
         assert!(vms[0].default && vms[0].running);
         assert!(vms.iter().all(|v| v.protected));

@@ -22,6 +22,7 @@ node ../tests/uitest-databases.mjs # Databases view, New database target picker,
 ```
 
 - `uitest-vms.mjs` boots OpenVMM's test kernel (`cargo xflowey restore-packages` in the OpenVMM tree).
+- `cdp.mjs` is the shared WebView2 CDP connection and ephemeral-port helper imported by every `uitest*.mjs` script.
 - `uitest.mjs` needs a distro named `rhyper-test` (e.g. `wsl --import rhyper-test <dir> alpine-minirootfs.tar.gz`);
   it starts/stops it and switches the default distro to it and back to `Ubuntu`.
 - Debug builds take `RHYPER_WEBVIEW_DATA` (a WebView2 profile folder), so a test instance runs beside

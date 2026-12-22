@@ -2,8 +2,8 @@
 //!
 //! Each role is one idempotent PowerShell script: it checks what is already there, does the rest, prints
 //! `PROGRESS: ...` lines and ends with `RESULT: done` or `RESULT: reboot`. On reboot the tool restarts the guest,
-//! waits for the agent and runs the script again. Passwords are put into the script text for that one run (the
-//! guest sees them on the PowerShell command line while it runs); they are never written to the host's disk.
+//! waits for the agent and runs the script again. Scripts are sent over `exec_stdin`, keeping passwords off the
+//! guest's PowerShell command line and out of the host's disk.
 
 use crate::vm::Store;
 use serde_json::{json, Value};
@@ -57,10 +57,22 @@ pub fn script(a: &Value) -> Result<String, String> {
     let req = |k: &str| Some(s(k)).filter(|v| !v.is_empty()).ok_or(format!("missing argument: {k}"));
     let strs = |k: &str| -> Vec<String> { a.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default() };
     let plen = a.get("prefix_length").and_then(Value::as_u64).unwrap_or(24);
+    let check_ip = |k: &str, v: &str| v.parse::<std::net::Ipv4Addr>().map(|_| ()).map_err(|_| format!("{k}: invalid IPv4 address {v:?}"));
     let body = match s("role").as_str() {
         "network" => {
-            let mtu = a.get("mtu").and_then(Value::as_u64).map(|m| format!("Set-NetIPInterface -InterfaceIndex $n.ifIndex -NlMtuBytes {m}; P 'mtu {m}'")).unwrap_or_default();
-            // the adapter on the switch: the one that has (or should get) the address, else the first one up
+            if !(1..=32).contains(&plen) { return Err("prefix_length must be 1-32".into()); }
+            let ip = req("ip")?;
+            check_ip("ip", &ip)?;
+            let gw = s("gateway");
+            if !gw.is_empty() { check_ip("gateway", &gw)?; }
+            let dns = strs("dns");
+            for d in &dns { check_ip("dns", d)?; }
+            let mtu = match a.get("mtu").and_then(Value::as_u64) {
+                Some(m) if !(576..=9000).contains(&m) => return Err("mtu must be 576-9000".into()),
+                Some(m) => format!("Set-NetIPInterface -InterfaceIndex $n.ifIndex -NlMtuBytes {m}; P 'mtu {m}'"),
+                None => String::new(),
+            };
+            // prefer the adapter holding the IP, else the first non-NAT-looking Up adapter (or lowest ifIndex)
             format!(r#"$ip = {ip}; $n = Get-NetIPAddress -IPAddress $ip -ErrorAction SilentlyContinue | Get-NetAdapter -ErrorAction SilentlyContinue
 if (-not $n) {{ $n = Get-NetAdapter | Where-Object Status -eq 'Up' | Sort-Object ifIndex | Select-Object -First 1 }}
 $cur = Get-NetIPAddress -InterfaceIndex $n.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
@@ -73,7 +85,7 @@ if (-not ($cur | Where-Object {{ $_.IPAddress -eq $ip -and $_.PrefixOrigin -eq '
 }} else {{ P "$($n.Name) already has $ip" }}
 $d = {dns}; if ($d.Count) {{ Set-DnsClientServerAddress -InterfaceIndex $n.ifIndex -ServerAddresses $d; P "dns $($d -join ', ')" }}
 {mtu}
-'RESULT: done'"#, ip = q(&req("ip")?), gw = q(&s("gateway")), dns = list(&strs("dns")))
+'RESULT: done'"#, ip = q(&ip), gw = q(&gw), dns = list(&dns))
         }
         "ad_forest" => format!(r#"$d = {d}
 if ((Get-CimInstance Win32_ComputerSystem).DomainRole -ge 4) {{ Wait-AD; P "domain controller of $((Get-ADDomain).DNSRoot)"; 'RESULT: done'; return }}
@@ -105,17 +117,27 @@ P "joined $d, rebooting"
                 Ok(format!("@{{ n = {}; p = {}; ou = {}; g = {} }}", q(&f("name")), q(&f("password")), q(&f("ou")), list(&g)))
             }).collect::<Result<Vec<_>, _>>()?;
             format!(r#"Wait-AD; $dn = (Get-ADDomain).DistinguishedName
-foreach ($o in {ous}) {{ $path = $dn; foreach ($part in ($o -split '/')) {{ if (-not (Get-ADOrganizationalUnit -LDAPFilter "(ou=$part)" -SearchBase $path -SearchScope OneLevel)) {{ New-ADOrganizationalUnit -Name $part -Path $path; P "ou $part created" }}; $path = "OU=$part,$path" }} }}
-foreach ($g in {groups}) {{ if (-not (Get-ADGroup -Filter "Name -eq '$g'")) {{ New-ADGroup -Name $g -GroupScope Global -GroupCategory Security; P "group $g created" }} }}
+function Esc-Ldap([string]$x) {{ $x -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29' -replace "`0", '\00' }}
+function Esc-Dn([string]$x) {{ $x = $x -replace '([,\\+"<>;=])', '\$1'; if ($x.StartsWith('#') -or $x.StartsWith(' ')) {{ $x = '\' + $x }}; if ($x.EndsWith(' ')) {{ $x = $x.Substring(0, $x.Length - 1) + '\ ' }}; $x }}
+foreach ($o in {ous}) {{ $path = $dn; foreach ($part in ($o -split '/' | Where-Object {{ $_ }})) {{ $lf = "(ou=$(Esc-Ldap $part))"; if (-not (Get-ADOrganizationalUnit -LDAPFilter $lf -SearchBase $path -SearchScope OneLevel)) {{ New-ADOrganizationalUnit -Name $part -Path $path; P "ou $part created" }}; $path = "OU=$(Esc-Dn $part),$path" }} }}
+foreach ($g in {groups}) {{ if (-not (Get-ADGroup -Filter {{ Name -eq $g }})) {{ New-ADGroup -Name $g -GroupScope Global -GroupCategory Security; P "group $g created" }} }}
 foreach ($u in @({users})) {{
-    $path = $null; if ($u.ou) {{ $parts = $u.ou -split '/'; [array]::Reverse($parts); $path = ($parts | ForEach-Object {{ "OU=$_" }}) -join ',' }}
+    $un = $u.n
+    $path = $null; if ($u.ou) {{ $parts = @($u.ou -split '/' | Where-Object {{ $_ }}); [array]::Reverse($parts); $path = ($parts | ForEach-Object {{ "OU=$(Esc-Dn $_)" }}) -join ',' }}
     $path = if ($path) {{ "$path,$dn" }} else {{ "CN=Users,$dn" }}
-    if (-not (Get-ADUser -Filter "SamAccountName -eq '$($u.n)'")) {{ New-ADUser -Name $u.n -SamAccountName $u.n -UserPrincipalName "$($u.n)@$((Get-ADDomain).DNSRoot)" -Path $path -AccountPassword (ConvertTo-SecureString $u.p -AsPlainText -Force) -Enabled $true; P "user $($u.n) created" }}
-    foreach ($g in $u.g) {{ Add-ADGroupMember -Identity $g -Members $u.n; P "user $($u.n) in $g" }}
+    if (-not (Get-ADUser -Filter {{ SamAccountName -eq $un }})) {{ New-ADUser -Name $un -SamAccountName $un -UserPrincipalName "$un@$((Get-ADDomain).DNSRoot)" -Path $path -AccountPassword (ConvertTo-SecureString $u.p -AsPlainText -Force) -Enabled $true; P "user $un created" }}
+    foreach ($g in $u.g) {{ Add-ADGroupMember -Identity $g -Members $un; P "user $un in $g" }}
 }}
 'RESULT: done'"#, ous = list(&strs("ous")), groups = list(&strs("groups")), users = users.join(","))
         }
-        "dhcp" => format!(r#"if (Need-Features 'DHCP') {{ 'RESULT: reboot'; return }}
+        "dhcp" => {
+            if !(1..=32).contains(&plen) { return Err("prefix_length must be 1-32".into()); }
+            let (st, en, rt, dns) = (req("scope_start")?, req("scope_end")?, s("router"), strs("dns"));
+            check_ip("scope_start", &st)?;
+            check_ip("scope_end", &en)?;
+            if !rt.is_empty() { check_ip("router", &rt)?; }
+            for d in &dns { check_ip("dns", d)?; }
+            format!(r#"if (Need-Features 'DHCP') {{ 'RESULT: reboot'; return }}
 $start = {st}; $end = {en}; $mask = (0..3 | ForEach-Object {{ 256 - [math]::Pow(2, 8 - [math]::Min(8, [math]::Max(0, {plen} - 8 * $_))) }}) -join '.'
 $net = [ipaddress](([ipaddress]$start).Address -band ([ipaddress]$mask).Address)
 $net = $net.IPAddressToString
@@ -127,12 +149,14 @@ $fq = [Net.Dns]::GetHostEntry('').HostName; $ip = (Get-NetIPAddress -AddressFami
 if (-not (Get-DhcpServerInDC | Where-Object IPAddress -eq $ip)) {{ Add-DhcpServerInDC -DnsName $fq -IPAddress $ip; P "authorized $fq ($ip) in AD" }}
 Add-DhcpServerSecurityGroup -ErrorAction SilentlyContinue; Restart-Service DHCPServer
 P "dhcp scope $net active; authorized: $((Get-DhcpServerInDC | ForEach-Object DnsName) -join ', ')"
-'RESULT: done'"#, st = q(&req("scope_start")?), en = q(&req("scope_end")?), rt = q(&s("router")), dns = list(&strs("dns")), dom = q(&s("domain"))),
+'RESULT: done'"#, st = q(&st), en = q(&en), rt = q(&rt), dns = list(&dns), dom = q(&s("domain")))
+        }
         "ca" => format!(r#"if (Need-Features 'ADCS-Cert-Authority') {{ 'RESULT: reboot'; return }}
 if (Get-Service CertSvc -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running') {{ P "CA $((certutil -cainfo name | Select-String 'CA name').Line)"; 'RESULT: done'; return }}
-Install-AdcsCertificationAuthority -CAType EnterpriseRootCa -CACommonName {cn} -Credential (Cred {u} {p}) -KeyLength 2048 -HashAlgorithmName SHA256 -ValidityPeriod Years -ValidityPeriodUnits 5 -Force | Out-Null
-P "Enterprise Root CA {cn0} installed"
-'RESULT: done'"#, cn = q(&req("ca_name")?), cn0 = req("ca_name")?.replace(['\'', '"', '`', '$'], ""), u = q(&req("user")?), p = q(&req("password")?)),
+$cn = {cn}
+Install-AdcsCertificationAuthority -CAType EnterpriseRootCa -CACommonName $cn -Credential (Cred {u} {p}) -KeyLength 2048 -HashAlgorithmName SHA256 -ValidityPeriod Years -ValidityPeriodUnits 5 -Force | Out-Null
+P "Enterprise Root CA $cn installed"
+'RESULT: done'"#, cn = q(&req("ca_name")?), u = q(&req("user")?), p = q(&req("password")?)),
         "features" => {
             let n = strs("names");
             if n.is_empty() || !n.iter().all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))) { return Err("names: feature names (letters, digits, - _ .)".into()); }
@@ -149,10 +173,11 @@ fn run(store: &Store, a: &Value) -> Result<String, String> {
     let sc = script(a)?;
     let role = a["role"].as_str().unwrap_or("");
     // PowerShell error text quotes the failing line, which can hold a password: never return or log one
-    let secrets: Vec<String> = ["password", "safe_mode_password"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str))
+    let mut secrets: Vec<String> = ["password", "safe_mode_password"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str))
         .chain(a.get("users").and_then(Value::as_array).into_iter().flatten().filter_map(|u| u.get("password").and_then(Value::as_str)))
-        .filter(|p| !p.is_empty()).flat_map(|p| { let e = q(p); [p.to_string(), e[1..e.len() - 1].to_string()] }).collect(); // as typed, and as the script quotes it
-    let redact = |t: &str| secrets.iter().fold(t.to_string(), |t, p| t.replace(p.as_str(), "********"));
+        .filter(|p| p.len() >= 4).flat_map(|p| { let e = q(p); [p.to_string(), e[1..e.len() - 1].to_string()] }).collect(); // as typed, and as the script quotes it
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let redact = |t: &str| redact_secrets(t, &secrets);
     let end = Instant::now() + Duration::from_secs(a.get("timeout_s").and_then(Value::as_u64).unwrap_or(3600).clamp(60, 4 * 3600));
     let log_path = store.vm_dir(name).join("windows-role.log");
     let mut progress = Vec::new();
@@ -166,7 +191,11 @@ fn run(store: &Store, a: &Value) -> Result<String, String> {
     for round in 1..=6 {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() { return Err(format!("{role}: timed out\n{}", progress.join("\n"))); }
-        let (code, out, err) = store.agent_call(name, "exec", &sc, "", left).map_err(|e| redact(&e))?;
+        let (code, out, err) = store.agent_call(name, "exec_stdin", &sc, "", left).map_err(|e| {
+            if e.contains("unknown op") {
+                format!("{name}: its guest agent is too old to take scripts on stdin (rhyper does not put passwords on a command line); update it with vm_agent_install")
+            } else { redact(&e) }
+        })?;
         let (out, err) = (redact(&out), redact(&err));
         for l in out.lines().filter_map(|l| l.trim().strip_prefix("PROGRESS: ")) { note(l, &mut progress); }
         let result = out.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT: ").map(str::to_string));
@@ -174,9 +203,11 @@ fn run(store: &Store, a: &Value) -> Result<String, String> {
             Some("done") if code == 0 => return Ok(serde_json::to_string_pretty(&json!({ "role": role, "done": true, "rounds": round, "progress": progress })).unwrap()),
             Some("reboot") => {
                 note(&format!("round {round}: rebooting the guest (output: {})", out.trim().replace('\n', " / ")), &mut progress);
+                // capture boot time before rebooting so slow feature shutdowns don't match the pre-reboot agent
+                let prev_boot = boot_time(store, name);
                 let _ = store.agent_call(name, "exec", "shutdown.exe /r /t 5 /f /d p:4:1", "", Duration::from_secs(60));
-                std::thread::sleep(Duration::from_secs(60));
-                wait_agent(store, name, end)?;
+                std::thread::sleep(Duration::from_secs(15));
+                wait_agent(store, name, end, prev_boot.as_deref())?;
                 note("agent back after reboot", &mut progress);
             }
             _ => return Err(format!("{role} failed (exit {code}): {}\n{}\n{}", err.trim(), out.trim(), progress.join("\n"))),
@@ -185,10 +216,21 @@ fn run(store: &Store, a: &Value) -> Result<String, String> {
     Err(format!("{role}: still asking for a reboot after 6 rounds\n{}", progress.join("\n")))
 }
 
-/// Polls the agent until it answers (the stale connection is dropped on the first failure).
-fn wait_agent(store: &Store, name: &str, end: Instant) -> Result<(), String> {
+fn redact_secrets(t: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(t.to_string(), |acc, p| acc.replace(p.as_str(), "********"))
+}
+
+fn boot_time(store: &Store, name: &str) -> Option<String> {
+    store.agent_call(name, "exec", "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToFileTimeUtc()", "", Duration::from_secs(20))
+        .ok().filter(|(c, _, _)| *c == 0).map(|(_, o, _)| o.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Polls the agent until it answers with a boot time different from `prev_boot` (when known).
+fn wait_agent(store: &Store, name: &str, end: Instant, prev_boot: Option<&str>) -> Result<(), String> {
     while Instant::now() < end {
-        if store.agent_call(name, "exec", "'ok'", "", Duration::from_secs(30)).is_ok_and(|(c, o, _)| c == 0 && o.contains("ok")) { return Ok(()); }
+        if let Some(cur) = boot_time(store, name) {
+            if prev_boot.is_none_or(|p| p != cur) { return Ok(()); }
+        }
         std::thread::sleep(Duration::from_secs(10));
     }
     Err(format!("{name}: the agent did not come back after the reboot"))
@@ -205,6 +247,19 @@ mod tests {
         assert!(script(&json!({ "role": "features", "names": ["Web-Server; rm"] })).is_err());
         assert!(script(&json!({ "role": "nope" })).is_err());
         let u = script(&json!({ "role": "ad_objects", "users": [{ "name": "alice", "password": "p", "groups": ["G"] }] })).unwrap();
-        assert!(u.contains("n = 'alice'") && u.contains("g = @('G')"));
+        assert!(u.contains("$un = $u.n") && u.contains("Esc-Ldap") && u.contains("Esc-Dn") && u.contains("g = @('G')"));
+        // ca_name with Unicode right double quote is single-quoted, never interpolated into "..."
+        let ca = script(&json!({ "role": "ca", "ca_name": "LabCA\u{201D}; whoami; #", "user": "LAB\\Admin", "password": "pw" })).unwrap();
+        assert!(ca.contains("P \"Enterprise Root CA $cn installed\"") && ca.contains("$cn = 'LabCA\u{201D}; whoami; #'"));
+        // network and dhcp validate IPs, prefix_length and mtu
+        assert!(script(&json!({ "role": "network", "ip": "bad", "prefix_length": 24 })).is_err());
+        assert!(script(&json!({ "role": "network", "ip": "10.0.0.2", "prefix_length": 99 })).is_err());
+        assert!(script(&json!({ "role": "network", "ip": "10.0.0.2", "mtu": 100 })).is_err());
+        assert!(script(&json!({ "role": "dhcp", "scope_start": "10.0.0.10", "scope_end": "not-ip" })).is_err());
+        // short passwords are ignored by redaction and longer secrets win over prefixes
+        let mut secs = vec!["on".to_string(), "pass12".to_string(), "pass1234".to_string()];
+        secs.retain(|p| p.len() >= 4);
+        secs.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        assert_eq!(redact_secrets("RESULT: done pass1234 pass12", &secs), "RESULT: done ******** ********");
     }
 }

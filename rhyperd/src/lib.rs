@@ -58,13 +58,25 @@ pub fn beside_exe(name: &str) -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(|d| d.join(name)).filter(|p| p.is_file())
 }
 
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// NUL-terminated UTF-16 string for Win32 `*W` APIs.
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Non-empty environment variable value (`RHYPER_HOME=""` counts as unset, never the current folder).
+pub(crate) fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
 /// shortcut: paths come from env, then the install folder, then dev defaults; move to a config file when rhyperd runs as a service.
 pub fn store_from_env() -> vm::Store {
     vm::Store {
-        root: std::env::var_os("RHYPER_HOME").map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("ProgramData").unwrap_or("C:\\ProgramData".into())).join("rhyper").join("vms")
+        root: env_os("RHYPER_HOME").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env_os("ProgramData").unwrap_or("C:\\ProgramData".into())).join("rhyper").join("vms")
         }),
-        openvmm: std::env::var_os("RHYPER_OPENVMM")
+        openvmm: env_os("RHYPER_OPENVMM")
             .map(PathBuf::from)
             .or_else(|| beside_exe("openvmm.exe"))
             .unwrap_or_else(|| PathBuf::from(r"D:\BUILD\openvmm\target\debug\openvmm.exe")),

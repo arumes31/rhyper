@@ -1,20 +1,13 @@
 // Virtual switches view, New switch / Delete, the VM Settings switch select, and the disk tool dialogs.
 // Creates real HNS networks (private ones and one internal) and deletes them again.
 // Run the app with RHYPER_HOME / RHYPER_RUNTIME pointing at a temp dir (see README).
+import { mkdtempSync, existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { connectCdp, sleep } from "./cdp.mjs";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 5 * 60 * 1000);
 const PKG = String.raw`D:\BUILD\openvmm\.packages\underhill-deps-private\x64`;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-async function js(expr) {
-  const d = await new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, awaitPromise: true, returnByValue: true } })); });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(400); } return false; };
@@ -26,6 +19,7 @@ const open = (dlg) => js(`document.getElementById('${dlg}').open`);
 const err = (name) => js(`document.getElementById('${name}-error').hidden ? '' : document.getElementById('${name}-error').textContent`);
 const P1 = "uitest-sw-p1", P2 = "uitest-sw-p2", I1 = "uitest-sw-in";
 const created = [];
+const dir = mkdtempSync(join(tmpdir(), "rhyper-uidisk-"));
 
 try {
   await js(`location.reload()`); await sleep(3000);
@@ -33,10 +27,6 @@ try {
 
   // Disk tools
   {
-    const { mkdtempSync, existsSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const { tmpdir } = await import("node:os");
-    const dir = mkdtempSync(join(tmpdir(), "rhyper-uidisk-"));
     const vhd = join(dir, "new.vhd"), qcow = join(dir, "out.qcow2");
     check("New disk / Convert disk always enabled (no data-act)", await js(`!document.getElementById('newdisk').disabled && !document.getElementById('convdisk').disabled`));
     await js(`document.getElementById('newdisk').click()`);
@@ -132,6 +122,7 @@ try {
   for (const n of created) await js(`rhyper('switch_delete', { name: '${n}' }).catch(String)`).then((r) => console.log(`cleanup ${n}: ${r}`));
   await js(`rhyper('vm_delete', { name: 'uitest-swvm' }).catch(() => {})`);
   await js(`document.querySelector('.section[data-view=machines]').click()`);
+  rmSync(dir, { recursive: true, force: true });
 }
 
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASSED");

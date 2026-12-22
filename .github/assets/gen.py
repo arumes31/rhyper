@@ -1,6 +1,7 @@
-import sys, os, re
-out = sys.argv[1]
-os.makedirs(out, exist_ok=True)
+import sys, re
+from pathlib import Path
+out = Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=True)
 SANS = "'Segoe UI Variable','Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif"
 MONO = "ui-monospace,'Cascadia Mono',Consolas,Menlo,monospace"
 T = {
@@ -10,7 +11,7 @@ T = {
 RM = "@media (prefers-reduced-motion:reduce){*{animation:none!important}}"
 def grid(c, op):
     return f'<pattern id="g" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="{c}" stroke-width="1"/></pattern>', f'<rect width="100%" height="100%" fill="url(#g)" opacity="{op}"/>'
-def bgdefs(t, w):
+def bgdefs(t):
     return f'<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="{t["bg1"]}"/><stop offset=".5" stop-color="{t["bg2"]}"/><stop offset="1" stop-color="{t["bg3"]}"/></linearGradient><filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="48"/></filter>'
 def bg(t, w, h):
     return (f'<g class="sh"><rect x="-{w//2}" y="-{h//2}" width="{w*2}" height="{h*2}" fill="url(#bg)"/></g>'
@@ -21,7 +22,7 @@ BGCSS = (".sh{animation:sh 8s ease-in-out infinite alternate}@keyframes sh{from{
          ".b1{animation:bm 8s ease-in-out infinite alternate}.b2{animation:bm 8s ease-in-out -3s infinite alternate-reverse}.b3{animation:bm 8s ease-in-out -5s infinite alternate}"
          "@keyframes bm{from{transform:translate(0,0)}to{transform:translate(40px,-24px)}}")
 # logo mark: the dragon knot from ui/src/logo.svg (viewBox 1000), faded in
-LOGO = re.search(r' d="([^"]+)"', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../ui/src/logo.svg"), encoding="utf-8").read()).group(1)
+LOGO = re.search(r' d="([^"]+)"', (Path(__file__).resolve().parent / "../../ui/src/logo.svg").read_text(encoding="utf-8")).group(1)
 def mark(t, x, y, s):
     return f'<g transform="translate({x} {y}) scale({s / 10})"><path class="mk" fill="{t["logo"]}" fill-rule="evenodd" d="{LOGO}"/></g>'
 MARKCSS = ".mk{animation:fade 1s .1s backwards}@keyframes fade{from{opacity:0}}"
@@ -47,10 +48,10 @@ for name, t in T.items():
             f'<rect class="ca" x="{tx+8+int(n*cw)}" y="204" width="3" height="24" fill="{t["acc2"]}"/>'
             f'<text class="sub" x="{tx+4}" y="262" font-family="{SANS}" font-size="16" fill="{t["mut"]}">rhyperd service · MCP tools · desktop app · guest agents · WSL and Docker Desktop keep working</text>')
     body = bg(t, W, H) + gr + fg_
+    defs = bgdefs(t) + gd + f'<clipPath id="c"><rect class="ty" x="{tx}" y="196" width="{tw+4}" height="36" style="transform-origin:{tx}px 0"/></clipPath>'
     if name == 'dark' and len(sys.argv) > 2:  # social preview source (1280x640), not committed
-        open(sys.argv[2], "w", encoding="utf-8").write(svg(W, 640, css, bg(t, W, 640) + gr + f'<g transform="translate(0 160)">{fg_}</g>', bgdefs(t, W) + gd + f'<clipPath id="c"><rect class="ty" x="{tx}" y="196" width="{tw+4}" height="36"/></clipPath>', "rhyper"))
-    defs = bgdefs(t, W) + gd + f'<clipPath id="c"><rect class="ty" x="{tx}" y="196" width="{tw+4}" height="36" style="transform-origin:{tx}px 0"/></clipPath>'
-    open(f"{out}/banner-{name}.svg", "w", encoding="utf-8").write(svg(W, H, css, body, defs, "rhyper: Hyper-V replacement for Windows 11, built on OpenVMM"))
+        Path(sys.argv[2]).write_text(svg(W, 640, css, bg(t, W, 640) + gr + f'<g transform="translate(0 160)">{fg_}</g>', defs, "rhyper"), encoding="utf-8")
+    (out / f"banner-{name}.svg").write_text(svg(W, H, css, body, defs, "rhyper: Hyper-V replacement for Windows 11, built on OpenVMM"), encoding="utf-8")
 
     # features 3x2
     FE = [("OpenVMM on WHP", "VMs run on OpenVMM over the Windows", "Hypervisor Platform; WSL 2 keeps working"),
@@ -72,7 +73,7 @@ for name, t in T.items():
                   f'<text x="28" y="112" font-family="{SANS}" font-size="22" font-weight="600" fill="{t["fg"]}">{h1}</text>'
                   f'<text x="28" y="140" font-family="{SANS}" font-size="15" fill="{t["mut"]}">{l1.replace("&","&amp;")}</text>'
                   f'<text x="28" y="162" font-family="{SANS}" font-size="15" fill="{t["mut"]}">{l2}</text></g></g>')
-    open(f"{out}/features-{name}.svg", "w", encoding="utf-8").write(svg(W, H, css, bg(t, W, H) + gr + cards, bgdefs(t, W) + gd, "rhyper features"))
+    (out / f"features-{name}.svg").write_text(svg(W, H, css, bg(t, W, H) + gr + cards, bgdefs(t) + gd, "rhyper features"), encoding="utf-8")
 
     # how it works: 4 steps
     ST = [("Install", "scripts/install.ps1", "builds and installs"), ("rhyperd", "Windows service", "owns every VM"),
@@ -90,4 +91,4 @@ for name, t in T.items():
                  f'<text x="24" y="110" font-family="{SANS}" font-size="24" font-weight="600" fill="{t["fg"]}">{h1}</text>'
                  f'<text x="24" y="138" font-family="{MONO}" font-size="14" fill="{t["acc2"]}">{l1}</text>'
                  f'<text x="24" y="160" font-family="{SANS}" font-size="15" fill="{t["mut"]}">{l2}</text></g></g>')
-    open(f"{out}/how-it-works-{name}.svg", "w", encoding="utf-8").write(svg(W, H, css, body, bgdefs(t, W) + gd, "How rhyper works: install, rhyperd service, create a VM, run it on OpenVMM over WHP"))
+    (out / f"how-it-works-{name}.svg").write_text(svg(W, H, css, body, bgdefs(t) + gd, "How rhyper works: install, rhyperd service, create a VM, run it on OpenVMM over WHP"), encoding="utf-8")

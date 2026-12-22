@@ -71,7 +71,8 @@ pub fn preseed(d: Distro, o: &Opts) -> String {
         Distro::Kali => ("http.kali.org", "/kali", if o.desktop.unwrap_or(true) { "desktop-xfce, meta-default, standard" } else { "standard" }),
         _ => ("deb.debian.org", "/debian", if o.desktop.unwrap_or(false) { "standard, ssh-server, desktop, xfce-desktop" } else { "standard, ssh-server" }),
     };
-    let late = format!("cp -r /rhyper /target/tmp/rhyper; in-target sh /tmp/rhyper/install.sh; rm -rf /target/tmp/rhyper; {}", serial("agent-installed"));
+    let key = o.ssh_key.as_ref().map(|k| format!(" && mkdir -p /target/home/{u}/.ssh && printf '%s\\n' '{k}' > /target/home/{u}/.ssh/authorized_keys && chmod 700 /target/home/{u}/.ssh && chmod 600 /target/home/{u}/.ssh/authorized_keys && in-target chown -R {u}:{u} /home/{u}/.ssh", u = o.user)).unwrap_or_default();
+    let late = format!("cp -r /rhyper /target/tmp/rhyper && in-target sh /tmp/rhyper/install.sh && rm -rf /target/tmp/rhyper{key} && {} || echo 'RHYPER-SETUP-FAILED: preseed late_command failed' > /dev/ttyS0", serial("agent-installed"));
     let mut p = String::new();
     let mut l = |k: &str, t: &str, v: &str| p.push_str(&format!("d-i {k} {t} {v}\n"));
     l("debian-installer/locale", "string", "en_US.UTF-8");
@@ -128,7 +129,7 @@ pub fn preseed(d: Distro, o: &Opts) -> String {
 pub fn alpine(o: &Opts) -> (String, String) {
     let answers = format!("KEYMAPOPTS=\"us us\"\nHOSTNAMEOPTS={}\nDEVDOPTS=mdev\nINTERFACESOPTS=\"auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n\"\n\
         DNSOPTS=none\nTIMEZONEOPTS=UTC\nPROXYOPTS=none\nAPKREPOSOPTS=\"http://dl-cdn.alpinelinux.org/alpine/$(case $(cat /etc/alpine-release) in (*_alpha*|*_git*) echo edge;; (*) echo v$(cut -d. -f1,2 /etc/alpine-release);; esac)/main\"\nUSEROPTS=none\nSSHDOPTS=openssh\nNTPOPTS=none\nDISKOPTS=\"-m sys {}\"\nLBUOPTS=none\nAPKCACHEOPTS=none\n", o.host, o.disk);
-    let key = o.ssh_key.as_ref().map(|k| format!("mkdir -p /mnt/home/{u}/.ssh; echo '{k}' > /mnt/home/{u}/.ssh/authorized_keys; chroot /mnt chown -R {u}:{u} /home/{u}/.ssh\n", u = o.user)).unwrap_or_default();
+    let key = o.ssh_key.as_ref().map(|k| format!("mkdir -p /mnt/home/{u}/.ssh && echo '{k}' > /mnt/home/{u}/.ssh/authorized_keys && chmod 700 /mnt/home/{u}/.ssh && chmod 600 /mnt/home/{u}/.ssh/authorized_keys && chroot /mnt chown -R {u}:{u} /home/{u}/.ssh\n", u = o.user)).unwrap_or_default();
     let script = format!("#!/bin/sh\n# rhyper: unattended Alpine install, run from the seed on /s\nset -e\n{}\n\
         trap \"echo 'RHYPER-SETUP-FAILED: setup-alpine failed' > /dev/ttyS0\" EXIT\n\
         ERASE_DISKS={d} setup-alpine -e -f /s/answers\n\
@@ -138,7 +139,7 @@ pub fn alpine(o: &Opts) -> (String, String) {
         chroot /mnt sh /tmp/rhyper/install.sh; rm -rf /mnt/tmp/rhyper\n\
         apk --root /mnt add curl sudo || true\n\
         chroot /mnt adduser -D -s /bin/sh {u}\nchroot /mnt addgroup {u} wheel\n\
-        mkdir -p /mnt/etc/sudoers.d; echo '%wheel ALL=(ALL:ALL) ALL' > /mnt/etc/sudoers.d/wheel\n\
+        mkdir -p /mnt/etc/sudoers.d; echo '%wheel ALL=(ALL:ALL) ALL' > /mnt/etc/sudoers.d/wheel; chmod 440 /mnt/etc/sudoers.d/wheel\n\
         printf '%s\\n' 'root:{h}' '{u}:{h}' | chroot /mnt chpasswd -e\n{key}\
         umount /mnt\n{}\ntrap - EXIT\npoweroff\n", serial("installing"), serial("agent-installed"), u = o.user, h = o.hash, d = o.disk);
     (answers, script)
@@ -159,24 +160,28 @@ pub fn kickstart(d: Distro, o: &Opts) -> String {
         zerombr\nclearpart --all --initlabel\nautopart --type=plain\nbootloader\nfirstboot --disable\n{gui}poweroff\n\
         %packages\n{env}\ncurl\n%end\n\
         %pre\n{start}\n%end\n\
-        %post --nochroot\nmkdir -p /run/rhyper-seed /mnt/sysimage/tmp/rhyper\nmount -o ro /dev/disk/by-label/OEMDRV /run/rhyper-seed\n\
+        %post --nochroot\nset -e\ntrap \"echo 'RHYPER-SETUP-FAILED: kickstart post failed' > /dev/ttyS0\" EXIT\nmkdir -p /run/rhyper-seed /mnt/sysimage/tmp/rhyper\nmount -o ro /dev/disk/by-label/OEMDRV /run/rhyper-seed\n\
         cp /run/rhyper-seed/install.sh /run/rhyper-seed/agent.pub /run/rhyper-seed/rhyper-agent /run/rhyper-seed/rhyper-agent.service /run/rhyper-seed/rhyper-agent.openrc /mnt/sysimage/tmp/rhyper/\n\
-        chroot /mnt/sysimage sh /tmp/rhyper/install.sh && chroot /mnt/sysimage restorecon -R /usr/local/bin /etc/rhyper /etc/systemd/system 2>/dev/null; rm -rf /mnt/sysimage/tmp/rhyper\n\
-        {done}\n%end\n\
+        chroot /mnt/sysimage sh /tmp/rhyper/install.sh && (chroot /mnt/sysimage restorecon -R /usr/local/bin /etc/rhyper /etc/systemd/system 2>/dev/null || true) && rm -rf /mnt/sysimage/tmp/rhyper\n\
+        {done}\ntrap - EXIT\n%end\n\
         %onerror\necho 'RHYPER-SETUP-FAILED: anaconda failed' > /dev/ttyS0\n%end\n",
         h = o.host, u = o.user, hash = o.hash, gui = if o.desktop.unwrap_or(false) { "xconfig --startxonboot\n" } else { "" },
         start = serial("installing"), done = serial("agent-installed"))
 }
 
 /// What is typed at GRUB's command line (after 'c'), one line each; Alpine boots straight to its login instead.
-pub fn grub_lines(d: Distro) -> Vec<&'static str> {
+pub fn grub_lines(d: Distro, desktop: bool) -> Vec<&'static str> {
     match d {
         Distro::Ubuntu => vec!["linux /casper/vmlinuz autoinstall ---", "initrd /casper/initrd", "boot"],
         Distro::Debian => vec!["search --no-floppy --set=s --file /rhyper.cpio",
             "linux /install.amd/vmlinuz priority=critical ---", "initrd /install.amd/initrd.gz ($s)/rhyper.cpio", "boot"],
         // Kali's own simple-cdd preseed and profiles install the desktop from the disc; ours answers the rest
         Distro::Kali => vec!["search --no-floppy --set=s --file /rhyper.cpio",
-            "linux /install.amd/vmlinuz net.ifnames=0 preseed/file=/cdrom/simple-cdd/default.preseed simple-cdd/profiles=kali,offline desktop=xfce priority=critical ---",
+            if desktop {
+                "linux /install.amd/vmlinuz net.ifnames=0 preseed/file=/cdrom/simple-cdd/default.preseed simple-cdd/profiles=kali,offline desktop=xfce priority=critical ---"
+            } else {
+                "linux /install.amd/vmlinuz net.ifnames=0 preseed/file=/cdrom/simple-cdd/default.preseed simple-cdd/profiles=kali,offline priority=critical ---"
+            },
             "initrd /install.amd/initrd.gz ($s)/rhyper.cpio", "boot"],
         Distro::Alpine | Distro::Fedora | Distro::Rocky => vec![],
     }
@@ -272,14 +277,14 @@ fn drive_alpine(port: u16, deadline: Instant) -> Result<(), String> {
 
 /// The last RHYPER-SETUP line of the serial log: Ok(phase) or Err(failure).
 fn progress(store: &Store, name: &str) -> Result<Option<String>, String> {
-    let log = std::fs::read(store.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let log = crate::windows::read_tail_bytes(&store.serial_log(name), 4 << 20);
     let v = crate::windows::parse_status(&log, 1);
     if let Some(f) = v["failed"].as_str() { return Err(f.to_string()); }
     Ok(log.contains("RHYPER-SETUP: phase=").then(|| v["phase"].as_str().unwrap_or("").to_string()))
 }
 
 /// The background part: boot driving, waiting for the installer, detaching the media, first boot from disk.
-fn watch(store: &Store, name: &str, d: Distro, vnc: u16, media: &[String]) -> Result<String, String> {
+fn watch(store: &Store, name: &str, d: Distro, desktop: bool, vnc: u16, media: &[String]) -> Result<String, String> {
     let job = |m: String| crate::linux::job(name, false, m);
     job("booting the installer".into());
     let deadline = Instant::now() + Duration::from_secs(600);
@@ -287,7 +292,7 @@ fn watch(store: &Store, name: &str, d: Distro, vnc: u16, media: &[String]) -> Re
         Distro::Alpine => drive_alpine(vnc, deadline)?,
         // GRUB's default entry boots Anaconda, which finds ks.cfg on the OEMDRV disc by itself
         Distro::Fedora | Distro::Rocky => {}
-        _ => drive_grub(vnc, &grub_lines(d), deadline)?,
+        _ => drive_grub(vnc, &grub_lines(d, desktop), deadline)?,
     }
     let started = Instant::now();
     job("installer started; waiting for its first progress line on COM1".into());
@@ -301,7 +306,7 @@ fn watch(store: &Store, name: &str, d: Distro, vnc: u16, media: &[String]) -> Re
         }
         if started.elapsed() > Duration::from_secs(4 * 3600) { return Err("the installer has run for 4 hours".into()); }
     }
-    let log = std::fs::read(store.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let log = crate::windows::read_tail_bytes(&store.serial_log(name), 4 << 20);
     if !seen || !log.contains("phase=agent-installed") { return Err("the VM stopped before the installer finished (no agent-installed on COM1)".into()); }
     // the installer powered off: boot from the disk, without the ISO and the seed (it holds the password hash)
     let mins = started.elapsed().as_secs() / 60;
@@ -350,9 +355,18 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         return Err("user: lowercase letters, digits, '_' or '-', not root".into());
     }
     let host = s("hostname").unwrap_or(&name).to_string();
-    if host.is_empty() || host.len() > 63 || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("hostname: letters, digits or '-'".into()); }
+    if host.is_empty() || host.len() > 63 || host.starts_with('-') || host.ends_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("hostname: 1-63 letters, digits or '-', not starting or ending with '-'".into());
+    }
     let ssh_key = s("ssh_key").map(str::to_string);
-    if let Some(k) = &ssh_key { if k.contains(['\n', '\r', '\'']) || !k.starts_with("ssh-") && !k.starts_with("ecdsa-") { return Err("ssh_key: one OpenSSH public key line".into()); } }
+    if let Some(k) = &ssh_key {
+        if k.contains(['\n', '\r', '\'', '"', '\\', '`', '$']) || (!k.starts_with("ssh-") && !k.starts_with("ecdsa-")) {
+            return Err("ssh_key: one OpenSSH public key line without quotes, \\, ` or $".into());
+        }
+    }
+    if !a.get("start").and_then(Value::as_bool).unwrap_or(true) {
+        return Err("ISO installs require start: true (they boot the installer immediately)".into());
+    }
     let mut settings: Settings = crate::mcp::settings_arg(a, Default::default())?;
     // nested_virt VMs run on the BIOS chipset (no VMBus: VGA and IDE); the image boots either way
     if settings.nested_virt { settings.firmware = "bios".into(); settings.virtio_root = true; }
@@ -367,11 +381,12 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
     crate::linux::install_defaults(&mut settings)?;
     let vnc = settings.vnc_port.unwrap();
     let hash = crate::linux::hash_password(password)?;
+    let desktop = a.get("desktop").and_then(Value::as_bool).unwrap_or(d == Distro::Kali);
     let o = Opts { host, user, hash, ssh_key, desktop: a.get("desktop").and_then(Value::as_bool), disk: if settings.virtio_root_disk() { "/dev/vda" } else { "/dev/sda" } };
     let num = |k: &str, def: u64| a.get(k).and_then(Value::as_u64).unwrap_or(def);
     let gb = num("disk_gb", if d == Distro::Kali || o.desktop == Some(true) || iso.to_ascii_lowercase().contains("desktop") { 40 } else { 20 });
+    if !(1..=65536).contains(&gb) { return Err("disk_gb must be 1-65536".into()); }
     let dir = store.vm_dir(&name);
-    let start = a.get("start").and_then(Value::as_bool).unwrap_or(true);
     let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
     let made = std::cell::Cell::new(false);
     let r = (|| -> Result<String, String> {
@@ -392,23 +407,27 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         // create first: it makes the VM's agent key, whose public half goes on the seed
         store.create(vm)?;
         let files = seed_files(d, &o, crate::agent_media::files(store, &name, "linux")?);
-        crate::agent_media::build_iso(&files, &seed, match d { Distro::Ubuntu => "cidata", Distro::Fedora | Distro::Rocky => "OEMDRV", _ => "RHYPERSEED" })?;
-        crate::agent_media::private(&seed)?; // the password hash
-        if !start { return Ok(format!("created {name}; it does not install by itself: delete it and run vm_install_linux with start: true to install")); }
+        crate::agent_media::build_iso(&files, &seed, match d { Distro::Ubuntu => "cidata", Distro::Fedora | Distro::Rocky => "OEMDRV", _ => "RHYPERSEED" }, true)?;
         store.start_picked_vnc(&name, force, a.get("vnc_port").is_none())?;
         Ok(String::new())
     })();
     // the port the VM really got (start_picked_vnc may have picked another)
     let vnc = if r.is_ok() { store.load(&name).ok().and_then(|v| v.settings.vnc_port).unwrap_or(vnc) } else { vnc };
     let msg = match r {
-        Err(e) => { if made.get() && !store.exists(&name) { let _ = std::fs::remove_dir_all(&dir); } return Err(e); }
+        Err(e) => {
+            if made.get() {
+                store.abandon_dir(&dir);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            return Err(e);
+        }
         Ok(m) if !m.is_empty() => return Ok(m),
         Ok(_) => format!("{name} started from {iso} ({d:?}, VNC 127.0.0.1:{vnc}); the installer runs unattended and powers off, then the VM boots from its disk. Poll vm_install_status"),
     };
     let (store, media) = (Store { root: store.root.clone(), openvmm: store.openvmm.clone() }, vec![iso, dir.join("seed.iso").display().to_string()]);
     crate::linux::job(&name, false, "booting the installer");
     std::thread::spawn(move || {
-        let r = watch(&store, &name, d, vnc, &media);
+        let r = watch(&store, &name, d, desktop, vnc, &media);
         crate::linux::job(&name, true, r.unwrap_or_else(|e| format!("failed: {e}")));
     });
     Ok(msg)
@@ -457,7 +476,11 @@ mod tests {
         let (a, s) = alpine(&o());
         assert!(a.contains("DISKOPTS=\"-m sys /dev/sda\"") && s.contains("ERASE_DISKS=/dev/sda setup-alpine -e -f /s/answers") && s.contains("'ann:$6$salt$hash'"));
         assert!(a.contains("APKREPOSOPTS=\"http://dl-cdn.alpinelinux.org/alpine/$(case $(cat /etc/alpine-release) in (*_alpha*|*_git*) echo edge;; (*) echo v$(cut -d. -f1,2 /etc/alpine-release);; esac)/main\""), "no mirror list needed: {a}");
-        assert!(grub_lines(Distro::Kali)[2].ends_with("($s)/rhyper.cpio"));
+        assert!(grub_lines(Distro::Kali, true)[2].ends_with("($s)/rhyper.cpio"));
+        assert!(grub_lines(Distro::Kali, true)[1].contains("desktop=xfce"));
+        assert!(!grub_lines(Distro::Kali, false)[1].contains("desktop=xfce"));
+        let ps_key = preseed(Distro::Debian, &Opts { ssh_key: Some("ssh-ed25519 AAAA u@h".into()), ..o() });
+        assert!(ps_key.contains("authorized_keys") && ps_key.contains("chmod 600"));
         let k = kickstart(Distro::Fedora, &Opts { desktop: Some(true), ..o() });
         assert!(k.contains("user --name=ann --groups=wheel --iscrypted --password=$6$salt$hash\n") && k.contains("@^workstation-product-environment") && k.contains("\npoweroff\n"));
         assert!(kickstart(Distro::Rocky, &o()).contains("@^minimal-environment"));

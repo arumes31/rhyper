@@ -3,7 +3,7 @@ on:
   push: { branches: [main] }
   pull_request:
 permissions: { contents: read }
-concurrency: { group: "${{ github.workflow }}-${{ github.ref }}", cancel-in-progress: true }
+concurrency: { group: "${{ github.workflow }}-${{ github.ref }}", cancel-in-progress: ${{ github.ref != 'refs/heads/main' }} }
 
 jobs:
   rust:
@@ -14,9 +14,9 @@ jobs:
       matrix:
         crate: [rhyperd, agent, ui/src-tauri]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup component add clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { workspaces: "${{ matrix.crate }}" }
       - name: clippy
         working-directory: ${{ matrix.crate }}
@@ -25,9 +25,33 @@ jobs:
         working-directory: ${{ matrix.crate }}
         # rhyperd's e2e suite boots real VMs: unit tests only
         run: ${{ matrix.crate == 'rhyperd' && 'cargo test --lib --locked' || 'cargo test --locked' }}
+      - name: install.tests.ps1 (Windows PowerShell 5.1)
+        if: matrix.crate == 'rhyperd'
+        shell: powershell
+        run: .\scripts\install.tests.ps1
+      - name: install.tests.ps1 (PowerShell 7)
+        if: matrix.crate == 'rhyperd'
+        shell: pwsh
+        run: .\scripts\install.tests.ps1
+
+  agent-linux:
+    runs-on: ubuntu-latest
+    env: { RUSTUP_TOOLCHAIN: stable }
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with: { workspaces: agent }
+      - name: clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo test --locked
 
   actionlint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: raven-actions/actionlint@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2

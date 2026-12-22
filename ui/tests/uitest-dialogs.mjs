@@ -1,31 +1,21 @@
 // New VM wizard (ISO, existing disk, Linux kernel, template) and the Settings dialog (every section).
 // Run the app with RHYPER_HOME / RHYPER_RUNTIME pointing at a temp dir (see README).
 // RHYPER_ISO: a real installer ISO (attached read-only); SHOT_DIR: where the 1920x1080 screenshots go.
-import { writeFileSync, mkdtempSync, existsSync } from "node:fs";
+import { writeFileSync, mkdtempSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { connectCdp, sleep } from "./cdp.mjs";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 6 * 60 * 1000);
 const PKG = String.raw`D:\BUILD\openvmm\.packages\underhill-deps-private\x64`;
 const ISO = process.env.RHYPER_ISO || String.raw`D:\ISO\ubuntu-26.04.1-live-server-amd64.iso`;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-const cdp = (method, params = {}) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
-async function js(expr) {
-  const d = await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, cdp, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(400); } return false; };
 const row = (n) => `[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === ${JSON.stringify(n)})`;
 const cell = (n, i) => js(`${row(n)}?.cells[${i}].textContent`);
 const cfg = (n) => js(`rhyper('vm_list').then(l => JSON.parse(l).find(v => v.vm.name === '${n}')?.vm)`);
+const ownedOut = !process.env.SHOT_DIR;
 const OUT = process.env.SHOT_DIR || mkdtempSync(join(tmpdir(), "rhyper-uidlg-shots-"));
 async function shot(name) {
   const d = await cdp("Page.captureScreenshot", { format: "png" });
@@ -205,6 +195,8 @@ try {
   for (const n of Object.values(V)) await js(`rhyper('vm_stop', { name: '${n}' }).catch(() => {}).then(() => rhyper('vm_delete', { name: '${n}' })).catch(() => {})`);
   await cdp("Emulation.clearDeviceMetricsOverride");
   await js(`refresh()`);
+  rmSync(dir, { recursive: true, force: true });
+  if (ownedOut) rmSync(OUT, { recursive: true, force: true });
 }
 console.log(`screenshots: ${OUT}`);
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASSED");

@@ -5,21 +5,10 @@
 import { writeFileSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { connectCdp, freePort, sleep } from "./cdp.mjs";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 8 * 60 * 1000);
 const OUT = process.env.SHOTS || tmpdir();
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-const cdp = (method, params = {}) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
-async function js(expr) {
-  const d = await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, cdp, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(400); } return false; };
@@ -41,10 +30,10 @@ const dir = mkdtempSync(join(tmpdir(), "rhyper-uidv-"));
 const VA = "uitest-dv-a", VB = "uitest-dv-b", VS = "uitest-dv-serial", VO = "uitest-dv-off", SW = "uitest-dv-sw";
 const VMS = [VA, VB, VS, VO];
 const blank = (n) => { const p = join(dir, n); writeFileSync(p, Buffer.alloc(1 << 20)); return p; };
-const port = 20000 + Math.floor(Math.random() * 10000);
+const portA = await freePort(), portB = await freePort();
 let swMade = false, diffDir = "";
 try {
-  for (const [i, n] of [VA, VB].entries()) await js(`rhyper('vm_create', { name: '${n}', memory_mb: 256, disk: ${JSON.stringify(blank(n + ".img"))}, vnc_port: ${port + i}, firmware: 'bios', network: ${!i} })`);
+  for (const [p, n, net] of [[portA, VA, true], [portB, VB, false]]) await js(`rhyper('vm_create', { name: '${n}', memory_mb: 256, disk: ${JSON.stringify(blank(n + ".img"))}, vnc_port: ${p}, firmware: 'bios', network: ${net} })`);
   await js(`rhyper('vm_create', { name: '${VS}', memory_mb: 256, disk: ${JSON.stringify(blank(VS + ".img"))}, firmware: 'bios' })`);
   await js(`rhyper('vm_create', { name: '${VO}', memory_mb: 256, disk: ${JSON.stringify(blank(VO + ".img"))}, firmware: 'bios', network: true })`);
   for (const n of [VA, VB, VS]) await js(`rhyper('vm_start', { name: '${n}' })`);

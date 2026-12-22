@@ -177,10 +177,16 @@ const V = () => VIEWS[view];
 const treeNodes = () => (typeof V().tree === "function" ? V().tree(rows) : V().tree);
 const currentNode = () => treeNodes().find((t) => !t.header && (t.key ?? t.label) === node) || treeNodes()[0];
 const current = () => rows.find((r) => r.id === selected);
-const det = { tab: "summary", guest: null, cps: null, guestBusy: false }; // details pane state
-let busy = false; // an action is running: no second action may interleave with it (e.g. Stop inside a Restart)
+const GB = 1073741824;
+const fmtB = (b, empty = "?", minMb = 0) => (b == null || b === "" ? empty : b >= GB ? `${(b / GB).toFixed(b >= 100 * GB ? 0 : 1)} GB` : `${Math.max(minMb, Math.round(b / 1048576))} MB`);
+const base = (p) => String(p || "").split(/[\\/]/).pop();
+
+const det = { tab: "summary", guest: null, cps: null, guestBusy: false, cpBusy: false }; // details pane state
+let busyCount = 0; // overlapping actions: no second action may interleave with one (e.g. Stop inside a Restart)
+Object.defineProperty(window, "busy", { get: () => busyCount > 0, configurable: true });
+const isBusy = () => busyCount > 0;
 const enabled = (act) => {
-  if (busy) return false;
+  if (isBusy()) return false;
   if (act === "new" || act === "addnode") return view === "machines";
   if (act === "newswitch") return view === "switches";
   if (act === "rmnode") return view === "machines" && !!currentNode().nodeName;
@@ -260,8 +266,8 @@ function rowEl(r, cols) {
     tr.onclick = () => select(r.id);
     tr.ondblclick = () => { select(r.id); run("terminal"); };
     tr.onkeydown = (e) => {
-      if (e.key === "Enter") run("terminal");
-      if (e.key === "Delete") run("delete");
+      if (e.key === "Enter") { if (selected !== r.id) select(r.id); run("terminal"); }
+      if (e.key === "Delete") { if (selected !== r.id) select(r.id); run("delete"); }
       if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
         e.preventDefault();
         const b = tr.getBoundingClientRect();
@@ -447,7 +453,7 @@ async function openTerminal(r) {
   term.focus();
   try {
     const sid = await invoke("term_open", { kind: view === "docker" ? "docker" : "wsl", id: r.id, cols: term.cols, rows: term.rows });
-    if (dock !== d) return invoke("term_close", { sid }); // closed while opening
+    if (dock !== d) { early.delete(sid); return invoke("term_close", { sid }).catch(() => {}); } // closed while opening
     d.sid = sid;
     // resizes during opening were dropped (no sid yet): sync the final size now
     invoke("term_resize", { sid, cols: term.cols, rows: term.rows }).catch(() => {});
@@ -460,7 +466,12 @@ async function openTerminal(r) {
 
 window.__TAURI__.event.listen("term-data", ({ payload: [sid, text] }) => {
   if (dock?.sid === sid) dock.term.write(text);
-  else early.set(sid, [...(early.get(sid) || []), text]);
+  else {
+    let q = early.get(sid);
+    if (!q) { q = []; early.set(sid, q); }
+    q.push(text);
+    if (q.length > 500) q.shift();
+  }
 });
 window.__TAURI__.event.listen("term-exit", ({ payload: sid }) => {
   if (dock?.sid === sid) dock.term.writeln("\r\n\x1b[90m[process exited]\x1b[0m");
@@ -580,6 +591,7 @@ async function screenshot() {
   if (!d?.rfb) return;
   try {
     const blob = await new Promise((res) => d.rfb.toBlob(res, "image/png"));
+    if (!blob) throw new Error("canvas unavailable");
     d.shot = await invoke("save_screenshot", { name: d.id.split(":").pop(), png: [...new Uint8Array(await blob.arrayBuffer())] });
     $("status").textContent = `Screenshot saved: ${d.shot}`;
     window.rhyperUI?.notify?.("success", `Screenshot saved: ${d.shot}`);
@@ -603,20 +615,22 @@ async function run(act) {
   if (act === "console") return openConsole(r);
   if (act === "checkpoint") return openCheckpoints(r);
   if (act === "settings") return window.rhyperUI.openSettings(r).catch(showError);
+  const targetView = view, targetId = r.id;
   const ask = V().confirm?.[act];
   if (ask && !confirm(ask(r))) return;
   // the delete commits only after the shell's Undo window (a toast) passes
   if (act === "delete" && window.rhyperUI?.undoWindow && !(await window.rhyperUI.undoWindow(`Delete ${r.name}`))) return;
-  busy = true;
+  if (view !== targetView) return;
+  busyCount++;
   render();
   $("status").textContent = `${act} ${r.name}…`;
   try {
     await task(`${act[0].toUpperCase()}${act.slice(1)} ${r.name}`, V().act(r, act));
-    if (act === "delete") selected = null;
+    if (act === "delete" && selected === targetId) selected = null;
   } catch (e) {
     showError(e);
   } finally {
-    busy = false;
+    busyCount = Math.max(0, busyCount - 1);
   }
   await refresh();
 }
@@ -647,7 +661,7 @@ async function refresh(tick) {
 }
 
 function switchView(v) {
-  if (v === view) return;
+  if (v === view) return Promise.resolve();
   if (dock?.mode !== "vnc") closeDock(); // console tabs stay open across views
   view = v;
   rows = [];
@@ -657,7 +671,7 @@ function switchView(v) {
   $("search").value = "";
   $("error").hidden = true;
   render();
-  refresh();
+  return refresh();
 }
 
 function switchRibbon(name) {
@@ -673,13 +687,14 @@ function switchRibbon(name) {
 }
 // the contextual tab: the HOME groups reduced to the actions that apply to the selection
 function buildCtxRibbon() {
+  const skip = new Set(["new", "addnode", "rmnode", "newswitch"]);
   const groups = [...$("ribbon-home").querySelectorAll(".group")].map((g) => {
-    const bs = [...g.querySelectorAll(".rb[data-act]")].filter((b) => enabled(b.dataset.act) && b.dataset.act !== "new");
+    const bs = [...g.querySelectorAll(".rb[data-act]")].filter((b) => enabled(b.dataset.act) && !skip.has(b.dataset.act));
     if (!bs.length) return null;
     const ng = g.cloneNode(false), nb = el("div", { className: "buttons" });
     bs.forEach((b) => { const c = b.cloneNode(true); c.disabled = false; c.addEventListener("click", () => run(b.dataset.act)); nb.append(c); });
     ng.append(nb);
-    const lbl = g.querySelector(".label, .glabel, .group-label"); if (lbl) ng.append(lbl.cloneNode(true));
+    const lbl = g.querySelector(".glabel"); if (lbl) ng.append(lbl.cloneNode(true));
     return ng;
   }).filter(Boolean);
   $("ribbon-ctx").replaceChildren(...groups);
@@ -758,7 +773,7 @@ $("addnode-form").addEventListener("submit", async (e) => {
 });
 
 // Checkpoints dialog (rhyper VMs with a disk; running ones pause for a checkpoint and restart to apply one)
-let cpVm = null;
+let cpVm = null, cpBusy = false;
 async function openCheckpoints(v) {
   cpVm = v;
   $("cp-form").reset();
@@ -767,28 +782,39 @@ async function openCheckpoints(v) {
   $("cp").showModal();
   await loadCheckpoints();
 }
+function setCpDisabled(on) {
+  $("cp-create").disabled = on;
+  $("cp-list").querySelectorAll("button").forEach((b) => { b.disabled = on; });
+}
 async function cpRun(op, checkpoint) {
+  if (cpBusy) return;
+  cpBusy = true;
+  setCpDisabled(true);
   $("cp-error").hidden = true;
   try {
     await task(`Checkpoint ${op} ${checkpoint}: ${cpVm.name}`, rhyper("vm_checkpoint", { ...vmArgs(cpVm), op, checkpoint }));
   } catch (err) {
     $("cp-error").textContent = String(err);
     $("cp-error").hidden = false;
+  } finally {
+    cpBusy = false;
   }
   await loadCheckpoints();
+  setCpDisabled(false);
 }
 async function loadCheckpoints() {
   let list = [];
   try { list = JSON.parse(await rhyper("vm_checkpoint", { ...vmArgs(cpVm), op: "list" })); } catch (err) { $("cp-error").textContent = String(err); $("cp-error").hidden = false; }
   $("cp-list").replaceChildren(...(list.length ? list.map((c) => {
-    const apply = el("button", { type: "button", textContent: "Apply" });
+    const apply = el("button", { type: "button", textContent: "Apply", disabled: cpBusy });
     apply.onclick = () => confirm(`Apply checkpoint ${c.name} to ${cpVm.name}? The disk's current contents are replaced; a running VM is turned off and started again.`) && cpRun("restore", c.name);
-    const del = el("button", { type: "button", textContent: "Delete" });
+    const del = el("button", { type: "button", textContent: "Delete", disabled: cpBusy });
     del.onclick = () => confirm(`Delete checkpoint ${c.name}?`) && cpRun("delete", c.name);
     return el("li", {}, [el("span", { textContent: c.name }), apply, del]);
   }) : [el("li", { className: "none", textContent: "No checkpoints yet." })]));
 }
-$("cp-close").addEventListener("click", () => { $("cp").close(); det.cps = null; renderDetails(); });
+$("cp-close").addEventListener("click", () => $("cp").close());
+$("cp").addEventListener("close", () => { det.cps = null; renderDetails(); });
 $("cp-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   await cpRun("create", e.target.cp.value.trim());
@@ -872,11 +898,11 @@ function renderDetails() {
   if (det.tab === "summary") {
     // guest info through the agent: once per VM start, one call at a time
     const key = `${r.id}:${c.pid}`;
-    if (r.running && r.agent && !r.paused && !busy && det.guest?.key !== key && !det.guestBusy) {
+    if (r.running && r.agent && !r.paused && !isBusy() && det.guest?.key !== key && !det.guestBusy) {
       det.guestBusy = true;
       det.guest = { key, text: "Asking the guest agent…" };
       rhyper("vm_guest_info", vmArgs(r)).then((t) => ({ key, info: JSON.parse(t) }), (e) => ({ key, text: String(e) }))
-        .then((g) => { det.guestBusy = false; if (det.guest?.key === key) { det.guest = g; renderDetails(); } });
+        .then((g) => { det.guestBusy = false; if (det.guest?.key === key) det.guest = g; renderDetails(); });
     }
     const g = r.running && r.agent && det.guest?.key === key ? det.guest : null;
     body = dl([
@@ -897,7 +923,7 @@ function renderDetails() {
   } else {
     if (!det.cps) loadDetCheckpoints(r);
     const list = det.cps?.list || [];
-    const act = (label, fn, off) => { const b = el("button", { type: "button", textContent: label, disabled: !!off || busy }); b.onclick = () => fn(); return b; };
+    const act = (label, fn, off) => { const b = el("button", { type: "button", textContent: label, disabled: !!off || isBusy() || det.cpBusy }); b.onclick = () => fn(); return b; };
     body = el("div", {}, [
       !c.disk ? el("p", { className: "hint", textContent: "This VM has no disk, so it has no checkpoints." })
       : !list.length ? el("p", { className: "hint", textContent: det.cps ? "No checkpoints yet. Create one with Checkpoint in the ribbon." : "Loading…" })
@@ -918,14 +944,24 @@ function renderDetails() {
   $("det-body").replaceChildren(body);
 }
 async function loadDetCheckpoints(r) {
-  det.cps = { id: r.id, list: null };
+  const cps = { id: r.id, list: null };
+  det.cps = cps;
   if (!r.cfg.disk) return;
-  try { det.cps.list = JSON.parse(await rhyper("vm_checkpoint", { ...vmArgs(r), op: "list" })); } catch (e) { detError(e); det.cps.list = []; }
-  if (det.id === r.id) renderDetails();
+  try {
+    const list = JSON.parse(await rhyper("vm_checkpoint", { ...vmArgs(r), op: "list" }));
+    if (det.cps === cps) cps.list = list;
+  } catch (e) {
+    if (det.cps === cps) { detError(e); cps.list = []; }
+  }
+  if (det.cps === cps) renderDetails();
 }
 async function detCp(r, args) {
+  if (det.cpBusy) return;
+  det.cpBusy = true;
   detError(null);
+  renderDetails();
   try { await task(`Checkpoint ${args.op} ${args.checkpoint}: ${r.name}`, rhyper("vm_checkpoint", { ...vmArgs(r), ...args })); } catch (e) { detError(e); }
+  finally { det.cpBusy = false; }
   await loadDetCheckpoints(r);
 }
 document.querySelectorAll("[data-det]").forEach((b) => b.addEventListener("click", () => { det.tab = b.dataset.det; if (det.tab === "cp") det.cps = null; detError(null); renderDetails(); }));

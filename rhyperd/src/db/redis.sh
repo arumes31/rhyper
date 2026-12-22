@@ -28,12 +28,13 @@ e_access() {
 # persist ACL changes in an ACL file (redis.conf is not writable by the redis user); the first time, the current users
 # move from redis.conf (user/requirepass lines) to /etc/redis/users.acl and Redis restarts
 save() {
-  if [ -n "$(R CONFIG GET aclfile | sed -n 2p)" ]; then R ACL SAVE >/dev/null; return; fi
-  R ACL LIST > /etc/redis/users.acl && chown redis:redis /etc/redis/users.acl && chmod 640 /etc/redis/users.acl
+  if [ -n "$(R CONFIG GET aclfile | sed -n 2p)" ]; then R ACL SAVE >/dev/null || return 1; return 0; fi
+  t=$(umask 027; mktemp /etc/redis/.users.acl.XXXXXX) || return 1
+  R ACL LIST > "$t" && [ -s "$t" ] && chown redis:redis "$t" && chmod 640 "$t" && mv -f "$t" /etc/redis/users.acl || { rm -f "$t"; return 1; }
   sed -i '/^user /d; /^requirepass /d' "$CONF"; setconf aclfile /etc/redis/users.acl
   systemctl restart "$UNIT" && sleep 1 && echo "redis: ACL users now persist in /etc/redis/users.acl (restarted)"
 }
-case "$ACTION" in install|detect|access) ;; *) login && e_access ;; esac
+case "$ACTION" in install|detect|access|service|logs|backups|upgrade|uninstall) ;; *) login && e_access ;; esac
 e_install() {
   need_apt
   if command -v redis-server >/dev/null; then echo "Redis already installed: $(redis-server --version)"; return 0; fi
@@ -81,7 +82,7 @@ e_health() {
 }
 e_databases() { n=$(R CONFIG GET databases | sed -n 2p); R INFO keyspace | tr -d '\r' | sed -n 's/^db\([0-9]*\):keys=\([0-9]*\).*/db\1|\2|keys/p'; echo "(of ${n:-16} numbered databases)" >&2; }
 e_db_create() { echo "Redis databases are numbered (db0-db15) and always exist"; }
-e_db_drop() { n=${DB#db}; R -n "$n" FLUSHDB && echo "flushed $DB"; }
+e_db_drop() { [ -n "$DB" ] || die "database is needed"; n=${DB#db}; R -n "$n" FLUSHDB && echo "flushed $DB"; }
 e_users() { R ACL LIST | awk '{print $2 "|" $3}'; }
 e_user_drop() { login && R ACL DELUSER "$U" >/dev/null && save && echo "dropped user $U"; }
 e_grant() {
@@ -91,19 +92,27 @@ e_grant() {
 }
 e_revoke() { R ACL SETUSER "$U" -@all >/dev/null && save && echo "revoked all commands of $U"; }
 e_backup() {
-  f=$(backup_path .rdb); t=$(R LASTSAVE); R BGSAVE >/dev/null
-  i=0; while [ "$(R LASTSAVE)" = "$t" ] && [ $i -lt 600 ]; do sleep 1; i=$((i + 1)); done
+  f=$(backup_path .rdb)
+  case "$(R BGSAVE)" in *"Background saving"*) ;; *) die "BGSAVE failed" ;; esac
+  i=0; while :; do
+    info=$(R INFO persistence | tr -d '\r')
+    printf '%s\n' "$info" | grep -q '^rdb_bgsave_in_progress:0$' && break
+    i=$((i + 1)); [ $i -lt 600 ] || die "BGSAVE timed out"
+    sleep 1
+  done
+  printf '%s\n' "$info" | grep -q '^rdb_last_bgsave_status:ok$' || die "BGSAVE failed"
   cp "$(R CONFIG GET dir | sed -n 2p)/$(R CONFIG GET dbfilename | sed -n 2p)" "$f" && echo "$f"
 }
 e_restore() {
   d=$(R CONFIG GET dir | sed -n 2p); n=$(R CONFIG GET dbfilename | sed -n 2p)
+  [ -n "$d" ] && [ -n "$n" ] || die "cannot determine Redis dir/dbfilename"
   [ "$(R CONFIG GET appendonly | sed -n 2p)" = yes ] && die "appendonly is on: Redis would load the AOF, not the backup"
   systemctl stop "$UNIT" && install -o redis -g redis -m 660 "$BK/$FILE" "$d/$n" && systemctl start "$UNIT" && echo "restored $FILE"
 }
 e_query() {
   o=$(mktemp)
   if [ "$WRITE" != 1 ]; then
-    bad=$(query_text | while read -r c rest; do
+    bad=$(query_text | tr -d '\r' | while read -r c rest || [ -n "$c" ]; do
       case "$(echo "$c" | tr a-z A-Z)" in ''|GET|MGET|EXISTS|TYPE|TTL|PTTL|KEYS|SCAN|DBSIZE|INFO|PING|HGET|HGETALL|HKEYS|HLEN|LRANGE|LLEN|SMEMBERS|SCARD|ZRANGE|ZCARD|STRLEN|XLEN|XRANGE|MEMORY|OBJECT|TIME|ECHO) ;; *) echo "$c" ;; esac
     done | head -1)
     [ -z "$bad" ] || { rm -f "$o"; die "$bad is not a read-only command: give write: true"; }
@@ -125,8 +134,9 @@ e_import() {
       case "$k" in ''|*[!0-9]*) die "cannot read the target database's size (DBSIZE failed)" ;; esac
       [ "$REPLACE" = 1 ] || [ "$k" = 0 ] || die "the target database holds $k keys: give replace: true and confirm: true"
       [ "$REPLACE" = 1 ] && R -n "$(n=${DB#db}; echo ${n:-0})" FLUSHDB >/dev/null
-      # an AOF is Redis commands in RESP: replay it
-      cat_src | R --pipe || return 1 ;;
+      # an AOF is Redis commands in RESP: stage first so decompression errors are not lost in a pipe
+      t=$(mktemp); cat_src > "$t" || { rm -f "$t"; return 1; }
+      R -n "$(n=${DB#db}; echo ${n:-0})" --pipe < "$t"; rc=$?; rm -f "$t"; [ $rc -eq 0 ] || return 1 ;;
     *) die "Redis imports an RDB snapshot or an AOF, not $FMT" ;;
   esac
   echo "imported $FILE ($FMT)"

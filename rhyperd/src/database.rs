@@ -34,7 +34,17 @@ pub(crate) fn detect_format(name: &str, magic: &[u8]) -> Result<String, String> 
     else if n.ends_with(".aof") || magic.starts_with(b"*") { "aof".into() }
     else if magic.starts_with(b"REDIS") || n.ends_with(".rdb") { "rdb".into() }
     else if n.ends_with(".bak") { "bak".into() }
-    else if magic.iter().take(512).all(|b| b.is_ascii() && (*b >= 0x20 || b"\t\r\n".contains(b))) || magic.starts_with(&[0xef, 0xbb, 0xbf]) { "sql".into() }
+    else if {
+        if magic.is_empty() { false }
+        else {
+            let sample = &magic[..magic.len().min(512)];
+            let utf8_ok = match std::str::from_utf8(sample) {
+                Ok(_) => true,
+                Err(e) => e.error_len().is_none(), // truncated trailing multi-byte char at byte 512 is fine
+            };
+            utf8_ok && sample.iter().all(|&b| b >= 0x20 || b >= 0x80 || b"\t\r\n".contains(&b))
+        }
+    } || magic.starts_with(&[0xef, 0xbb, 0xbf]) { "sql".into() }
     else { return Err(format!("{name}: unknown format (PostgreSQL .sql/custom/tar, MariaDB .sql, Redis .rdb/.aof, SQL Server .bak/.sql; .gz or .zip)")); })
 }
 
@@ -140,7 +150,7 @@ pub(crate) fn vars(a: &Value, windows: bool) -> Result<Vec<(&'static str, String
         if engine == "redis" && !d.strip_prefix("db").and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| n < 16 && d == format!("db{n}")) { return Err("database: Redis databases are db0 to db15".into()); }
         v.push(("DB", d));
     }
-    else if matches!(action.as_str(), "create_database" | "drop_database" | "grant" | "revoke" | "backup" | "restore" | "import" | "copy" | "verify") && engine != "redis" { return Err(format!("{action} needs database")); }
+    else if action == "drop_database" || (matches!(action.as_str(), "create_database" | "grant" | "revoke" | "backup" | "restore" | "import" | "copy" | "verify") && engine != "redis") { return Err(format!("{action} needs database")); }
     if matches!(action.as_str(), "drop_user" | "grant" | "revoke") && user.is_none() { return Err(format!("{action} needs user")); }
     if let Some(x) = s("version") {
         if x.len() > 12 || !x.chars().all(|c| c.is_ascii_digit() || c == '.') { return Err("version: digits and dots, like 17 or 11.4".into()); }
@@ -302,9 +312,12 @@ pub fn call(store: &Store, a: &Value) -> Result<String, String> {
     let gport = a.get("port").and_then(Value::as_u64).unwrap_or_else(|| default_port(engine) as u64);
     // port forwards are VM settings: they change while the VM is stopped and apply at its next start
     if action == "config" && a.get("forward").is_some_and(|f| !f.is_null()) {
+        if !(1..=65535).contains(&gport) { return Err("port must be 1-65535".into()); }
         let hp = a.get("host_port").and_then(Value::as_u64).filter(|p| (1..=65535).contains(p)).ok_or("forward needs host_port")?;
         if !ENGINES.contains(&engine) { return Err(format!("engine: one of {}", ENGINES.join(", "))); }
         let f = format!("tcp::{hp}-:{gport}");
+        let op = crate::vm::op_lock(vm);
+        let _op = crate::vm::lock(&op);
         let mut st = store.load(vm)?.settings;
         match a["forward"].as_str() {
             Some("add") => { if !st.port_forwards.contains(&f) { st.port_forwards.push(f.clone()); } st.network = true; }
@@ -320,7 +333,7 @@ pub fn call(store: &Store, a: &Value) -> Result<String, String> {
         return crate::vm::lock(&IMPORTS).get_or_insert_with(HashMap::new).get(&k).map(|j| serde_json::to_string_pretty(&j.2).unwrap()).ok_or(format!("no import or copy for {engine} in {vm} since the daemon started"));
     }
     if action == "import" || action == "copy" {
-        vars(a, false).or_else(|e| if e.contains("SQL Server only") { Ok(vec![]) } else { Err(e) })?; // checks the arguments before anything runs
+        vars(a, false)?; // checks the arguments before anything runs
         let k = format!("{}/{engine}", if action == "copy" { a.get("target_vm").and_then(Value::as_str).unwrap_or(vm) } else { vm });
         {
             let mut g = crate::vm::lock(&IMPORTS);
@@ -381,10 +394,19 @@ pub fn call(store: &Store, a: &Value) -> Result<String, String> {
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 /// A guest command's stdout, or the error.
-fn guest(store: &Store, vm: &str, _windows: bool, sh: &str, t: Duration) -> Result<String, String> {
+fn guest(store: &Store, vm: &str, sh: &str, t: Duration) -> Result<String, String> {
     let (code, so, se) = exec_in(store, vm, sh, t)?;
     if code != 0 { return Err(format!("{vm}: {se}{so}")); }
     Ok(so)
+}
+
+/// Truncates a derived filename to at most 128 bytes while preserving any short extension.
+fn cap_filename(base: &str) -> String {
+    if base.len() <= 128 { return base.to_string(); }
+    match base.rfind('.') {
+        Some(dot) if base.len() - dot <= 16 && dot > 0 => format!("{}{}", &base[..128 - (base.len() - dot)], &base[dot..]),
+        _ => base[..128].to_string(),
+    }
 }
 
 /// import: a file already in the guest's backup folder, a host file (host_path, uploaded first) or a URL (fetched in
@@ -397,28 +419,28 @@ fn import(store: &Store, vm: &str, a: &Value) -> Result<Value, String> {
     if let Some(url) = a.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()).map(str::to_string) {
         let ok = (url.starts_with("https://") || url.starts_with("http://")) && url.len() < 2000 && url.chars().all(|c| c.is_ascii_graphic() && !"'\"`$\\".contains(c));
         if !ok { return Err("url: an http(s) URL without quotes, $, ` or \\".into()); }
-        if a.get("file").and_then(Value::as_str).is_none() {
+        if a.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()).is_none() {
             let base: String = url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
-            a["file"] = json!(if base.is_empty() || base.starts_with('.') { "import.dat".to_string() } else { base });
+            a["file"] = json!(if base.is_empty() || base.starts_with('.') { "import.dat".to_string() } else { cap_filename(&base) });
         }
         vars(&a, windows)?;
         let f = a["file"].as_str().ok_or("file must be a string")?;
-        let sh = if windows { format!("New-Item -ItemType Directory -Force '{dir}' | Out-Null; $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing '{url}' -OutFile '{dir}\\{f}'") }
+        let sh = if windows { format!("[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; New-Item -ItemType Directory -Force '{dir}' | Out-Null; $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing '{url}' -OutFile '{dir}\\{f}'") }
             else { format!("mkdir -p '{dir}' && curl -fsSL --retry 3 -o '{dir}/{f}' '{url}' && {{ [ '{engine}' != mssql ] || chown mssql '{dir}/{f}'; }}") };
-        guest(store, vm, windows, &sh, Duration::from_secs(3600))?;
+        guest(store, vm, &sh, Duration::from_secs(3600))?;
     } else if a.get("host_path").and_then(Value::as_str).is_some_and(|p| !p.is_empty()) {
-        if a.get("file").and_then(Value::as_str).is_none() {
+        if a.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()).is_none() {
             let p = a["host_path"].as_str().unwrap();
             let base: String = std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect()).unwrap_or_default();
-            a["file"] = json!(if base.is_empty() || base.starts_with('.') { "import.dat".to_string() } else { base });
+            a["file"] = json!(if base.is_empty() || base.starts_with('.') { "import.dat".to_string() } else { cap_filename(&base) });
         }
         let mut up = a.clone();
         up["action"] = json!("upload");
         copy(store, vm, &up)?;
     }
-    let file = a.get("file").and_then(Value::as_str).ok_or("import needs file, host_path or url")?.to_string();
-    let head = if windows { guest(store, vm, windows, &format!("$b = New-Object byte[] 512; $s = [IO.File]::OpenRead('{dir}\\{file}'); $n = $s.Read($b, 0, 512); $s.Close(); [Convert]::ToBase64String($b, 0, $n)"), Duration::from_secs(60))? }
-        else { guest(store, vm, windows, &format!("head -c 512 '{dir}/{file}' | base64 -w0"), Duration::from_secs(60))? };
+    let file = a.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("import needs file, host_path or url")?.to_string();
+    let head = if windows { guest(store, vm, &format!("$b = New-Object byte[] 512; $s = [IO.File]::OpenRead('{dir}\\{file}'); $n = $s.Read($b, 0, 512); $s.Close(); [Convert]::ToBase64String($b, 0, $n)"), Duration::from_secs(60))? }
+        else { guest(store, vm, &format!("head -c 512 '{dir}/{file}' | base64 -w0"), Duration::from_secs(60))? };
     let magic = base64::engine::general_purpose::STANDARD.decode(head.trim()).map_err(|e| e.to_string())?;
     let fmt = detect_format(&file, &magic)?;
     let mut a2 = a.clone();
@@ -444,10 +466,14 @@ fn copy_db(store: &Store, vm: &str, a: &Value) -> Result<Value, String> {
     let windows = is_windows(store, vm)?;
     let (code, out, _) = run(store, vm, &b, windows)?;
     if code != 0 { return Err(format!("backup on {vm}: {out}")); }
-    let tmp = std::env::temp_dir().join(format!("rhyper-dbcopy-{}-{file}", std::process::id()));
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| e.to_string())?;
+    let stage = std::env::temp_dir().join(format!("rhyper-dbcopy-{}-{}", std::process::id(), crate::secret::hex(&rnd)));
+    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    let tmp = stage.join(&file);
     let host = tmp.display().to_string();
-    let _ = std::fs::remove_file(&tmp); // download creates a new file only
     let r = (|| {
+        crate::agent_media::private(&stage)?;
         copy(store, vm, &json!({ "action": "download", "engine": engine, "file": file, "host_path": host }))?;
         let mut i = a.clone();
         for k in ["target_vm", "target_database", "url"] { i.as_object_mut().unwrap().remove(k); }
@@ -457,7 +483,7 @@ fn copy_db(store: &Store, vm: &str, a: &Value) -> Result<Value, String> {
         i["file"] = json!(file);
         import(store, target, &i)
     })();
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_dir_all(&stage);
     r.map(|mut v| { v["source"] = json!(format!("{vm}/{}", a.get("database").and_then(Value::as_str).unwrap_or(""))); v })
 }
 
@@ -465,15 +491,27 @@ fn copy_db(store: &Store, vm: &str, a: &Value) -> Result<Value, String> {
 /// with links resolved, for every client.
 fn outside_store(store: &Store, host: &str) -> Result<(), String> { outside_roots(host, &store.roots()) }
 
+fn norm_win_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\UNC\").map(|u| format!(r"\\{u}")).or_else(|| s.strip_prefix(r"\\?\").map(str::to_string)).unwrap_or_else(|| s.into_owned());
+    s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
 fn outside_roots(host: &str, roots: &[std::path::PathBuf]) -> Result<(), String> {
     let p = std::path::Path::new(host);
-    let canon = std::fs::canonicalize(p).or_else(|_| p.parent().filter(|d| !d.as_os_str().is_empty()).map(std::fs::canonicalize)
-        .unwrap_or_else(std::env::current_dir).map(|d| d.join(p.file_name().unwrap_or_default())));
-    let c = canon.map_err(|e| format!("{host}: {e}"))?;
+    let canon = std::fs::canonicalize(p).or_else(|_| {
+        let parent = p.parent().filter(|d| !d.as_os_str().is_empty())
+            .map(std::fs::canonicalize)
+            .unwrap_or_else(|| std::env::current_dir().and_then(std::fs::canonicalize));
+        parent.map(|d| d.join(p.file_name().unwrap_or_default()))
+    });
+    let c = norm_win_path(&canon.map_err(|e| format!("{host}: {e}"))?);
     // every folder VMs live in: the store and the vm_dir host setting
     for r in roots {
-        let r = std::fs::canonicalize(r).unwrap_or_else(|_| r.clone());
-        if c.starts_with(&r) { return Err(format!("{host}: download and upload do not use the VM store or vm_dir ({}); pick another folder", r.display())); }
+        let rn = norm_win_path(&std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()));
+        if c == rn || c.starts_with(&format!("{rn}\\")) {
+            return Err(format!("{host}: download and upload do not use the VM store or vm_dir ({}); pick another folder", r.display()));
+        }
     }
     Ok(())
 }
@@ -514,21 +552,42 @@ fn copy(store: &Store, vm: &str, a: &Value) -> Result<String, String> {
     let part = if windows { format!("{dir}\\{file}.part") } else { format!("{dir}/{file}.part") };
     ex(&if windows { format!("New-Item -ItemType Directory -Force '{dir}' | Out-Null; Set-Content -LiteralPath '{part}' -Value $null") } else { format!("mkdir -p '{dir}' && : > '{part}'") })?;
     // small requests: the serial channel is slow, and each request must finish within the call's deadline
-    for c in bytes.chunks(64_000) {
-        let e = b64.encode(c);
-        ex(&if windows { format!("$f = [IO.File]::Open('{part}', 'Append'); $b = [Convert]::FromBase64String('{e}'); $f.Write($b, 0, $b.Length); $f.Close()") } else { format!("printf %s '{e}' | base64 -d >> '{part}'") })?;
+    let up = (|| -> Result<String, String> {
+        for c in bytes.chunks(64_000) {
+            let e = b64.encode(c);
+            ex(&if windows { format!("$f = [IO.File]::Open('{part}', 'Append'); $b = [Convert]::FromBase64String('{e}'); $f.Write($b, 0, $b.Length); $f.Close()") } else { format!("printf %s '{e}' | base64 -d >> '{part}'") })?;
+        }
+        let dest = if windows { format!("{dir}\\{file}") } else { format!("{dir}/{file}") };
+        ex(&if windows { format!("Move-Item -Force '{part}' '{dest}'") } else { format!("mv -f '{part}' '{dest}' && {{ [ '{engine}' != mssql ] || chown mssql '{dest}'; }}") })?;
+        Ok(format!("copied {host} ({} bytes) to {dest}", bytes.len()))
+    })();
+    if up.is_err() {
+        let rm = if windows { format!("Remove-Item -LiteralPath '{part}' -Force -ErrorAction SilentlyContinue") } else { format!("rm -f '{part}'") };
+        let _ = ex(&rm);
     }
-    let dest = if windows { format!("{dir}\\{file}") } else { format!("{dir}/{file}") };
-    ex(&if windows { format!("Move-Item -Force '{part}' '{dest}'") } else { format!("mv -f '{part}' '{dest}' && {{ [ '{engine}' != mssql ] || chown mssql '{dest}'; }}") })?;
-    Ok(format!("copied {host} ({} bytes) to {dest}", bytes.len()))
+    up
 }
 
 /// Detection results per VM: (scanned at, databases, scan running).
 static SCANS: Mutex<Option<HashMap<String, (Option<Instant>, Vec<Value>, bool)>>> = Mutex::new(None);
 fn forget(vm: &str) { if let Some(e) = crate::vm::lock(&SCANS).get_or_insert_with(HashMap::new).get_mut(vm) { e.0 = None; } }
 
+/// Drops cached scans and imports for a deleted VM.
+pub(crate) fn forget_vm(vm: &str) {
+    crate::vm::lock(&SCANS).get_or_insert_with(HashMap::new).remove(vm);
+    let prefix = format!("{vm}/");
+    crate::vm::lock(&IMPORTS).get_or_insert_with(HashMap::new).retain(|k, _| !k.starts_with(&prefix));
+}
+
 fn scan_now(store: &Store, vm: &str) -> Vec<Value> {
-    let a = json!({ "action": "detect" });
+    struct Reset<'a>(&'a str);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            if let Some(e) = crate::vm::lock(&SCANS).get_or_insert_with(HashMap::new).get_mut(self.0) { e.2 = false; }
+        }
+    }
+    let _reset = Reset(vm);
+    let a = json!({ "action": "detect", "timeout_s": 30 });
     let r = is_windows(store, vm).and_then(|w| run(store, vm, &a, w));
     let list = match r { Ok((_, out, _)) => parse_detect(&out), Err(_) => Vec::new() };
     crate::vm::lock(&SCANS).get_or_insert_with(HashMap::new).insert(vm.to_string(), (Some(Instant::now()), list.clone(), false));
@@ -592,6 +651,8 @@ mod tests {
         assert!(ok(json!({ "action": "drop_database", "engine": "postgresql", "database": "x" })).unwrap_err().contains("confirm"));
         assert!(ok(json!({ "action": "uninstall", "engine": "redis" })).is_err());
         assert!(ok(json!({ "action": "drop_database", "engine": "postgresql", "database": "x", "confirm": true })).is_ok());
+        assert!(ok(json!({ "action": "drop_database", "engine": "redis", "confirm": true })).unwrap_err().contains("database"));
+        assert!(ok(json!({ "action": "drop_database", "engine": "redis", "database": "db1", "confirm": true })).is_ok());
         assert!(vars(&json!({ "action": "install", "engine": "postgresql", "password": "Str0ng-pw!" }), true).unwrap_err().contains("SQL Server only"));
         assert!(ok(json!({ "action": "service", "engine": "redis", "op": "explode" })).is_err());
         assert!(ok(json!({ "action": "detect" })).is_ok());
@@ -691,6 +752,14 @@ mod tests {
         }
         assert!(detect_format("x.bacpac", b"PK\x03\x04").unwrap_err().contains("sqlpackage"));
         assert!(detect_format("x.bin", &[0, 1, 2, 0xff]).is_err());
+        assert!(detect_format("empty.sql", &[]).is_err());
+        assert_eq!(detect_format("utf8.sql", "-- Café\nSELECT 'Müller';\n".as_bytes()).unwrap(), "sql");
+        // case-insensitive/prefix relative path check inside VM store
+        let tmp_root = std::env::temp_dir().join(format!("rhyper-db-rel-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_root);
+        let rel_dir = tmp_root.to_string_lossy().to_uppercase();
+        assert!(outside_roots(&tmp_root.join("x.bak").display().to_string(), &[std::path::PathBuf::from(rel_dir)]).is_err());
+        let _ = std::fs::remove_dir_all(&tmp_root);
         // the format only ever comes from the list the scripts know
         assert!(vars(&json!({ "action": "import", "engine": "postgresql", "database": "d", "fmt": "sql';rm" }), false).is_err());
         assert!(vars(&json!({ "action": "import", "engine": "postgresql", "database": "d", "replace": true }), false).unwrap_err().contains("confirm"));
@@ -715,5 +784,61 @@ mod tests {
         let w = parse_detect("mssql|2022.160.1000.6|1433|active||MSSQLSERVER|\r\n");
         assert_eq!(w[0]["unit"], "MSSQLSERVER");
         assert_eq!(w[0]["port"], 1433);
+    }
+
+    #[test]
+    fn db_shell_guards() {
+        let sh = if std::path::Path::new(r"C:\Program Files\Git\bin\sh.exe").exists() { r"C:\Program Files\Git\bin\sh.exe" } else { "sh" };
+        if std::process::Command::new(sh).args(["-c", "true"]).status().is_err() { return; }
+        let run_sh = |body: &str| {
+            std::process::Command::new(sh).args(["-c", body]).output().unwrap()
+        };
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let td = std::env::temp_dir().join(format!("rhyper-dbsh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let common = td.join("common.sh");
+        let redis = td.join("redis.sh");
+        let pg = td.join("postgresql.sh");
+        let my = td.join("mariadb.sh");
+        std::fs::write(&common, COMMON).unwrap();
+        std::fs::write(&redis, engine_lib("redis")).unwrap();
+        std::fs::write(&pg, engine_lib("postgresql")).unwrap();
+        std::fs::write(&my, engine_lib("mariadb")).unwrap();
+        let p = |f: &std::path::Path| f.display().to_string().replace('\\', "/");
+
+        // common.sh svc propagates non-zero systemctl exit
+        let o = run_sh(&format!(". '{}'; systemctl() {{ return 5; }}; OP=restart UNIT=x svc", p(&common)));
+        assert_eq!(o.status.code(), Some(5), "{}", String::from_utf8_lossy(&o.stderr));
+
+        // redis.sh e_query rejects FLUSHALL without trailing newline and with CR
+        let q = b64.encode("GET a\r\nFLUSHALL");
+        let o = run_sh(&format!("ACTION=detect; . '{}'; . '{}'; WRITE=0 DB=db0 Q64='{}'; R() {{ exit 9; }}; e_query", p(&common), p(&redis), q));
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("not a read-only command"), "{:?} {}", o.status, String::from_utf8_lossy(&o.stderr));
+
+        // postgresql.sh e_import blocks meta-commands and COPY PROGRAM, allows escaped \\! and \connect
+        let inp = td.join("in.sql");
+        for bad in ["\\!id\n", "\\\\\\!id\n", "\\g/tmp/x\n", "COPY t\nFROM PROGRAM 'id';\n"] {
+            std::fs::write(&inp, bad).unwrap();
+            let o = run_sh(&format!("ACTION=detect; . '{}'; . '{}'; FMT=sql DB=d REPLACE=0; chmod() {{ :; }}; chown() {{ :; }}; psql_() {{ :; }}; runuser() {{ :; }}; cat_src() {{ cat '{}'; }}; e_import", p(&common), p(&pg), p(&inp)));
+            assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("psql meta-commands"), "expected reject for {bad:?}: {}", String::from_utf8_lossy(&o.stderr));
+        }
+        for good in ["\\\\!id\n", "\\connect postgres\n"] {
+            std::fs::write(&inp, good).unwrap();
+            let o = run_sh(&format!("ACTION=detect; . '{}'; . '{}'; FMT=sql DB=d REPLACE=0; chmod() {{ :; }}; chown() {{ :; }}; psql_() {{ :; }}; runuser() {{ :; }}; cat_src() {{ cat '{}'; }}; e_import", p(&common), p(&pg), p(&inp)));
+            assert!(o.status.success(), "expected allow for {good:?}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+
+        // mariadb.sh my_file rejects \!, \T, \P, \., \e while allowing \t
+        for bad in ["\\!id\n", "\\T /tmp/x\n", "\\P cat\n", "\\. /etc/passwd\n", "\\e\n", "\\\\\\!id\n"] {
+            std::fs::write(&inp, bad).unwrap();
+            let o = run_sh(&format!("ACTION=detect; . '{}'; . '{}'; cli() {{ echo false; }}; my_() {{ :; }}; my_file d < '{}'", p(&common), p(&my), p(&inp)));
+            assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("mysql client commands"), "expected reject for {bad:?}: {}", String::from_utf8_lossy(&o.stderr));
+        }
+        std::fs::write(&inp, "SELECT \"a\\tb\";\n").unwrap();
+        let o = run_sh(&format!("ACTION=detect; . '{}'; . '{}'; cli() {{ echo false; }}; my_() {{ :; }}; my_file d < '{}'", p(&common), p(&my), p(&inp)));
+        assert!(o.status.success(), "expected allow for \\t: {}", String::from_utf8_lossy(&o.stderr));
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

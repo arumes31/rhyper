@@ -2,25 +2,14 @@
 // node health tree, VM context menu (keyboard, Revert to, Clone), command palette and the checkpoint timeline.
 // Run the app with RHYPER_HOME / RHYPER_RUNTIME pointing at a temp dir (see README).
 // SHOT=path.png also saves a 1920x1080 screenshot with grouped rows and the Clone submenu open.
-import { writeFileSync, mkdtempSync, existsSync } from "node:fs";
+import { writeFileSync, mkdtempSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { connectCdp, sleep } from "./cdp.mjs";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 8 * 60 * 1000);
 const PKG = String.raw`D:\BUILD\openvmm\.packages\underhill-deps-private\x64`;
 const [A, B] = ["uitm-web", "uitm-db"];
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-const cdp = (method, params = {}) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
-async function js(expr) {
-  const d = await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, cdp, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(400); } return false; };
@@ -222,6 +211,7 @@ try {
   await js(`rhyper('vm_stop', { name: '${A}' }).catch(() => {})`).catch(() => {});
   await js(`rhyper('vm_stop', { name: '${B}' }).catch(() => {})`).catch(() => {});
   for (const n of [A, B, "uitm-db2"]) await js(`rhyper('vm_delete', { name: '${n}' }).catch(() => {})`).catch(() => {});
+  rmSync(dir, { recursive: true, force: true });
   await js(`location.reload()`).catch(() => {});
 }
 

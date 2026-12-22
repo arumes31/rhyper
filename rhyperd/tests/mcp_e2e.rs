@@ -46,18 +46,23 @@ impl Mcp {
 impl Drop for Mcp { fn drop(&mut self) { let _ = self.child.kill(); } }
 
 /// Stops the test's daemon (and so its VMs) even when an assertion fails.
-struct DaemonGuard(std::path::PathBuf);
+struct DaemonGuard(std::path::PathBuf, std::path::PathBuf);
+impl DaemonGuard {
+    fn new(home: std::path::PathBuf) -> Self { Self(home.join("run"), home) }
+    fn in_dirs(vms: std::path::PathBuf, run: std::path::PathBuf) -> Self { Self(run, vms) }
+}
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
-        if let Ok(s) = std::fs::read_to_string(self.0.join("run").join("daemon.json")) {
+        if let Ok(s) = std::fs::read_to_string(self.0.join("daemon.json")) {
             if let Some(pid) = serde_json::from_str::<Value>(&s).ok().and_then(|v| v["pid"].as_u64()) {
                 let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
             }
         }
         // VMs outlive their daemon (it adopts them on restart): end this test's OpenVMM processes too
-        let ps = format!("Get-CimInstance Win32_Process -Filter \"name='openvmm.exe'\" | Where-Object {{ $_.CommandLine -like '*{}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}", self.0.display());
-        let _ = Command::new("powershell").args(["-NoProfile", "-Command", &ps]).output();
+        let ps = "Get-CimInstance Win32_Process -Filter \"name='openvmm.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:P) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }";
+        let _ = Command::new("powershell").args(["-NoProfile", "-Command", ps]).env("P", &self.1).output();
         std::thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&self.1);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -66,7 +71,7 @@ impl Drop for DaemonGuard {
 fn create_boot_stop_delete_over_mcp() {
     if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-e2e-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     // The relay's stdout reaches EOF when it exits, although the daemon it started (no daemon runs yet) lives on
     // (the daemon must not inherit the relay's stdio).
     {
@@ -162,7 +167,7 @@ fn guest_agent_exec_over_mcp() {
     let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-agent-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let k = format!(r"{PKG}\vmlinux");
     let i = format!(r"{PKG}\initrd");
@@ -249,7 +254,7 @@ fn memory_hot_add_over_mcp() {
     let help = Command::new(&vmm).arg("--help").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() || !help.contains("--virtio-mem") { eprintln!("skipped: test kernel, agent or an OpenVMM with virtio-mem missing"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-hotadd-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let (k, i) = (format!(r"{PKG}\vmlinux"), format!(r"{PKG}\initrd"));
     assert!(m.tool("vm_create", json!({ "name": "odd", "memory_mb": 513, "max_memory_mb": 1536, "kernel": k })).0.contains("even"));
@@ -293,7 +298,7 @@ fn manage_vms_on_another_node_over_tls() {
     if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
     let local = std::env::temp_dir().join(format!("rhyperd-local-{}", std::process::id()));
     let remote = std::env::temp_dir().join(format!("rhyperd-node-{}", std::process::id()));
-    let (_g1, _g2) = (DaemonGuard(local.clone()), DaemonGuard(remote.clone()));
+    let (_g1, _g2) = (DaemonGuard::new(local.clone()), DaemonGuard::new(remote.clone()));
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
     Command::new(env!("CARGO_BIN_EXE_rhyperd")).args(["serve", "--listen", &addr])
@@ -362,7 +367,7 @@ fn manage_vms_on_another_node_over_tls() {
         assert!(c.tool("node_list", json!({})).unwrap_err().contains("only available locally"));
         assert!(c.tool("vm_list", json!({ "node": "n1" })).unwrap_err().contains("not allowed"));
         assert!(c.tool("wsl_list", json!({})).unwrap_err().contains("only available locally"), "WSL tools are not served remotely");
-        assert!(c.request("rhyper/shutdown", json!({})).is_err() || std::net::TcpStream::connect(&addr).is_ok());
+        assert!(c.request("rhyper/shutdown", json!({})).is_err(), "remote shutdown must be refused");
         assert!(std::net::TcpStream::connect(&addr).is_ok(), "remote shutdown must be ignored");
     }
 
@@ -377,7 +382,7 @@ fn manage_vms_on_another_node_over_tls() {
 #[test]
 fn dead_node_is_offline() {
     let home = std::env::temp_dir().join(format!("rhyperd-dead-{}", std::process::id()));
-    let _g = DaemonGuard(home.clone());
+    let _g = DaemonGuard::new(home.clone());
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port(); // closed again: nothing listens
     std::fs::create_dir_all(home.join("run")).unwrap();
     std::fs::write(home.join("run").join("nodes.json"), json!([{ "name": "dead", "address": format!("127.0.0.1:{port}"), "fingerprint": "0".repeat(64), "token": "t" }]).to_string()).unwrap();
@@ -393,7 +398,7 @@ fn dead_node_is_offline() {
 #[test]
 fn wsl_tools() {
     let home = std::env::temp_dir().join(format!("rhyperd-wsl-{}", std::process::id()));
-    let _g = DaemonGuard(home.clone());
+    let _g = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let (t, err) = m.tool("wsl_list", json!({}));
     let list: Value = serde_json::from_str(&t).unwrap();
@@ -423,7 +428,7 @@ fn wsl_tools() {
 #[test]
 fn new_vm_with_new_disk() {
     let home = std::env::temp_dir().join(format!("rhyperd-newdisk-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let iso = home.join("x.iso");
     std::fs::create_dir_all(&home).unwrap();
@@ -458,7 +463,7 @@ fn foreign_disk_formats() {
     let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-disk-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let d = home.join("disks");
     std::fs::create_dir_all(&d).unwrap();
     let p = |n: &str| d.join(n).display().to_string();
@@ -624,7 +629,7 @@ fn vm_settings() {
     let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-settings-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let d = home.join("files");
     std::fs::create_dir_all(&d).unwrap();
     sig_file(&d.join("data.img"), b"DATADISK-0000001");
@@ -777,8 +782,8 @@ fn virtual_switches() {
     // HNS allows one host-attached rhyper switch per host; another session's (e.g. rhyper-lab) must not be touched
     if let Some(n) = rhyperd::switch::host_attached_rhyper_switch() { eprintln!("skipped: internal/nat switch {n} from another session exists"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-switch-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
     let sw = SwitchGuard(Default::default());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let tag = std::process::id() % 1000;
     let mk = |m: &mut Mcp, n: &str, kind: &str, subnet: Option<&str>| {
@@ -802,7 +807,7 @@ fn virtual_switches() {
     {
         // the limit holds across rhyper stores: HNS is per host
         let home2 = std::env::temp_dir().join(format!("rhyperd-switch2-{}", std::process::id()));
-        let _g2 = DaemonGuard(home2.clone());
+        let _g2 = DaemonGuard::new(home2.clone());
         let mut m2 = Mcp::start(&home2);
         let (t, err) = m2.tool("switch_create", json!({ "name": n, "type": "nat" }));
         assert!(err && t.contains("already is one"), "{t}");
@@ -891,7 +896,7 @@ fn virtual_switches() {
 fn port_forward_conflicts() {
     if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: test kernel not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-ports-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let k = format!(r"{PKG}\vmlinux");
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -913,7 +918,7 @@ fn port_forward_conflicts() {
 #[test]
 fn host_health_and_diagnostics() {
     let home = std::env::temp_dir().join(format!("rhyperd-host-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let run = home.join("run");
     std::fs::create_dir_all(&run).unwrap();
     // a node registry with a token, and a legacy plaintext host key: both must stay out of the bundle
@@ -960,7 +965,7 @@ fn host_health_and_diagnostics() {
 fn host_settings_memory_check_and_vm_dir() {
     if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-hostset-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
 
     let (t, err) = m.tool("host_settings", json!({}));
@@ -1014,7 +1019,7 @@ fn windows_iso() -> Option<std::path::PathBuf> {
 fn windows_install_media() {
     let Some(iso) = windows_iso() else { eprintln!("skipped: no Windows ISO"); return; };
     let home = std::env::temp_dir().join(format!("rhyperd-win-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let (t, err) = m.tool("vm_install_windows", json!({ "name": "w", "iso": iso, "admin_user": "admin", "admin_password": "Secr3t-pw!", "disk_size_gb": 1,
         "users": [{ "name": "bob", "password": "Bob-pw-1" }], "apps": ["Tailscale.Tailscale"], "ssh_port_forward": 2299, "start": false }));
@@ -1043,11 +1048,11 @@ fn agent_install_in_disk_linux_guest() {
     let Ok(img) = std::env::var("RHYPER_TEST_LINUX_DISK") else { eprintln!("skipped: set RHYPER_TEST_LINUX_DISK"); return };
     if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-diskagent-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     std::fs::create_dir_all(&home).unwrap();
     let seed = home.join("seed.iso");
     let user_data = "#cloud-config\npassword: rhyper-test\nchpasswd: { expire: false }\nssh_pwauth: true\n";
-    rhyperd::agent_media::build_iso(&[("user-data".into(), user_data.into()), ("meta-data".into(), b"instance-id: rhyper-dl\n".to_vec())], &seed, "cidata").unwrap();
+    rhyperd::agent_media::build_iso(&[("user-data".into(), user_data.into()), ("meta-data".into(), b"instance-id: rhyper-dl\n".to_vec())], &seed, "cidata", true).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut m = Mcp::start(&home);
     let (t, err) = m.tool("vm_create", json!({ "name": "dl", "cpus": 2, "memory_mb": 4096, "disk": img, "agent": true, "network": true,
@@ -1082,7 +1087,7 @@ fn agent_install_in_disk_linux_guest() {
 fn tags_folder_cpu_clone_open_folder() {
     if !Path::new(PKG).join("vmlinux").exists() { eprintln!("skipped: OpenVMM test kernel not restored"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-inv-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let (k, i) = (format!(r"{PKG}\vmlinux"), format!(r"{PKG}\initrd"));
     let disk = home.join("d.vhd").display().to_string();
@@ -1180,9 +1185,10 @@ const UBUNTU_ISO: &str = r"D:\ISO\ubuntu-26.04.1-live-server-amd64.iso";
 
 #[test]
 fn screen_keyboard_mouse_over_mcp() {
-    if !Path::new(r"D:\BUILD\openvmm\target\debug\openvmm.exe").exists() { eprintln!("skipped: openvmm not built"); return; }
+    let vmm = std::env::var("RHYPER_OPENVMM").unwrap_or_else(|_| r"D:\BUILD\openvmm\target\debug\openvmm.exe".into());
+    if !Path::new(&vmm).exists() { eprintln!("skipped: openvmm not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-screen-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     std::fs::create_dir_all(&home).unwrap();
     let disk = |n: &str| home.join(n).display().to_string();
     let mut m = Mcp::start(&home);
@@ -1337,9 +1343,10 @@ fn docker_lab() {
     if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
     let tmp = std::env::temp_dir().join(format!("rhyperd-lab-{}", std::process::id()));
     let keep = env("RHYPER_LAB_KEEP").is_some();
-    let _guard = (!keep).then(|| DaemonGuard(tmp.clone()));
     let home = env("RHYPER_LAB_HOME").map(Into::into).unwrap_or(tmp.join("vms"));
     let run = env("RHYPER_LAB_RUNTIME").map(Into::into).unwrap_or(tmp.join("run"));
+    let _sw = (!keep).then(|| SwitchGuard(Default::default()));
+    let _guard = (!keep).then(|| DaemonGuard::in_dirs(home.clone(), run.clone()));
     let mut m = Mcp::start_in(&home, &run);
     if let Some(d) = env("RHYPER_LAB_VM_DIR") { assert!(!m.tool("host_settings", json!({ "vm_dir": d })).1); }
     let password = env("RHYPER_LAB_PASSWORD").unwrap_or_else(|| {
@@ -1356,6 +1363,9 @@ fn docker_lab() {
     if !sw.to_string().contains("\"lab\"") {
         let (t, err) = m.tool("switch_create", json!({ "name": "lab", "type": "nat", "subnet": format!("{net}.0/24") }));
         assert!(!err, "{t}");
+        if let (Some(g), Some(id)) = (&_sw, serde_json::from_str::<Value>(&t).ok().and_then(|v| v["id"].as_str().map(String::from))) {
+            g.0.lock().unwrap().push(id);
+        }
     }
     let vms = [("lnx-docker1", 11), ("lnx-docker2", 12), ("lnx-docker3", 13)];
     for (vm, host) in vms {
@@ -1474,7 +1484,7 @@ fn vm_survives_daemon_restart() {
     let agent = agent_path();
     if !Path::new(PKG).join("vmlinux").exists() || !agent.exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-adopt-{}", std::process::id()));
-    let guard = DaemonGuard(home.clone());
+    let guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let (t, err) = m.tool("vm_create", json!({ "name": "keep", "memory_mb": 512, "kernel": format!(r"{PKG}\vmlinux"), "initrd": format!(r"{PKG}\initrd"), "agent": true }));
     assert!(!err, "{t}");
@@ -1553,7 +1563,7 @@ fn linux_iso_install_alpine() {
     let Some(iso) = iso.filter(|p| p.is_file()) else { eprintln!("skipped: no Alpine ISO"); return; };
     if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
     let home = std::env::temp_dir().join(format!("rhyperd-isoinst-{}", std::process::id()));
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(home.clone());
     let mut m = Mcp::start(&home);
     let (t, err) = m.tool("vm_install_linux", json!({ "name": "alp", "iso": iso, "password": "Iso-test-pw1", "memory_mb": 1024, "force": true }));
     assert!(!err, "{t}");
@@ -1608,7 +1618,7 @@ fn databases() {
     if !agent_path().exists() { eprintln!("skipped: agent not built"); return; }
     if !Command::new("docker").arg("version").output().is_ok_and(|o| o.status.success()) { eprintln!("skipped: no Docker for the clients"); return; }
     let tmp = std::env::temp_dir().join(format!("rhyperd-db-{}", std::process::id()));
-    let _guard = DaemonGuard(tmp.clone());
+    let _guard = DaemonGuard::new(tmp.clone());
     std::fs::create_dir_all(tmp.join("run")).unwrap();
     std::fs::write(tmp.join("run").join("host_settings.json"), r#"{"reserve_mb":0}"#).unwrap();
     let mut m = Mcp::start(&tmp);
@@ -1764,7 +1774,7 @@ fn replicate_and_fail_over() {
     if !Path::new(PKG).join("vmlinux").exists() || !agent_path().exists() { eprintln!("skipped: test kernel or agent not built"); return; }
     let local = std::env::temp_dir().join(format!("rhyperd-repl-src-{}", std::process::id()));
     let remote = std::env::temp_dir().join(format!("rhyperd-repl-dst-{}", std::process::id()));
-    let (_g1, _g2) = (DaemonGuard(local.clone()), DaemonGuard(remote.clone()));
+    let (_g1, _g2) = (DaemonGuard::new(local.clone()), DaemonGuard::new(remote.clone()));
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
     Command::new(env!("CARGO_BIN_EXE_rhyperd")).args(["serve", "--listen", &addr])
@@ -1849,5 +1859,8 @@ fn replicate_and_fail_over() {
     // a node VM that is not a replica is never written over
     let (t, err) = m.tool("vm_replicate", json!({ "name": "ru", "op": "now" }));
     assert!(err && t.contains("not a replica"), "{t}");
+    // replica_receive rejects unsafe paths before writing anything
+    let (t, err) = m.tool("replica_receive", json!({ "name": "bad", "op": "commit", "config": { "name": "bad", "cpus": 1, "memory_mb": 256, "disk": r"C:\Windows\System32\x.img" }, "crash_dump_path": r"..\evil" }));
+    assert!(err, "replica_receive must reject unsafe paths: {t}");
     assert!(!on_node.tool("vm_stop", json!({ "name": "ru" })).1);
 }

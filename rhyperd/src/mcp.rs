@@ -149,9 +149,12 @@ fn vm_tools(name: &Value) -> Value {
     ])
 }
 
-/// An optional integer argument that must fit u32 (no silent truncation of 2^32 + 2 to 2).
+/// An optional integer argument that must fit u32 (no silent truncation of 2^32 + 2 to 2, and rejects negative/non-integer values).
 pub(crate) fn u32_arg(a: &Value, k: &str) -> Result<Option<u32>, String> {
-    a.get(k).and_then(Value::as_u64).map(|v| u32::try_from(v).map_err(|_| format!("{k} is out of range"))).transpose()
+    match a.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some).ok_or_else(|| format!("{k} must be a non-negative integer fitting u32")),
+    }
 }
 
 /// Settings given in the arguments, over `base`: fields not given keep their value.
@@ -201,12 +204,13 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 if store.exists(&n) { return Err(format!("VM {n} already exists")); }
                 let d = store.new_dir(&n)?;
                 let p = d.join("disk.vhd").display().to_string();
-                if let Err(e) = crate::disk::convert(&from, &p, "vhd") { let _ = std::fs::remove_dir_all(&d); return Err(e); }
+                let fail_dir = |e: String| { store.abandon_dir(&d); let _ = std::fs::remove_dir_all(&d); e };
+                if let Err(e) = crate::disk::convert(&from, &p, "vhd") { return Err(fail_dir(e)); }
                 // the clone's guest holds the template's agent public key: keep the key pair
                 let key = store.vm_dir(&src).join("agent.key");
-                if key.exists() { if let Err(e) = std::fs::copy(&key, d.join("agent.key")) { let _ = std::fs::remove_dir_all(&d); return Err(format!("copying {src}'s agent key: {e}")); } }
+                if key.exists() { if let Err(e) = std::fs::copy(&key, d.join("agent.key")) { return Err(fail_dir(format!("copying {src}'s agent key: {e}"))); } }
                 vm.disk = Some(p);
-                return store.create(vm).map(|_| format!("created {n} from {src}")).inspect_err(|_| { let _ = std::fs::remove_dir_all(&d); });
+                return store.create(vm).map(|_| format!("created {n} from {src}")).map_err(fail_dir);
             }
             let new_disk = match a.get("disk_size_gb").and_then(Value::as_u64) {
                 Some(gb) if vm.disk.is_none() && vm.kernel.is_none() => {
@@ -214,7 +218,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                     if store.exists(&n) { return Err(format!("VM {n} already exists")); }
                     let d = store.new_dir(&n)?;
                     let p = d.join("disk.vhd").display().to_string();
-                    if let Err(e) = crate::disk::create(&p, gb, "vhd", None, "fixed") { let _ = std::fs::remove_dir_all(&d); return Err(e); }
+                    if let Err(e) = crate::disk::create(&p, gb, "vhd", None, "fixed") { store.abandon_dir(&d); let _ = std::fs::remove_dir_all(&d); return Err(e); }
                     vm.disk = Some(p);
                     true
                 }
@@ -222,7 +226,7 @@ fn call(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
                 None => false,
             };
             let d = store.vm_dir(&n);
-            store.create(vm).map(|_| format!("created {n}")).inspect_err(|_| if new_disk { let _ = std::fs::remove_dir_all(&d); })
+            store.create(vm).map(|_| format!("created {n}")).inspect_err(|_| if new_disk { store.abandon_dir(&d); let _ = std::fs::remove_dir_all(&d); })
         }
         "vm_start" => {
             let n = name()?;
@@ -355,7 +359,7 @@ fn tool_result(result: Result<String, String>) -> Value {
 /// session: WSL distros are per user, and Explorer opens on the caller's desktop. Local clients (`rhyperd mcp`,
 /// the desktop app) call this first; `daemon` calls the daemon. None: send the call to the daemon unchanged.
 pub fn as_user(tool: &str, args: &Value, daemon: impl FnOnce(&Value) -> Result<String, String>) -> Option<Result<String, String>> {
-    if args.get("node").is_some() { return None; } // the daemon forwards or refuses node calls
+    if args.get("node").is_some_and(|v| !v.is_null()) { return None; } // the daemon forwards or refuses node calls
     if tool.starts_with("wsl_") { return crate::wsl::call(tool, args); }
     if tool == "vm_open_folder" && args.get("open").and_then(Value::as_bool).unwrap_or(true) {
         let mut a = args.clone();
@@ -387,17 +391,19 @@ pub fn handle(store: &Store, req: &Value, local: bool) -> Option<Value> {
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             // node and WSL tools act on this machine only and are never forwarded or served remotely
             let local_only = tool.starts_with("node_") || tool.starts_with("wsl_") || tool.starts_with("host_") || tool == "vm_open_folder";
-            let forwarded = local && args.get("node").is_some();
+            let node_err = args.get("node").is_some_and(|v| !v.is_null() && !v.is_string()).then(|| "node must be a string".to_string());
+            let node = args.get("node").and_then(Value::as_str);
+            let forwarded = local && node.is_some();
             // before the locks: finding them reads the disk a remote caller named, which must be an allowed one
-            let checked = check_keys(tool, &args).and_then(|_| if local { Ok(()) } else { remote_check(store, tool, &args) });
+            let checked = node_err.map_or(Ok(()), Err).and_then(|_| check_keys(tool, &args)).and_then(|_| if local { Ok(()) } else { remote_check(store, tool, &args) });
             // per-VM operation locks, taken by the daemon that owns the VM
             let locks: Vec<_> = if forwarded || checked.is_err() { vec![] } else { all_locks(store, tool, &args).iter().map(|n| crate::vm::op_lock(n)).collect() };
             let _held: Vec<_> = locks.iter().map(|l| crate::vm::lock(l)).collect();
-            let result = if let Err(e) = checked { Err(e) } else { match (local, args.get("node").and_then(Value::as_str)) {
-                (true, Some(_)) if tool.starts_with("wsl_") => Err("WSL tools run on this machine only".into()),
-                (true, Some(node)) if !local_only => crate::node::forward(node, tool, &args),
+            let result = if let Err(e) = checked { Err(e) } else { match (local, node) {
+                (true, Some(_)) if local_only => Err(format!("{tool} runs on this machine only")),
+                (true, Some(node)) => crate::node::forward(node, tool, &args),
                 (false, Some(_)) => Err("node argument is not allowed on a remote connection".into()),
-                (true, _) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).or_else(|| crate::windows::call(store, tool, &args)).or_else(|| crate::winrole::call(store, tool, &args)).or_else(|| crate::replica::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
+                (true, None) => crate::node::call(tool, &args).or_else(|| crate::host::call(store, tool, &args)).or_else(|| crate::wsl::call(tool, &args)).or_else(|| crate::windows::call(store, tool, &args)).or_else(|| crate::winrole::call(store, tool, &args)).or_else(|| crate::replica::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
                 (false, None) if local_only => Err(format!("{tool} is only available locally")),
                 (false, None) => crate::windows::call(store, tool, &args).or_else(|| crate::winrole::call(store, tool, &args)).or_else(|| crate::replica::call(store, tool, &args)).unwrap_or_else(|| call(store, tool, &args)),
             } };
@@ -429,6 +435,14 @@ fn all_locks(store: &Store, tool: &str, a: &Value) -> Vec<String> {
             let mut files = if tool == "disk_merge" { crate::disk::external_files(p, &mut |_| true).unwrap_or_default() } else { vec![] };
             files.push(p.to_string());
             v.extend(store.vms_using(&files));
+        }
+    } else if matches!(tool, "switch_rename" | "switch_delete") {
+        if let Some(sw) = a.get("name").and_then(Value::as_str) {
+            v.extend(store.list().into_iter().filter(|(vm, _)| vm.settings.switch == sw).map(|(vm, _)| vm.name));
+        }
+    } else if tool == "vm_database" && a.get("action").and_then(Value::as_str) == Some("config") && a.get("forward").is_some_and(|x| !x.is_null()) {
+        if let Some(n) = a.get("name").and_then(Value::as_str).filter(|n| crate::vm::valid_name(n).is_ok()) {
+            v.push(n.to_string());
         }
     }
     v.sort();
@@ -465,18 +479,23 @@ pub(crate) fn remote_roots(store: &Store) -> Vec<std::path::PathBuf> {
         .filter(|r| !r.is_empty()).filter_map(|r| std::fs::canonicalize(r).ok()).collect()
 }
 
-/// A remote client's path: absolute, local (no UNC), and, with links resolved, inside an allowed root.
+/// A remote client's path: absolute, local (drive-letter prefix only, no UNC/device paths), and, with links resolved, inside an allowed root.
 pub(crate) fn remote_path_ok(p: &str, roots: &[std::path::PathBuf]) -> Result<(), String> {
+    use std::path::{Component, Prefix};
     let path = std::path::Path::new(p);
-    let unc = p.starts_with("\\\\") || p.starts_with("//");
-    if unc || !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
+    let disk_prefix = matches!(path.components().next(), Some(Component::Prefix(pre)) if matches!(pre.kind(), Prefix::Disk(_)));
+    if !disk_prefix || !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(format!("{p}: remote clients give absolute local paths (no UNC, no ..)"));
     }
-    // a file that does not exist yet (disk_create, disk_convert dest): its folder must be inside a root
-    let canon = std::fs::canonicalize(path).or_else(|_| {
-        let parent = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
-        std::fs::canonicalize(parent).map(|d| d.join(path.file_name().unwrap_or_default()))
-    }).map_err(|e| format!("{p}: {e}"))?;
+    // a file that does not exist yet (disk_create, disk_convert dest): its folder must be inside a root;
+    // dangling symlinks still exist via symlink_metadata and must not fall back to their parent directory
+    let canon = match std::fs::symlink_metadata(path) {
+        Ok(_) => std::fs::canonicalize(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.parent()
+            .ok_or_else(|| std::io::Error::other("no folder"))
+            .and_then(|parent| std::fs::canonicalize(parent).map(|d| d.join(path.file_name().unwrap_or_default()))),
+        Err(e) => Err(e),
+    }.map_err(|e| format!("{p}: {e}"))?;
     if roots.iter().any(|r| canon.starts_with(r)) { Ok(()) } else {
         Err(format!("{p} is outside the folders remote clients may use (the VM store, vm_dir, disk_dir and the host setting remote_roots on that node)"))
     }
@@ -486,12 +505,19 @@ pub(crate) fn remote_path_ok(p: &str, roots: &[std::path::PathBuf]) -> Result<()
 /// port forwards. Everything else a remote client may do to VMs is unchanged.
 fn remote_check(store: &Store, tool: &str, a: &Value) -> Result<(), String> {
     let roots = remote_roots(store);
-    let mut paths: Vec<String> = PATH_KEYS.iter().filter_map(|k| a.get(*k).and_then(Value::as_str)).filter(|p| !p.is_empty()).map(str::to_string).collect();
-    if tool == "disk_create" {
-        // relative disk_create paths go under disk_dir (see call)
-        let dd = crate::host::settings().disk_dir;
-        for p in paths.iter_mut() { if std::path::Path::new(p).is_relative() && !dd.is_empty() { *p = std::path::Path::new(&dd).join(&*p).display().to_string(); } }
-    }
+    let dd = if tool == "disk_create" { crate::host::settings().disk_dir } else { String::new() };
+    let mut paths: Vec<String> = PATH_KEYS.iter()
+        // ssh_key is a public key string in vm_install_linux, only a host file path in vm_agent_install
+        .filter(|&&k| k != "ssh_key" || tool == "vm_agent_install")
+        .filter_map(|&k| a.get(k).and_then(Value::as_str).filter(|p| !p.is_empty()).map(|p| (k, p)))
+        .map(|(k, p)| {
+            // only disk_create's "path" is resolved under disk_dir in call(); never "parent"
+            if tool == "disk_create" && k == "path" && !dd.is_empty() && std::path::Path::new(p).is_relative() {
+                std::path::Path::new(&dd).join(p).display().to_string()
+            } else {
+                p.to_string()
+            }
+        }).collect();
     paths.extend(a.get("drives").and_then(Value::as_array).into_iter().flatten().filter_map(|d| d["path"].as_str()).map(str::to_string));
     for p in &paths {
         remote_path_ok(p, &roots)?;
@@ -507,7 +533,7 @@ fn remote_check(store: &Store, tool: &str, a: &Value) -> Result<(), String> {
     if let Some(port) = a.get("ssh_port").and_then(Value::as_u64) {
         let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
         let fwd = store.load(name)?.settings.port_forwards;
-        let ok = fwd.iter().any(|f| f.split('-').next().and_then(|h| h.rsplit(':').next()).and_then(|x| x.parse::<u64>().ok()) == Some(port));
+        let ok = fwd.iter().any(|f| crate::ssh::tcp_loopback_forward(f).is_some_and(|(h, _)| h as u64 == port));
         if !ok { return Err(format!("ssh_port {port}: remote clients may only use a host port of {name}'s port_forwards")); }
     }
     Ok(())
@@ -562,6 +588,55 @@ mod tests {
     fn docker_link_locks_both_vms_in_order() {
         assert_eq!(vm_locks("vm_docker_link", &json!({ "windows": "win", "linux": "lin" })), ["lin", "win"]);
         assert_eq!(vm_locks("vm_docker_link", &json!({ "linux": "lin", "windows": "win" })), ["lin", "win"]);
+    }
+
+    #[test]
+    fn security_guards_and_routing() {
+        let d = std::env::temp_dir().join(format!("rhyper-mcp-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let store = Store { root: d.clone(), openvmm: d.join("openvmm.exe") };
+        let roots = vec![std::fs::canonicalize(&d).unwrap()];
+
+        // mixed-slash UNC, device paths and traversal are rejected before any filesystem access
+        for bad in [r"\/evil\share\x", r"/\evil\share\x", r"/\.\PhysicalDrive0", r"\\server\share\x", r"C:\foo\..\bar"] {
+            assert!(remote_path_ok(bad, &roots).is_err(), "{bad}");
+        }
+        assert!(remote_path_ok(&d.join("new.vhd").display().to_string(), &roots).is_ok());
+
+        // disk_create relative parent must not pass remote_check
+        assert!(remote_check(&store, "disk_create", &json!({ "path": d.join("x.qcow2"), "parent": "ntoskrnl.exe" })).is_err());
+        // vm_install_linux ssh_key is a public key string, not a host path
+        assert!(remote_check(&store, "vm_install_linux", &json!({ "name": "web", "image": d.join("new.img"), "ssh_key": "ssh-ed25519 AAAA test@host" })).is_ok());
+        // ssh_port must match a tcp loopback forward, never UDP or a LAN bind
+        let k = d.join("vmlinuz");
+        std::fs::write(&k, b"").unwrap();
+        let vm = VmConfig { name: "sw".into(), cpus: 1, memory_mb: 512, kernel: Some(k.display().to_string()), initrd: None, cmdline: String::new(), disk: None, pid: None, run: None, agent: false,
+            settings: Settings { network: true, port_forwards: vec!["udp::22-:53".into(), "tcp:192.168.1.2:2222-:22".into(), "tcp::2223-:22".into()], ..Default::default() } };
+        std::fs::create_dir_all(d.join("sw")).unwrap();
+        std::fs::write(d.join("sw").join("vm.json"), serde_json::to_vec(&vm).unwrap()).unwrap();
+        assert!(remote_check(&store, "vm_exec", &json!({ "name": "sw", "command": "id", "ssh_port": 22 })).is_err());
+        assert!(remote_check(&store, "vm_exec", &json!({ "name": "sw", "command": "id", "ssh_port": 2222 })).is_err());
+        assert!(remote_check(&store, "vm_exec", &json!({ "name": "sw", "command": "id", "ssh_port": 2223 })).is_ok());
+
+        // u32_arg rejects negatives and strings
+        assert_eq!(u32_arg(&json!({}), "cpus").unwrap(), None);
+        assert_eq!(u32_arg(&json!({ "cpus": null }), "cpus").unwrap(), None);
+        assert!(u32_arg(&json!({ "cpus": -1 }), "cpus").is_err());
+        assert!(u32_arg(&json!({ "cpus": "4" }), "cpus").is_err());
+        assert!(u32_arg(&json!({ "cpus": u64::MAX }), "cpus").is_err());
+        assert_eq!(u32_arg(&json!({ "cpus": 4 }), "cpus").unwrap(), Some(4));
+
+        // local_only tools refuse node argument instead of running locally; non-string node rejected
+        let r = handle(&store, &json!({ "id": 1, "method": "tools/call", "params": { "name": "node_remove", "arguments": { "name": "db", "node": "other" } } }), true).unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        let r = handle(&store, &json!({ "id": 2, "method": "tools/call", "params": { "name": "vm_list", "arguments": { "node": 123 } } }), true).unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        // "node": null is treated as local (as_user runs, locks taken)
+        assert!(as_user("wsl_list", &json!({ "node": null }), |_| Err("daemon".into())).is_some());
+        assert_eq!(all_locks(&store, "vm_database", &json!({ "name": "sw", "action": "config", "forward": "add" })), ["sw"]);
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Markdown reference of every MCP tool, as `docs/MCP.md` holds it.

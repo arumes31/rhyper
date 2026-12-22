@@ -7,8 +7,10 @@
 //!   external - bridged to a physical adapter (HNS Transparent)
 
 use crate::daemon::runtime_dir;
+use crate::{wide, CREATE_NO_WINDOW};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::os::windows::process::CommandExt;
 use windows_sys::core::{GUID, PWSTR};
 use windows_sys::Win32::System::HostComputeNetwork::*;
 
@@ -23,8 +25,6 @@ pub struct Switch {
     #[serde(default)]
     pub adapter: String,
 }
-
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 
 /// Takes ownership of an HNS-allocated string.
 fn take(p: PWSTR) -> String {
@@ -120,7 +120,7 @@ pub fn hns_delete(id: &str) -> Result<(), String> {
 }
 
 fn ps(script: &str) -> Result<String, String> {
-    let o = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", script]).output().map_err(|e| e.to_string())?;
+    let o = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
 }
 
@@ -141,8 +141,16 @@ fn registry() -> std::path::PathBuf { runtime_dir().join("switches.json") }
 /// Serializes create, delete and rename (each a read-modify-write of switches.json).
 static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn load() -> Result<Vec<Switch>, String> {
+    match std::fs::read_to_string(registry()) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("switches.json: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("switches.json: {e}")),
+    }
+}
+
 pub fn list() -> Vec<Switch> {
-    std::fs::read_to_string(registry()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    load().unwrap_or_default()
 }
 
 fn save(all: &[Switch]) -> Result<(), String> {
@@ -157,30 +165,34 @@ pub fn get(name: &str) -> Result<Switch, String> {
 /// Physical adapters an external switch can bind to; cached for a minute (switch_list is polled).
 pub fn adapters() -> Vec<String> {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = std::sync::Mutex::new(None);
-    let mut c = crate::vm::lock(&CACHE);
-    if let Some((t, v)) = c.as_ref() { if t.elapsed() < std::time::Duration::from_secs(60) { return v.clone(); } }
+    {
+        let c = crate::vm::lock(&CACHE);
+        if let Some((t, v)) = c.as_ref() { if t.elapsed() < std::time::Duration::from_secs(60) { return v.clone(); } }
+    }
     let v = adapters_now();
-    *c = Some((std::time::Instant::now(), v.clone()));
+    *crate::vm::lock(&CACHE) = Some((std::time::Instant::now(), v.clone()));
     v
 }
 
 fn adapters_now() -> Vec<String> {
-    let out = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-Command", "Get-NetAdapter -Physical | ForEach-Object Name"])
+    let out = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetAdapter -Physical | ForEach-Object Name"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
 fn valid_subnet(s: &str) -> bool {
-    // a.b.c.0/24
-    let Some((ip, len)) = s.split_once('/') else { return false };
-    let parts: Vec<&str> = ip.split('.').collect();
-    len == "24" && parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) && parts[3] == "0"
+    // canonical a.b.c.0/24 (no leading zeros, reserved ranges or broadcast)
+    let Some((ip_s, "24")) = s.split_once('/') else { return false };
+    let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() else { return false };
+    let o = ip.octets();
+    o[3] == 0 && !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && o[0] < 240
 }
 
 pub fn create(name: &str, kind: &str, subnet: Option<String>, adapter: Option<String>) -> Result<Switch, String> {
     crate::vm::valid_name(name)?;
     let _g = crate::vm::lock(&REGISTRY);
-    let mut all = list();
+    let mut all = load()?;
     if all.iter().any(|s| s.name == name) { return Err(format!("switch {name} already exists")); }
     let subnet = match kind {
         "internal" | "nat" => {
@@ -212,19 +224,25 @@ pub fn create(name: &str, kind: &str, subnet: Option<String>, adapter: Option<St
         if let Err(e) = nat_up(&s) { let _ = hns_delete(&s.id); return Err(e); }
     }
     all.push(s.clone());
-    save(&all)?;
+    if let Err(e) = save(&all) {
+        if kind == "nat" { nat_down(&s); }
+        let _ = hns_delete(&s.id);
+        return Err(e);
+    }
     crate::dhcp::ensure(&s);
     Ok(s)
 }
 
 pub fn delete(name: &str, in_use_by: Vec<String>) -> Result<(), String> {
     let _g = crate::vm::lock(&REGISTRY);
-    let s = get(name)?;
+    let all = load()?;
+    let s = all.iter().find(|x| x.name == name).cloned().ok_or_else(|| format!("unknown switch: {name}"))?;
     if !in_use_by.is_empty() { return Err(format!("switch {name} is used by {}", in_use_by.join(", "))); }
     if s.kind == "nat" { nat_down(&s); }
     if hns_ids()?.contains(&s.id) { hns_delete(&s.id)?; }
+    save(&all.into_iter().filter(|x| x.name != name).collect::<Vec<_>>())?;
     crate::dhcp::forget(&s.id);
-    save(&list().into_iter().filter(|x| x.name != name).collect::<Vec<_>>())
+    Ok(())
 }
 
 /// Renames a switch whose VMs are stopped; the caller updates the VMs' switch setting. The HNS network
@@ -232,7 +250,7 @@ pub fn delete(name: &str, in_use_by: Vec<String>) -> Result<(), String> {
 pub fn rename(name: &str, new: &str, running: Vec<String>) -> Result<(), String> {
     crate::vm::valid_name(new)?;
     let _g = crate::vm::lock(&REGISTRY);
-    let mut all = list();
+    let mut all = load()?;
     if all.iter().any(|s| s.name == new) { return Err(format!("switch {new} already exists")); }
     let s = all.iter_mut().find(|s| s.name == name).ok_or_else(|| format!("unknown switch: {name}"))?;
     if !running.is_empty() { return Err(format!("switch {name} has running VMs: {}", running.join(", "))); }
@@ -278,6 +296,6 @@ mod tests {
         let g = super::new_guid();
         let p = super::parse_guid(&g).unwrap();
         assert_eq!(format!("{:08x}", p.data1), g[..8]);
-        assert!(super::valid_subnet("10.1.2.0/24") && !super::valid_subnet("10.1.2.5/24") && !super::valid_subnet("10.1.2.0/16") && !super::valid_subnet("x"));
+        assert!(super::valid_subnet("10.1.2.0/24") && !super::valid_subnet("010.0.0.0/24") && !super::valid_subnet("0.0.0.0/24") && !super::valid_subnet("127.0.0.0/24") && !super::valid_subnet("255.255.255.0/24") && !super::valid_subnet("10.1.2.5/24") && !super::valid_subnet("10.1.2.0/16") && !super::valid_subnet("x"));
     }
 }

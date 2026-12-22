@@ -7,18 +7,8 @@ import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-async function js(expr) {
-  const d = await new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, awaitPromise: true, returnByValue: true } })); });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+import { connectCdp, freePort, sleep } from "./cdp.mjs";
+const { ws, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(400); } return false; };
@@ -44,7 +34,7 @@ const env = { ...process.env, RHYPER_HOME: join(nodeHome, "vms"), RHYPER_RUNTIME
 // remote clients may only use files under the store or remote_roots: allow the test kernel folder
 mkdirSync(join(nodeHome, "run"), { recursive: true });
 writeFileSync(join(nodeHome, "run", "host_settings.json"), JSON.stringify({ remote_roots: [PKG] }));
-const port = 17000 + Math.floor(Math.random() * 2000);
+const port = await freePort();
 const daemon = spawn(RHYPERD, ["serve", "--listen", `127.0.0.1:${port}`], { env, stdio: "ignore" });
 await sleep(1500);
 const info = JSON.parse(JSON.parse(execFileSync(RHYPERD, ["mcp"], { env, input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "node_info", arguments: {} } }) + "\n" }).toString().split("\n")[0]).result.content[0].text);
@@ -92,6 +82,9 @@ try {
   check("Remove node removes it from the tree", await until(async () => !(await treeHas("Node n1")), 10000));
   check("no error shown", await js(`document.getElementById('error').hidden`), await js(`document.getElementById('error').textContent`));
 } finally {
+  try { await js(`rhyper('vm_stop', { name: '${VM}', node: 'n1' }).catch(() => {})`); } catch {}
+  try { await js(`rhyper('vm_delete', { name: '${VM}', node: 'n1' }).catch(() => {})`); } catch {}
+  try { await js(`rhyper('node_remove', { name: 'n1' }).catch(() => {})`); } catch {}
   cleanup();
 }
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASSED");

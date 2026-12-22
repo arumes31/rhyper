@@ -12,14 +12,35 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  nsExec::Exec 'sc.exe stop rhyper'
-  Sleep 2000
+  nsExec::Exec '"$WINDIR\sysnative\sc.exe" stop rhyper'
+  Pop $R0
+  StrCpy $R1 0
+  rhyper_wait_stop:
+    nsExec::ExecToStack '"$WINDIR\sysnative\sc.exe" query rhyper'
+    Pop $R0
+    Pop $R2
+    StrCmp $R0 "0" +2
+    Goto rhyper_stopped
+    StrCpy $R3 0
+    rhyper_find_stopped:
+      StrCpy $R4 $R2 7 $R3
+      StrCmp $R4 "" rhyper_not_stopped
+      StrCmp $R4 "STOPPED" rhyper_stopped
+      IntOp $R3 $R3 + 1
+      Goto rhyper_find_stopped
+    rhyper_not_stopped:
+      IntOp $R1 $R1 + 1
+      IntCmp $R1 10 rhyper_stopped rhyper_sleep rhyper_stopped
+    rhyper_sleep:
+      Sleep 1000
+      Goto rhyper_wait_stop
+  rhyper_stopped:
   !insertmacro RHYPER_SET_ASIDE d rhyperd.exe
   !insertmacro RHYPER_SET_ASIDE v openvmm.exe
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  nsExec::ExecToLog '$WINDIR\sysnative\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\service.ps1" -InstallDir "$INSTDIR"'
+  nsExec::ExecToLog '"$WINDIR\sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\service.ps1" -InstallDir "$INSTDIR"'
   ; the status as a string: nsExec pushes "error" or "timeout" too. Without this a failed service setup ended as a successful install
   Pop $R0
   StrCmp $R0 "0" +2
@@ -27,7 +48,8 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  nsExec::ExecToLog '$WINDIR\sysnative\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\service.ps1" -InstallDir "$INSTDIR" -Uninstall'
+  nsExec::ExecToLog '"$WINDIR\sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\service.ps1" -InstallDir "$INSTDIR" -Uninstall'
+  Pop $R0
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
