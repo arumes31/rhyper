@@ -38,8 +38,12 @@ icacls $pdRoot /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)
 if ($LASTEXITCODE) { throw "icacls $pdRoot failed" }
 icacls $rt /setowner '*S-1-5-32-544' /T /C | Out-Null
 if ($LASTEXITCODE) { throw "icacls /setowner $rt failed" }
-icacls $rt /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${user}:(OI)(CI)RX" /T /C | Out-Null
+icacls $rt /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${user}:(OI)(CI)RX" | Out-Null
 if ($LASTEXITCODE) { throw "icacls $rt failed" }
+Get-ChildItem -LiteralPath $rt -Force | ForEach-Object {
+  icacls $_.FullName /reset /T /C | Out-Null
+  if ($LASTEXITCODE) { throw "icacls /reset $($_.FullName) failed" }
+}
 # the default store (no RHYPER_HOME): ProgramData inherits "Users: read/create" otherwise, which would let any
 # local user read VM disks and keys. SYSTEM and Administrators full, the installing user modify.
 $defaultVms = Join-Path $pdRoot 'vms'
@@ -47,9 +51,9 @@ if (-not [Environment]::GetEnvironmentVariable('RHYPER_HOME', 'User') -and -not 
   Assert-NotReparse $defaultVms
   New-Item -ItemType Directory -Force $defaultVms | Out-Null
   Assert-NotReparse $defaultVms
-  icacls $defaultVms /setowner '*S-1-5-32-544' /T /C | Out-Null
+  icacls $defaultVms /setowner '*S-1-5-32-544' /C | Out-Null
   if ($LASTEXITCODE) { throw "icacls /setowner $defaultVms failed" }
-  icacls $defaultVms /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${user}:(OI)(CI)M" /T /C | Out-Null
+  icacls $defaultVms /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${user}:(OI)(CI)M" | Out-Null
   if ($LASTEXITCODE) { throw "icacls $defaultVms failed" }
 }
 $old = Join-Path $env:LOCALAPPDATA 'rhyper'
