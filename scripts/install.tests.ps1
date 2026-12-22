@@ -99,6 +99,10 @@ try {
   & (Join-Path $PSScriptRoot 'firmware-logo.ps1') -Source $fwSrc -Destination $fwOut 3>$null
   $textC = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($fwOut))
   Check 'firmware-logo skips checksummed FFS title' $textC.Contains([Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::Unicode.GetBytes("Project MU`0")))
+
+  $svcLines = Get-Content (Join-Path $PSScriptRoot 'service.ps1')
+  $badIcacls = @($svcLines | Where-Object { $_ -match '^\s*icacls\b' -and $_ -match '/inheritance:r\b' -and $_ -match '\s/T(\s|$)' })
+  Check 'service.ps1 never combines icacls /inheritance:r with /T' ($badIcacls.Count -eq 0)
 } finally {
   if ($null -eq $origCeiling) { Remove-Item Env:GIT_CEILING_DIRECTORIES -ErrorAction SilentlyContinue } else { $env:GIT_CEILING_DIRECTORIES = $origCeiling }
   Remove-TreeSafe $Root
