@@ -1,24 +1,13 @@
 // App shell: Graphite theme and VIEW choices (theme, accent, density, rail, task panel), quick access toolbar, title-bar search,
 // breadcrumbs, health banner, status-bar task progress, task panel with Cancel, notification center, toasts with Undo, first-run tour.
 // Run the app with a fresh RHYPER_HOME / RHYPER_RUNTIME / RHYPER_WEBVIEW_DATA (see README): the tour shows only on a first run.
-import { writeFileSync, mkdtempSync } from "node:fs";
+import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { connectCdp, sleep } from "./cdp.mjs";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 5 * 60 * 1000);
 const VM = "uitest-shell";
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-const send = (method, params) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
-async function js(expr) {
-  const d = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, cdp: send, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(300); } return false; };
@@ -193,6 +182,7 @@ try {
 } finally {
   await js(`rhyper('vm_stop', { name: '${VM}' }).catch(() => {}).then(() => rhyper('vm_delete', { name: '${VM}' })).catch(() => {})`);
   await js(`${pref("tasks")}.getAttribute('aria-pressed') === 'true' && ${pref("tasks")}.click()`);
+  rmSync(dir, { recursive: true, force: true });
 }
 async function refreshWait() { await js(`refresh()`); await sleep(300); }
 

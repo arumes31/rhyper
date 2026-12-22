@@ -35,7 +35,7 @@ e_access() {
   [ $rc -eq 0 ] && my_ -e 'SELECT 1' >/dev/null 2>&1 || die "could not add rhyper@localhost"
   echo "rhyper admin access: granted via the skip-grant-tables recovery (local socket only, then restarted normally): rhyper@localhost via unix_socket"
 }
-case "$ACTION" in install|detect|access) ;; *) { command -v mariadbd || command -v mysqld; } >/dev/null && e_access ;; esac
+case "$ACTION" in install|detect|access|service|logs|backups|upgrade|uninstall) ;; *) { command -v mariadbd || command -v mysqld; } >/dev/null && e_access ;; esac
 cnf_get() { sed -n "s/^$1 *= *//p" "$CNF" 2>/dev/null; }
 myport() { p=$(my_ -N -e 'SELECT @@port' 2>/dev/null); echo "${p:-3306}"; }
 e_install() {
@@ -43,9 +43,14 @@ e_install() {
   if command -v mariadbd >/dev/null || command -v mysqld >/dev/null; then echo "MariaDB/MySQL already installed: $($(cli) --version)"; return 0; fi
   apt_get update && apt_get install -y curl ca-certificates || return 1
   if [ -n "$V" ]; then
-    curl -fsSL https://r.mariadb.com/downloads/mariadb_repo_setup -o /tmp/mariadb_repo_setup || return 1
-    bash /tmp/mariadb_repo_setup --mariadb-server-version="mariadb-$V" --skip-maxscale --skip-tools || return 1
-    rm -f /tmp/mariadb_repo_setup
+    td=$(mktemp -d) || return 1
+    (
+      cd "$td" &&
+      curl -fsSL https://r.mariadb.com/downloads/mariadb_repo_setup -o mariadb_repo_setup &&
+      curl -fsSL https://r.mariadb.com/downloads/mariadb_repo_setup.sha256 -o mariadb_repo_setup.sha256 &&
+      sha256sum -c mariadb_repo_setup.sha256 &&
+      bash ./mariadb_repo_setup --mariadb-server-version="mariadb-$V" --skip-maxscale --skip-tools
+    ); rc=$?; rm -rf "$td"; [ $rc -eq 0 ] || return 1
   fi
   apt_get install -y mariadb-server mariadb-client || return 1
   UNIT=mariadb
@@ -93,21 +98,25 @@ e_grant() {
   my_ -e "GRANT $t ON $Q$DB$Q.* TO '$U'@'%'" && echo "granted $PRIV on $DB to $U"
 }
 e_revoke() { my_ -e "REVOKE ALL PRIVILEGES ON $Q$DB$Q.* FROM '$U'@'%'" && echo "revoked $U on $DB"; }
-e_backup() { f=$(backup_path .sql); d=$(command -v mariadb-dump || command -v mysqldump); $d --protocol=socket -uroot --single-transaction --routines "$DB" > "$f" && echo "$f"; }
+e_backup() {
+  f=$(backup_path .sql); d=$(command -v mariadb-dump || command -v mysqldump)
+  if [ "$MYU" = root ]; then "$d" --protocol=socket -uroot --single-transaction --routines "$DB" > "$f.part"; else runuser -u rhyper -- "$d" --protocol=socket -urhyper --single-transaction --routines "$DB" > "$f.part"; fi && mv -f "$f.part" "$f" && echo "$f" || { rm -f "$f.part"; return 1; }
+}
 # SQL from a file (restore, import) runs as root: refuse client commands that run a shell or write files, and turn
 # off system where the client can
 my_file() {
-  t=$(mktemp); cat > "$t"
-  # \! and \T case-sensitive (dumps hold \t escapes; a dumped backslash is \\)
-  if grep -Eq '(^|[^\\])\\[!T]' "$t" || grep -Eiq '^[[:space:]]*(system|tee|pager|edit)([[:space:]]|$)' "$t"; then rm -f "$t"; die "the file holds mysql client commands (system, \\!, tee, \\T) that run programs or write files in the guest"; fi
+  t=$(mktemp); cat > "$t" || { rm -f "$t"; return 1; }
+  # \! \T \P \. \e case-sensitive (dumps hold \t escapes; even backslashes like \\! are escaped literals)
+  if grep -Eq '(^|[^\\])(\\\\)*\\[!TP.e]' "$t" || grep -Eiq '^[[:space:]]*(system|tee|source|pager|edit)([[:space:]]|$)' "$t"; then rm -f "$t"; die "the file holds mysql client commands (system, \\!, tee, \\T, source, pager, edit) that run programs or write files in the guest"; fi
   sc=; $(cli) --help 2>/dev/null | grep -q -- '--system-command' && sc=--skip-system-command
   my_ $sc "$@" < "$t"; rc=$?; rm -f "$t"; return $rc
 }
 e_restore() { my_ -e "CREATE DATABASE IF NOT EXISTS $Q$DB$Q" && my_file "$DB" < "$BK/$FILE" && echo "restored $FILE into $DB"; }
 e_query() {
   o=$(mktemp); ro="SET SESSION TRANSACTION READ ONLY;"; [ "$WRITE" = 1 ] && ro=
-  # system / \! run a shell, tee / \T write files, source / \. read them, pager / edit run programs
-  no_client_cmds '\\[!T.Pe]|^[[:space:]]*(system|tee|source|pager|edit)([[:space:]]|$)' 'mysql'
+  # system / \! run a shell, tee / \T write files, source / \. read them, pager / \P / edit / \e run programs
+  if query_text | grep -Eq '(^|[^\\])(\\\\)*\\[!TP.e]'; then rm -f "$o"; die "query: mysql client commands are not allowed (they run programs or touch files in the guest); send SQL only"; fi
+  no_client_cmds '^[[:space:]]*(system|tee|source|pager|edit)([[:space:]]|$)' 'mysql'
   sc=; $(cli) --help 2>/dev/null | grep -q -- '--system-command' && sc=--skip-system-command
   { echo "$ro"; query_text; } | my_ -B $sc ${DB:+-D "$DB"} > "$o" 2>&1; rc=$?
   cap "$o"; rm -f "$o"; return $rc
@@ -115,16 +124,22 @@ e_query() {
 e_logs() { journalctl -u "$UNIT" -n "$LINES" --no-pager; }
 e_upgrade() { need_apt; apt_get update && apt_get install -y --only-upgrade mariadb-server mariadb-client && $(cli) --version; }
 e_uninstall() { need_apt; systemctl stop "$UNIT"; apt_get remove -y mariadb-server && echo "removed MariaDB; its data stays in /var/lib/mysql"; }
-e_db_exists() { [ -n "$(my_ -N -e "SHOW DATABASES LIKE '$DB'")" ]; }
+e_db_exists() { my_ -N -e "SELECT 1 FROM information_schema.schemata WHERE schema_name = '$DB'" | grep -q 1; }
 e_import() {
   [ "$REPLACE" = 1 ] && my_ -e "DROP DATABASE IF EXISTS $Q$DB$Q"
   my_ -e "CREATE DATABASE $Q$DB$Q" || return 1
-  case "$FMT" in sql|sql.gz|sql.zip) cat_src | my_file "$DB" || return 1 ;; *) die "MariaDB imports .sql, .sql.gz or .zip, not $FMT" ;; esac
+  case "$FMT" in
+    sql|sql.gz|sql.zip)
+      t=$(mktemp); cat_src > "$t" || { rm -f "$t"; return 1; }
+      my_file "$DB" < "$t"; rc=$?; rm -f "$t"; [ $rc -eq 0 ] || return 1 ;;
+    *) die "MariaDB imports .sql, .sql.gz or .zip, not $FMT" ;;
+  esac
   [ -z "$U" ] || my_ -e "GRANT ALL PRIVILEGES ON $Q$DB$Q.* TO '$U'@'%'"
   echo "imported $FILE ($FMT) into $DB"
 }
 e_verify() {
   t=$(my_ -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$DB'")
-  r=0; for x in $(my_ -N -e "SELECT table_name FROM information_schema.tables WHERE table_schema = '$DB' AND table_type = 'BASE TABLE'"); do r=$((r + $(my_ -N -e "SELECT COUNT(*) FROM $Q$DB$Q.$Q$x$Q"))); done
+  tf=$(mktemp); my_ -N -e "SELECT table_name FROM information_schema.tables WHERE table_schema = '$DB' AND table_type = 'BASE TABLE'" > "$tf" || { rm -f "$tf"; return 1; }
+  r=0; while IFS= read -r x; do [ -n "$x" ] || continue; xq=$(printf %s "$x" | sed 's/`/``/g'); r=$((r + $(my_ -N -e "SELECT COUNT(*) FROM $Q$DB$Q.$Q$xq$Q"))); done < "$tf"; rm -f "$tf"
   echo "verify: $t tables, $r rows"
 }

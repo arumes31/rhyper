@@ -3,8 +3,14 @@ fn main() {
         Some("serve") => {
             // --listen ADDR (or RHYPER_LISTEN): accept other rhyper nodes' clients over TLS
             let a: Vec<String> = std::env::args().collect();
-            let listen = a.iter().position(|x| x == "--listen").and_then(|i| a.get(i + 1).cloned()).or_else(|| std::env::var("RHYPER_LISTEN").ok());
-            if a.iter().any(|x| x == "--listen") && listen.as_deref().is_none_or(|l| l.starts_with('-')) { eprintln!("usage: rhyperd serve [--listen ADDR]"); std::process::exit(2) }
+            let flag = a.iter().position(|x| x == "--listen");
+            let listen = match flag {
+                Some(i) => match a.get(i + 1).filter(|l| !l.is_empty() && !l.starts_with('-')) {
+                    Some(addr) => Some(addr.clone()),
+                    None => { eprintln!("usage: rhyperd serve [--listen ADDR]"); std::process::exit(2) }
+                },
+                None => std::env::var("RHYPER_LISTEN").ok().filter(|s| !s.is_empty()),
+            };
             rhyperd::daemon::serve(rhyperd::store_from_env(), listen)
         }
         Some("mcp") => rhyperd::mcp::relay(),

@@ -1,20 +1,13 @@
 // rhyper VMs in the UI: New VM dialog, serial console, power actions, delete.
 // Run the app with RHYPER_HOME / RHYPER_RUNTIME pointing at a temp dir (see README).
+import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { connectCdp, freePort, sleep } from "./cdp.mjs";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 12 * 60 * 1000);
 const PKG = String.raw`D:\BUILD\openvmm\.packages\underhill-deps-private\x64`;
 const VM = "uitest-vm";
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-async function js(expr) {
-  const d = await new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, awaitPromise: true, returnByValue: true } })); });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(400); } return false; };
@@ -71,7 +64,7 @@ await js(`document.querySelector('.rb[data-act=logs]').click()`);
 check("serial console opens in the dock", await js(`document.getElementById('dock-title').textContent.startsWith('Serial console: ${VM}')`));
 check("guest boots to a shell (seen on serial)", await until(`document.getElementById('logs-text').textContent.includes('~ #')`, 60000), (await js(`document.getElementById('logs-text').textContent`)).slice(-300));
 check("serial shows the Linux boot log", await js(`document.getElementById('logs-text').textContent.includes('Linux version')`));
-check("guest agent installed and listening (seen on serial)", await until(`document.getElementById('logs-text').textContent.includes('rhyper-agent: 0.1.0 listening on /dev/ttyS1')`, 20000));
+check("guest agent installed and listening (seen on serial)", await until(`/rhyper-agent: \\d+\\.\\d+\\.\\d+ listening on \\/dev\\/ttyS1/.test(document.getElementById('logs-text').textContent)`, 20000));
 await js(`document.getElementById('dock-close').click()`);
 
 // Restart, Stop, Start via context menu, Delete
@@ -108,7 +101,6 @@ check("Start (context menu): running", await until(async () => (await cell(VM, 1
 check("Delete refused while running (button off)", await btn("delete"));
 await js(`document.querySelector('.rb[data-act=stop]').click()`);
 await until(async () => (await cell(VM, 1)) === "Stopped", 30000);
-let asked = "";
 await js(`window.confirm = (m) => { window.__asked = m; return true; }`);
 await js(`document.querySelector('.rb[data-act=delete]').click()`);
 check("Delete asks for confirmation", /Delete VM uitest-vm/.test(await js(`window.__asked`)));
@@ -117,13 +109,11 @@ check("selection cleared after delete", await js(`selected === null`));
 
 // A VM with a converted VMDK disk and the agent: Shut down, then the checkpoints dialog
 {
-  const { writeFileSync, mkdtempSync } = await import("node:fs");
-  const { join } = await import("node:path");
-  const { tmpdir } = await import("node:os");
   const dir = mkdtempSync(join(tmpdir(), "rhyper-uidisk-"));
   const img = join(dir, "src.img"), vmdk = join(dir, "d.vmdk");
   writeFileSync(img, Buffer.alloc(1 << 20));
   const D = "uitest-disk";
+  try {
   await js(`rhyper('disk_convert', { source: ${JSON.stringify(img)}, dest: ${JSON.stringify(vmdk)}, format: 'vmdk' })`);
   await js(`rhyper('vm_create', { name: '${D}', memory_mb: 512, kernel: ${JSON.stringify(PKG + "\\vmlinux")}, initrd: ${JSON.stringify(PKG + "\\initrd")}, agent: true, disk: ${JSON.stringify(vmdk)} }).then(() => rhyper('vm_start', { name: '${D}' })).then(() => refresh())`);
   await until(async () => (await cell(D, 1)) === "Running", 30000);
@@ -187,8 +177,6 @@ check("selection cleared after delete", await js(`selected === null`));
   await js(`(() => { const f = document.getElementById('vmset-form'); f.cpus.value = 3; f.network.checked = true; f.mac.value = 'bad-mac'; f.requestSubmit(); })()`);
   check("invalid MAC refused in the dialog", await until(`!document.getElementById('vmset-error').hidden && /mac/.test(document.getElementById('vmset-error').textContent)`, 10000));
   // free host ports: the daemon refuses forwards on ports in use (mDNS often holds udp 5353)
-  const freePort = async (udp) => { const m = await import(udp ? "node:dgram" : "node:net"); const s = udp ? m.createSocket("udp4") : m.createServer();
-    await new Promise((r) => (udp ? s.bind(0, "127.0.0.1", r) : s.listen(0, "127.0.0.1", r))); const p = s.address().port; await new Promise((r) => s.close(r)); return p; };
   const tport = await freePort(false), uport = await freePort(true);
   await js(`(() => { const f = document.getElementById('vmset-form'); f.mac.value = '00-15-5D-AA-BB-CC'; f.auto_start.checked = true;
     document.getElementById('vmset-add-fwd').click(); document.getElementById('vmset-add-fwd').click();
@@ -218,6 +206,11 @@ check("selection cleared after delete", await js(`selected === null`));
   check("Summary: notes", await until(async () => /Notesfrom the UI/.test(await detText()), 10000), await detText());
   await js(`document.querySelector('.rb[data-act=delete]').click()`);
   check("disk VM deleted", await until(async () => (await js(`${row(D)} === undefined`)), 15000));
+  } finally {
+    try { await js(`rhyper('vm_stop', { name: '${D}' }).catch(() => {})`); } catch {}
+    try { await js(`rhyper('vm_delete', { name: '${D}' }).catch(() => {})`); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASSED");

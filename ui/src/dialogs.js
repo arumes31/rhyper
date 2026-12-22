@@ -26,7 +26,7 @@
               <label><input type="radio" name="boot" value="template"> Template</label>
             </fieldset>
             <div class="rx-grid full" data-boot="iso">
-              ${fld("ISO image", `<input name="iso" required placeholder="C:\\path\\installer.iso" list="newvm-isos">`, "full")}
+              ${fld("ISO image", `<input name="iso" required placeholder="C:\\path\\installer.iso">`, "full")}
               ${fld("Detected", `<output id="newvm-os">Type or pick an ISO</output>`)}
               ${fld("Recommended", `<output id="newvm-rec">-</output>`)}
               <div class="rx-fld full"><span id="newvm-lib-label">ISO library (recently used)</span><div class="rx-lib" id="newvm-lib" role="group" aria-labelledby="newvm-lib-label"></div></div>
@@ -208,13 +208,13 @@
     syncFw();
   }
   const LIB = "rhyper.isoLibrary";
-  const lib = () => { try { return JSON.parse(localStorage.getItem(LIB)) || []; } catch { return []; } };
+  const lib = () => { try { return (JSON.parse(localStorage.getItem(LIB)) || []).filter((x) => typeof x === "string" && x.trim()); } catch { return []; } };
   const remember = (p) => localStorage.setItem(LIB, JSON.stringify([p, ...lib().filter((x) => x !== p)].slice(0, 9)));
   function renderLib() {
     const l = lib(), cur = nf.iso.value.trim();
     $("newvm-lib").replaceChildren(...(l.length ? l.map((p) => el("button", {
       type: "button", className: p === cur ? "on" : "", onclick: () => { nf.iso.value = p; onIso(); },
-    }, [el("b", { textContent: detectOs(p).name }), el("small", { textContent: p })])) : [el("p", { className: "rx-hint", textContent: "ISOs you install from are listed here." })]));
+    }, [el("b", { textContent: detectOs(p)?.name || p }), el("small", { textContent: p })])) : [el("p", { className: "rx-hint", textContent: "ISOs you install from are listed here." })]));
   }
   let templates = [];
   async function loadTemplates() {
@@ -225,8 +225,10 @@
     nf.template.replaceChildren(el("option", { value: "", textContent: templates.length ? "Choose a VM" : "No stopped VM with a disk" }), ...templates.map((t) => el("option", { value: t.name, textContent: t.name })));
   }
   async function loadSwitches(sel, node, keep) {
+    const tok = (sel._swTok = (sel._swTok || 0) + 1);
     let sw = [];
     try { sw = JSON.parse(await rhyper("switch_list", node ? { node } : {})).switches.map((x) => x.switch.name); } catch { /* daemon or node down: None only */ }
+    if (sel._swTok !== tok) return;
     if (keep && !sw.includes(keep)) sw.push(keep); // keep a switch that is gone, so saving does not drop it
     const v = sel.value;
     sel.replaceChildren(el("option", { value: "", textContent: "None" }), ...sw.map((n) => el("option", { value: n, textContent: n })));
@@ -396,7 +398,7 @@
     return li;
   }
   const fwdText = (li) => { const v = (k) => li.querySelector(`[data-k=${k}]`).value.trim(); return `${v("proto")}:${v("addr")}:${v("host")}-${li.dataset.guestAddr}:${v("guest")}`; };
-  const base = (p) => p.split(/[\\/]/).pop() || "(new drive)";
+  const drvName = (p) => base(p) || "(new drive)";
 
   // every vm_configure field the form edits, as it would be sent
   function values() {
@@ -445,7 +447,7 @@
       if (k !== "drives") return [b];
       return [b, ...drives.map((li, i) => {
         const dvd = li.querySelector("[data-k=dvd]").checked;
-        const d = el("button", { type: "button", textContent: `${dvd ? "DVD drive" : "Hard drive"}: ${base(li.querySelector("[data-k=path]").value)}`, onclick: () => show("drives", i) });
+        const d = el("button", { type: "button", textContent: `${dvd ? "DVD drive" : "Hard drive"}: ${drvName(li.querySelector("[data-k=path]").value)}`, onclick: () => show("drives", i) });
         d.style.paddingLeft = "30px";
         return d;
       })];
@@ -460,12 +462,18 @@
     const li = drive != null ? $("vmset-drives").children[drive] : null;
     (li?.querySelector("input") || panel(k).querySelector("input:not([readonly]),select,textarea,button"))?.focus();
   }
+  function syncSetFw() {
+    const bios = sf.firmware.value === "bios";
+    if (bios) { sf.secure_boot.checked = false; sf.tpm.checked = false; }
+    for (const k of ["secure_boot", "tpm", "secure_boot_template"]) sf[k].disabled = bios;
+  }
   function fill() {
     const v = setVm, c = v.cfg;
     sf.reset();
     sf.cpus.value = c.cpus; sf.memory_mb.value = c.memory_mb; sf.max_memory_mb.value = c.max_memory_mb || "";
     for (const k of ["nested_virt", "secure_boot", "tpm", "network", "auto_start"]) sf[k].checked = !!c[k];
     for (const k of ["firmware", "secure_boot_template", "mac", "on_guest_reset", "notes", "auto_stop_action", "display_resolution"]) sf[k].value = c[k] ?? "";
+    syncSetFw();
     sf.boot_order.value = (c.boot_order || []).join(",");
     sf.vnc_port.value = c.vnc_port ?? "";
     sf.start_order.value = c.start_order ?? 0; sf.auto_start_delay_s.value = c.auto_start_delay_s ?? 0;
@@ -522,7 +530,7 @@
     }
   }
   sf.addEventListener("input", marks);
-  sf.addEventListener("change", (e) => { if (e.target.dataset.k === "dvd") renderTree(); marks(); });
+  sf.addEventListener("change", (e) => { if (e.target.dataset.k === "dvd") renderTree(); if (e.target.name === "firmware") syncSetFw(); marks(); });
   $("vmset-add-drive").addEventListener("click", () => { $("vmset-drives").append(driveRow()); renderTree(); });
   $("vmset-add-fwd").addEventListener("click", () => { $("vmset-fwd").append(fwdRow()); marks(); });
   $("vmset-revert").addEventListener("click", () => { err("vmset-error"); fill(); });

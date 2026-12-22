@@ -6,7 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::CREATE_NO_WINDOW;
 
 /// Format names as qemu-img spells them, by what people call them.
 pub const FORMATS: [(&str, &str); 7] = [("raw", "raw"), ("vhd", "vpc"), ("vhdx", "vhdx"), ("vmdk", "vmdk"), ("qcow2", "qcow2"), ("vdi", "vdi"), ("parallels", "parallels")];
@@ -36,13 +36,12 @@ pub static VM_DISK: std::sync::OnceLock<Box<dyn Fn(&Path) -> bool + Send + Sync>
 // shortcut: a disk file no VM refers to any more (its VM was deleted) is probed like any imported file; treat
 // leftover guest disks as untrusted imports if that ever matters.
 fn forced_format(path: &str) -> Option<&'static str> {
-    // a .vhd or .vhdx drive goes through the Windows VHD driver, so its guest writes inside the container, never
-    // its header: those may be dynamic or VHDX and are probed. Every other file a VM uses is handed over raw,
-    // whatever its bytes say (its guest can write a VHD footer at its end too).
-    let container = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("vhd") || e.eq_ignore_ascii_case("vhdx"));
-    if !container && VM_DISK.get().is_some_and(|f| f(Path::new(path))) { return Some("raw"); }
-    // a fixed VHD has only a trailing footer, which qemu-img's format probe misses (it says raw)
-    fixed_vhd_footer(path).then_some("vpc")
+    // a fixed VHD (DiskType == 2) has only a trailing footer, which qemu-img's probe misses (it says raw)
+    if fixed_vhd_footer(path) { return Some("vpc"); }
+    // every other disk of a VM (even one named .vhd/.vhdx) is forced to raw so a guest-written qcow2 header
+    // naming a host file as its parent is never followed
+    if VM_DISK.get().is_some_and(|f| f(Path::new(path))) { return Some("raw"); }
+    None
 }
 
 /// qemu-img's view of a disk: format, virtual size, and for VHD whether it is fixed.
@@ -50,7 +49,7 @@ pub fn info(path: &str) -> Result<Value, String> {
     if !Path::new(path).is_file() { return Err(format!("file not found: {path}")); }
     let mut args = vec!["info"];
     if let Some(f) = forced_format(path) { args.extend(["-f", f]); }
-    args.extend(["--output=json", path]);
+    args.extend(["--output=json", "--", path]);
     serde_json::from_str(&run(&args)?).map_err(|e| e.to_string())
 }
 
@@ -74,7 +73,7 @@ pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Resul
         if !seen.insert(format!("{}|{fmt:?}", key(&cur))) || !Path::new(&cur).is_file() { break; }
         let mut args = vec!["info"];
         if let Some(f) = &fmt { args.extend(["-f", f]); }
-        args.extend(["--output=json", &cur]);
+        args.extend(["--output=json", "--", &cur]);
         let img: Value = serde_json::from_str(&run(&args)?).map_err(|e| e.to_string())?;
         let dir = Path::new(&cur).parent().unwrap_or(Path::new(""));
         let abs = |f: &str| if Path::new(f).is_absolute() { f.to_string() } else { dir.join(f).display().to_string() };
@@ -96,8 +95,22 @@ pub fn external_files(path: &str, follow: &mut dyn FnMut(&str) -> bool) -> Resul
 
 fn fixed_vhd_footer(path: &str) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let mut cookie = [0u8; 8];
-    std::fs::File::open(path).and_then(|mut f| { f.seek(SeekFrom::End(-512))?; f.read_exact(&mut cookie) }).is_ok() && &cookie == b"conectix"
+    let mut footer = [0u8; 512];
+    if std::fs::File::open(path).and_then(|mut f| { f.seek(SeekFrom::End(-512))?; f.read_exact(&mut footer) }).is_err() {
+        return false;
+    }
+    // VHD footer cookie ("conectix") and DiskType at offset 60..64 (big-endian): 2 = Fixed, 3 = Dynamic, 4 = Differencing
+    &footer[..8] == b"conectix" && u32::from_be_bytes([footer[60], footer[61], footer[62], footer[63]]) == 2
+}
+
+fn strip_verbatim(abs: &str) -> String {
+    if let Some(unc) = abs.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = abs.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        abs.to_string()
+    }
 }
 
 /// `allocation`: "fixed" or "dynamic"; empty means the default (VHD fixed, which OpenVMM boots; others dynamic).
@@ -119,7 +132,7 @@ pub fn create(path: &str, size_gb: u64, format: &str, parent: Option<&str>, allo
         (_, "fixed") => return Err(format!("{format} has no fixed allocation")),
         _ => return Err("allocation must be fixed or dynamic".into()),
     }
-    args.extend([path, &size]);
+    args.extend(["--", path, &size]);
     run(&args).map(|_| ())
 }
 
@@ -130,9 +143,10 @@ fn create_child(path: &str, format: &str, parent: &str) -> Result<(), String> {
     if qformat(format)? != "qcow2" { return Err("a differencing disk (parent) must be qcow2".into()); }
     let pf = info(parent)?["format"].as_str().unwrap_or("raw").to_string();
     // qemu-img resolves a relative backing path against the child's folder; pass it absolute
-    let abs = std::fs::canonicalize(parent).map_err(|e| e.to_string())?.display().to_string();
-    let abs = abs.trim_start_matches(r"\\?\");
-    run(&["create", "-q", "-f", "qcow2", "-b", abs, "-F", &pf, path]).map(|_| ())
+    let raw_abs = std::fs::canonicalize(parent).map_err(|e| e.to_string())?.display().to_string();
+    let abs = strip_verbatim(&raw_abs);
+    if abs.starts_with('-') { return Err("parent path cannot start with '-'".into()); }
+    run(&["create", "-q", "-f", "qcow2", "-b", &abs, "-F", &pf, "--", path]).map(|_| ())
 }
 
 /// Folds a differencing disk's changes into its parent (qemu-img commit); the child stays valid and empty.
@@ -140,42 +154,44 @@ pub fn merge(path: &str) -> Result<(), String> {
     let i = info(path)?;
     if i["backing-filename"].is_null() { return Err(format!("{path} has no parent disk")); }
     // the format info() saw: commit must not probe again
-    run(&["commit", "-q", "-f", i["format"].as_str().unwrap_or("qcow2"), path]).map(|_| ())
+    run(&["commit", "-q", "-f", i["format"].as_str().unwrap_or("qcow2"), "--", path]).map(|_| ())
 }
 
 /// Rewrites a disk to the same format, dropping unused blocks, then replaces it. A fixed VHD stays fixed.
 pub fn compact(path: &str) -> Result<(), String> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let i = info(path)?;
     if !i["backing-filename"].is_null() { return Err(format!("{path} is a differencing disk; merge it first")); }
     let q = i["format"].as_str().unwrap_or("raw").to_string();
-    let tmp = format!("{path}.compacting");
+    let tmp = format!("{path}.{}-{}.compacting", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let _ = std::fs::remove_file(&tmp);
     let mut args = vec!["convert", "-q", "-f", &q, "-O", &q];
     if q == "vpc" && openvmm_native(path)? { args.extend(["-o", "subformat=fixed"]); }
-    args.extend([path, &tmp]);
+    args.extend(["--", path, &tmp]);
     // write a temp file first, so a failure never leaves a half-written disk
     if let Err(e) = run(&args) { let _ = std::fs::remove_file(&tmp); return Err(e); }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    std::fs::rename(&tmp, path).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })
 }
 
 /// Sets the disk's virtual size; shrinking (which cuts data off the end) needs `shrink`.
 pub fn resize(path: &str, size_gb: u64, shrink: bool) -> Result<(), String> {
     if !(1..=65536).contains(&size_gb) { return Err("size_gb must be 1-65536".into()); }
     let i = info(path)?;
-    let (cur, new) = (i["virtual-size"].as_u64().unwrap_or(0), size_gb << 30);
+    let cur = i["virtual-size"].as_u64().ok_or("cannot read disk virtual-size")?;
+    let new = size_gb << 30;
     if new < cur && !shrink { return Err(format!("{path} is {cur} bytes; {size_gb} GB would shrink it and lose data at the end: pass shrink: true")); }
     let f = i["format"].as_str().unwrap_or("raw");
     let size = format!("{size_gb}G");
     let mut args = vec!["resize", "-q", "-f", f];
     if new < cur { args.push("--shrink"); }
-    args.extend([path, &size]);
+    args.extend(["--", path, &size]);
     run(&args).map(|_| ())
 }
 
 /// `qemu-img check`: leaks and corruption, as qemu-img reports them.
 pub fn check(path: &str) -> Result<Value, String> {
     let f = info(path)?["format"].as_str().unwrap_or("raw").to_string();
-    let out = Command::new(qemu_img()).args(["check", "--output=json", "-f", &f, path]).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
+    let out = Command::new(qemu_img()).args(["check", "--output=json", "-f", &f, "--", path]).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
     // exit 2 = corruption, 3 = leaks: still a report; formats without checks fail with a message
     match serde_json::from_slice::<Value>(&out.stdout) {
         Ok(v) => Ok(v),
@@ -191,8 +207,8 @@ pub fn convert(src: &str, dest: &str, format: &str) -> Result<(), String> {
     if let Some(f) = forced_format(src) { args.extend(["-f", f]); }
     args.extend(["-O", q]);
     if q == "vpc" { args.extend(["-o", "subformat=fixed"]); }
-    args.extend([src, dest]);
-    run(&args).map(|_| ())
+    args.extend(["--", src, dest]);
+    run(&args).map(|_| ()).inspect_err(|_| { let _ = std::fs::remove_file(dest); })
 }
 
 /// True if OpenVMM can use the disk as it is: a raw image or a fixed VHD.
@@ -200,9 +216,8 @@ pub fn openvmm_native(path: &str) -> Result<bool, String> {
     let i = info(path)?;
     Ok(match i["format"].as_str() {
         Some("raw") => true,
-        // qemu-img reports a VHD's subformat only through its footer; a fixed VHD's file size is the
-        // virtual size plus the 512-byte footer
-        Some("vpc") => std::fs::metadata(path).map(|m| m.len()).ok() == i["virtual-size"].as_u64().map(|v| v + 512),
+        // qemu-img reports a VHD's subformat only through its footer; a fixed VHD has DiskType 2 and length = virtual + 512
+        Some("vpc") => fixed_vhd_footer(path) && std::fs::metadata(path).map(|m| m.len()).ok() == i["virtual-size"].as_u64().and_then(|v| v.checked_add(512)),
         _ => false,
     })
 }

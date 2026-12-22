@@ -3,8 +3,6 @@
 // and registers each view as a VIEWS entry with a `panel` that app.js's render() draws into #view-root.
 (() => {
   const RU = (window.rhyperUI = window.rhyperUI || {});
-  const GB = 1073741824;
-  const fmtB = (b) => (b == null ? "?" : b >= GB ? `${(b / GB).toFixed(b >= 100 * GB ? 0 : 1)} GB` : `${Math.round(b / 1048576)} MB`);
   const h = (tag, props = {}, kids = []) => el(tag, props, kids); // app.js el(): text via textContent, never HTML
   const vmList = () => rhyper("vm_list").then(JSON.parse);
 
@@ -14,18 +12,23 @@
   const logTask = (text, p) => (RU.task ? RU.task(text, p) : p);
   const runOrig = run;
 
-  // ---- host CPU sampler: one timer while the app is open; the first sample is a since-boot average ----
+  // ---- host CPU sampler: one shared host_health poller for Dashboard and shell.js ----
   const cpu = []; // { t, v }
   let health = null, first = true;
-  async function sample() {
+  async function sample(force) {
+    if (!force && document.hidden) return;
     try {
       health = JSON.parse(await rhyper("host_health"));
       if (!first) cpu.push({ t: Date.now(), v: health.cpu_percent });
       first = false;
       while (cpu.length && cpu[0].t < Date.now() - 3600e3) cpu.shift();
-    } catch { /* daemon not up yet */ }
+      RU.onHealth?.(health, null);
+    } catch (e) {
+      RU.onHealth?.(null, e);
+    }
   }
-  sample();
+  RU.sampleHealth = () => sample(true);
+  sample(true);
   setInterval(sample, 10000);
 
   // ---- Dashboard ----
@@ -35,12 +38,12 @@
     tree: [{ label: "This computer", icon: "host", filter: null }],
     columns: [],
     async load() {
-      const [vms, settings, wsl, nl, stor] = await Promise.all([
-        vmList(), rhyper("host_settings").then(JSON.parse).catch(() => ({})), rhyper("wsl_list").then(JSON.parse).catch(() => []),
+      const [vms, wsl, nl, stor] = await Promise.all([
+        vmList(), rhyper("wsl_list").then(JSON.parse).catch(() => []),
         rhyper("node_list").then(JSON.parse).catch(() => []), rhyper("host_storage").then(JSON.parse).catch(() => ({ locations: [] })),
       ]);
-      if (!health) await sample();
-      dash = { vms, settings, wsl, nodes: nl, stor };
+      if (!health) await sample(true);
+      dash = { vms, wsl, nodes: nl, stor };
       return vms.map(({ vm }) => ({ id: vm.name, name: vm.name }));
     },
     panel: (root) => dash && drawDash(root),
@@ -83,8 +86,8 @@
       tile("CPU, LAST HOUR", "w2 h2", [chart, h("span", { className: "sub", textContent: cpu.length ? `${cpu.length} sample${cpu.length === 1 ? "" : "s"} (every 10 s) while rhyper is open` : "Sampling every 10 s…" })]),
       tile("ALERTS", alerts.length ? "warn" : "", alerts.length ? alerts.map((a) => h("div", { className: "line", textContent: `⚠ ${a}` })) : [h("div", { className: "line ok", textContent: "No alerts" })]),
       tile("WSL / DOCKER", "", [
-        ...distros.slice(0, 4).map((d) => h("div", { className: "line" }, [h("span", { className: "dot" + (d.running ? " on" : "") }), `${d.name} · ${d.running ? "running" : "stopped"}`])),
-        h("div", { className: "line" }, [h("span", { className: "dot" + (docker?.running ? " on" : "") }), `Docker Desktop · ${docker ? (docker.running ? "running" : "stopped") : "not installed"}`]),
+        ...distros.slice(0, 4).map((d) => { const on = d.state === "Running" || !!d.running; return h("div", { className: "line" }, [h("span", { className: "dot" + (on ? " on" : "") }), `${d.name} · ${on ? "running" : "stopped"}`]); }),
+        (() => { const on = docker && (docker.state === "Running" || !!docker.running); return h("div", { className: "line" }, [h("span", { className: "dot" + (on ? " on" : "") }), `Docker Desktop · ${docker ? (on ? "running" : "stopped") : "not installed"}`]); })(),
       ]),
       tile("TOP CONSUMERS (MEMORY)", "w2", top.length ? top.map((v) => h("div", { className: "line row" }, [
         h("span", { className: "nm", textContent: v.vm.name }), meter((v.memory_bytes ?? 0) / topMax), h("span", { className: "val", textContent: fmtB(v.memory_bytes) })]))
@@ -104,7 +107,6 @@
 
   // ---- Storage ----
   const stor = { rows: [], locs: [], t: 0, sel: null, busy: false, msg: "" };
-  const base = (p) => p.split(/[\\/]/).pop();
   VIEWS.storage = {
     icon: "disk",
     tree: [{ label: "Disks", icon: "disk", filter: null }, { label: "Orphans", icon: "disk", filter: (r) => r.orphan, indent: true }],
@@ -222,7 +224,7 @@
         grid = h("div", { className: "wall", role: "list" }));
     }
     for (const name of [...wall.keys()]) if (!rows.some((r) => r.name === name && (r.vnc === !!wall.get(name).vnc))) stopTile(name);
-    for (const r of rows) {
+    for (const [i, r] of rows.entries()) {
       let t = wall.get(r.name);
       const docked = consoles.has(r.id);
       if (t && t.docked !== docked) { stopTile(r.name); t = null; }
@@ -232,7 +234,7 @@
         t.el = h("button", { className: "wtile", role: "listitem", ariaLabel: `${r.name}: open console` }, [
           h("div", { className: "wh" }, [h("span", { className: "dot on" }), h("b", { textContent: r.name }), h("span", { className: "mem" })]), screen]);
         t.el.dataset.name = r.name;
-        t.el.onclick = () => (r.vnc ? openConsole({ id: r.id, name: r.name }) : (switchView("machines"), refresh().then(() => { select(r.id); runOrig("logs"); })));
+        t.el.onclick = () => (r.vnc ? openConsole({ id: r.id, name: r.name }) : switchView("machines").then(() => { select(r.id); runOrig("logs"); }));
         if (docked) screen.append(h("p", { className: "note", textContent: "Open in the console dock" }));
         else if (r.vnc) {
           // a guest reboot drops the VNC connection: reconnect while the tile is on the wall
@@ -255,7 +257,7 @@
       }
       if (t.pre) t.pre.textContent = r.serial?.trim() ? r.serial : "No serial output yet.";
       t.el.querySelector(".mem").textContent = r.paused ? "Paused" : r.mem ? fmtB(r.mem) : "";
-      grid.append(t.el); // keeps name order; moving a node keeps its canvas and connection
+      if (grid.children[i] !== t.el) grid.insertBefore(t.el, grid.children[i] || null);
     }
     if (!rows.length) grid.replaceChildren(h("p", { className: "sub", textContent: "No machine is running." }));
     else grid.querySelector(":scope > p")?.remove();
@@ -268,7 +270,7 @@
   switchView = (v) => {
     if (view === "wall" && v !== "wall") { for (const n of [...wall.keys()]) stopTile(n); document.querySelector("#view-root .wall")?.remove(); }
     if (v === "storage") stor.t = 0;
-    switchOrig(v);
+    return switchOrig(v);
   };
 
   // ---- Network map (Virtual switches > Network map) ----
@@ -372,10 +374,10 @@
     let wrap = root.querySelector(".netmap");
     if (!wrap) {
       const zoom = (f) => () => { const r = wrap.querySelector(".mapsvg").getBoundingClientRect(); zoomAt(wrap, f, r.width / 2, r.height / 2); };
-      const ib = (icon, title, fn, txt) => { const b = h("button", { className: "icon-btn", title, ariaLabel: title }); b.textContent = txt; b.onclick = fn; return b; };
+      const ib = (title, fn, txt) => { const b = h("button", { className: "icon-btn", title, ariaLabel: title }); b.textContent = txt; b.onclick = fn; return b; };
       wrap = h("div", { className: "netmap" }, [
         h("div", { className: "maptools" }, [
-          ib("", "Zoom out", zoom(1 / 1.25), "−"), h("span", { className: "zoomlbl" }), ib("", "Zoom in", zoom(1.25), "+"),
+          ib("Zoom out", zoom(1 / 1.25), "−"), h("span", { className: "zoomlbl" }), ib("Zoom in", zoom(1.25), "+"),
           (() => { const b = h("button", { className: "btn", textContent: "Fit" }); b.onclick = () => fit(wrap); return b; })(),
           h("label", { htmlFor: "map-vm", textContent: "Move" }), h("select", { id: "map-vm" }),
           h("label", { htmlFor: "map-sw", textContent: "to" }), h("select", { id: "map-sw" }),

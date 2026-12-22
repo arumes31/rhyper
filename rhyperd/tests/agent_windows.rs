@@ -21,7 +21,16 @@ fn windows_agent_runs_signed_commands() {
 
     let (host_side, guest_side) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
     let (hp, gp) = (host_side.local_addr().unwrap().port(), guest_side.local_addr().unwrap().port());
-    let mut child = std::process::Command::new(&agent).arg(format!("tcp:127.0.0.1:{gp}")).arg(&pubkey).spawn().unwrap();
+    let child = std::process::Command::new(&agent).arg(format!("tcp:127.0.0.1:{gp}")).arg(&pubkey).spawn().unwrap();
+    struct Guard(std::process::Child, std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let _guard = Guard(child, dir.clone());
     std::thread::spawn(move || {
         let (g, _) = guest_side.accept().unwrap();
         let (h, _) = host_side.accept().unwrap();
@@ -39,8 +48,4 @@ fn windows_agent_runs_signed_commands() {
     let (_, out, _) = c.call("info", "", "", Duration::from_secs(60)).unwrap();
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert!(v["os"].as_str().unwrap().contains("Windows") && v["ips"].is_array(), "{v}");
-
-    drop(c);
-    let _ = child.kill();
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -30,13 +30,14 @@ e_access() {
     [ "$RESET_SA" = 1 ] || die "cannot log in to SQL Server: give admin_user and admin_password once, or reset_sa: true"
     # Microsoft's documented path: mssql-conf set-sa-password with the service stopped; sa gets rhyper's sealed password
     systemctl stop "$UNIT" && MSSQL_SA_PASSWORD="$RHP" /opt/mssql/bin/mssql-conf -n set-sa-password >/dev/null && systemctl start "$UNIT" || die "set-sa-password failed"
-    sleep 5; can sa "$RHP" || die "sa login failed after set-sa-password"
+    i=0; until can sa "$RHP" || [ $i -ge 30 ]; do sleep 2; i=$((i + 1)); done
+    can sa "$RHP" || die "sa login failed after set-sa-password"
     echo "rhyper admin access: the sa password was reset (mssql-conf set-sa-password) to rhyper's sealed secret"
   fi
   sqt "IF SUSER_ID('rhyper') IS NULL CREATE LOGIN [rhyper] WITH PASSWORD = '$RHP'; ELSE ALTER LOGIN [rhyper] WITH PASSWORD = '$RHP'; ALTER SERVER ROLE sysadmin ADD MEMBER [rhyper];" || return 1
   SU=rhyper SP=$RHP; echo "rhyper admin access: granted (added SQL login rhyper, sysadmin)"
 }
-case "$ACTION" in install|detect|access) ;; *) [ -x "$SQLCMD" ] && login ;; esac
+case "$ACTION" in install|detect|access|service|logs|backups|upgrade|uninstall) ;; *) [ -x "$SQLCMD" ] && login ;; esac
 e_install() {
   need_apt; . /etc/os-release
   case "$VERSION_ID" in 22.04) rel=2022 ;; 24.04) rel=2025 ;; *) die "SQL Server on Linux: Ubuntu 22.04 (SQL Server 2022) or 24.04 (2025), not $PRETTY_NAME" ;; esac
@@ -53,8 +54,9 @@ e_install() {
   fi
   if [ ! -f /var/opt/mssql/data/master.mdf ]; then
     pid=$EDITION; [ "$pid" = Developer ] && [ "$rel" = 2025 ] && pid=EnterpriseDeveloper
-    MSSQL_PID="$pid" MSSQL_SA_PASSWORD="$P" ACCEPT_EULA=Y MSSQL_TCP_PORT="${PORT:-1433}" /opt/mssql/bin/mssql-conf -n setup >/tmp/rhyper-mssql-setup.log 2>&1 || { tail -5 /tmp/rhyper-mssql-setup.log; return 1; }
-    rm -f /tmp/rhyper-mssql-setup.log
+    slog=$(mktemp)
+    MSSQL_PID="$pid" MSSQL_SA_PASSWORD="$P" ACCEPT_EULA=Y MSSQL_TCP_PORT="${PORT:-1433}" /opt/mssql/bin/mssql-conf -n setup >"$slog" 2>&1 || { tail -5 "$slog"; rm -f "$slog"; return 1; }
+    rm -f "$slog"
     echo "SQL Server $rel set up ($pid)"
   else echo "SQL Server already set up: $(dpkg-query -W -f='${Version}' mssql-server)"; fi
   systemctl enable -q "$UNIT"; systemctl start "$UNIT"
@@ -124,7 +126,7 @@ e_import() {
       # each logical file moves to the instance's data or log folder, named after the target database
       # logical names come from the file: split on the unit separator (not |, which a name may hold) and double their '
       us=$(printf '\037')
-      mv=$(printf '%s\nGO\n' "SET NOCOUNT ON; RESTORE FILELISTONLY FROM DISK = N'$BK/$FILE'" | sq -h -1 -W -s "$us" -i /dev/stdin | awk -F"$us" -v db="$DB" -v dd="$dd" -v ld="$ld" '$1 != "" { i++; n = $1; gsub(/\047/, "\047\047", n); d = ($3 == "L") ? ld : dd; x = ($3 == "L") ? ".ldf" : ".mdf"; if ($3 == "D" && i > 1) x = "_" i ".ndf"; printf ", MOVE N%c%s%c TO N%c%s%s%s%c", 39, n, 39, 39, d, db, x, 39 }')
+      mv=$(printf '%s\nGO\n' "SET NOCOUNT ON; RESTORE FILELISTONLY FROM DISK = N'$BK/$FILE'" | sq -h -1 -W -s "$us" -i /dev/stdin | awk -F"$us" -v db="$DB" -v dd="$dd" -v ld="$ld" 'BEGIN { sub(/\/?$/, "/", dd); sub(/\/?$/, "/", ld) } $1 != "" { i++; n = $1; gsub(/\047/, "\047\047", n); d = ($3 == "L") ? ld : dd; x = ($3 == "L") ? ((i > 1) ? "_" i ".ldf" : ".ldf") : ((i > 1) ? "_" i ".ndf" : ".mdf"); printf ", MOVE N%c%s%c TO N%c%s%s%s%c", 39, n, 39, 39, d, db, x, 39 }')
       r=; [ "$REPLACE" = 1 ] && r=", REPLACE"
       sqt "RESTORE DATABASE [$DB] FROM DISK = N'$BK/$FILE' WITH RECOVERY$r$mv" >/dev/null || return 1 ;;
     sql|sql.gz|sql.zip)

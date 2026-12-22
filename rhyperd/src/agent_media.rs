@@ -9,7 +9,7 @@ pub const INSTALL_PS1: &str = include_str!("../../agent/install/install.ps1");
 pub const INSTALL_SH: &str = include_str!("../../agent/install/install.sh");
 pub const UNIT: &str = include_str!("../../agent/install/rhyper-agent.service");
 pub const OPENRC: &str = include_str!("../../agent/install/rhyper-agent.openrc");
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::CREATE_NO_WINDOW;
 
 /// The files that install the agent in a guest of the VM `name`: the agent binary, the VM's public key (`agent.pub`;
 /// the private key never leaves the host) and the installer (`install.ps1`, or `install.sh` plus the systemd unit).
@@ -52,18 +52,25 @@ pub fn private(path: &Path) -> Result<(), String> {
 }
 
 /// An ISO 9660 + Joliet image of the files with volume name `label`, built with Windows' IMAPI2FS.
-pub fn build_iso(files: &[(String, Vec<u8>)], out: &Path, label: &str) -> Result<(), String> {
+/// When `restrict` is true, the staging dir and temp ISO are ACL'd to the daemon/SYSTEM/Admins before any secret bytes are written,
+/// and the finished ISO is atomically renamed into `out` so an existing ISO is never destroyed on failure.
+pub fn build_iso(files: &[(String, Vec<u8>)], out: &Path, label: &str, restrict: bool) -> Result<(), String> {
     if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return Err("bad volume label".into()); }
-    let src = out.with_extension("src");
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let src = out.with_extension(format!("{pid}-{seq}.src"));
+    let tmp = out.with_extension(format!("{pid}-{seq}.iso.tmp"));
     let _ = std::fs::remove_dir_all(&src);
     std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
-    for (n, b) in files {
-        let p = src.join(n);
-        if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-        std::fs::write(p, b).map_err(|e| e.to_string())?;
-    }
-    let _ = std::fs::remove_file(out);
-    let r = ps(r#"
+    let r = (|| {
+        if restrict { private(&src)?; }
+        for (n, b) in files {
+            let p = src.join(n);
+            if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+            std::fs::write(p, b).map_err(|e| e.to_string())?;
+        }
+        ps(r#"
 $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
 $fsi.FileSystemsToCreate = 3
 $fsi.VolumeName = $env:RHYPER_LABEL
@@ -76,9 +83,13 @@ public static class RhyperAgentIso { public static void Save(object o, string p)
   finally { Marshal.FreeHGlobal(n); } } }
 '@
 [RhyperAgentIso]::Save($fsi.CreateResultImage().ImageStream, $env:RHYPER_OUT)
-"#, &[("RHYPER_SRC", &src), ("RHYPER_OUT", out), ("RHYPER_LABEL", Path::new(label))]);
+"#, &[("RHYPER_SRC", &src), ("RHYPER_OUT", &tmp), ("RHYPER_LABEL", Path::new(label))])?;
+        if restrict { private(&tmp)?; }
+        std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+    })();
     let _ = std::fs::remove_dir_all(&src);
-    r.map(|_| ())
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    r
 }
 
 /// vm_agent_install: {name, os, method: media|ssh, ssh_user, ssh_password | ssh_key, ssh_port}.
@@ -96,7 +107,7 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
         "media" => {
             if running { return Err(format!("{name} is running: stop it to attach the agent media as a DVD drive")); }
             let iso = store.vm_dir(name).join("agent.iso");
-            build_iso(&files, &iso, "RHYPER_AGENT")?;
+            build_iso(&files, &iso, "RHYPER_AGENT", false)?;
             let p = iso.display().to_string();
             if !vm.settings.drives.iter().any(|d| d.path == p) {
                 vm.settings.drives.push(Drive { path: p.clone(), dvd: true, read_only: true, ..Default::default() });
@@ -133,19 +144,32 @@ pub fn install(store: &Store, a: &Value) -> Result<String, String> {
 /// ssh/scp to 127.0.0.1:port with a password or a key file.
 fn ssh(prog: &str, port: u16, password: Option<&str>, key: Option<&str>, known_hosts: &Path) -> Command {
     let mut c = crate::ssh::command(prog, port, known_hosts, password);
+    c.args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]);
     if let Some(k) = key { c.args(["-i", k, "-o", "IdentitiesOnly=yes"]); }
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     c
 }
 
 fn run(mut c: Command, stdin: Option<&str>) -> Result<String, String> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = c.spawn().map_err(|e| format!("ssh: {e}"))?;
     if let (Some(text), Some(mut i)) = (stdin, child.stdin.take()) { let _ = i.write_all(text.as_bytes()); }
-    let o = child.wait_with_output().map_err(|e| e.to_string())?;
-    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-    if !o.status.success() { return Err(out.trim().to_string()); }
+    let drain = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || { let mut b = Vec::new(); if let Some(r) = r { let _ = r.take(1 << 20).read_to_end(&mut b); } b });
+    let out_h = drain(child.stdout.take().map(|r| Box::new(r) as _));
+    let err_h = drain(child.stderr.take().map(|r| Box::new(r) as _));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? { break st; }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("ssh timed out after 300s".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let out = format!("{}{}", String::from_utf8_lossy(&out_h.join().unwrap_or_default()), String::from_utf8_lossy(&err_h.join().unwrap_or_default()));
+    if !status.success() { return Err(out.trim().to_string()); }
     Ok(out)
 }
 
@@ -155,8 +179,11 @@ fn ssh_install(os: &str, user: &str, port: u16, password: Option<&str>, key: Opt
     if user.contains('@') { return Err("bad ssh_user".into()); }
     // staged in the VM's folder (beside its known_hosts), which only the daemon's account and admins may write:
     // in the shared temp folder another user could prepare the folder and swap the installer or the key
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let base = kh.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(format!("agent-stage-{}-{port}", std::process::id())).join("rhyper-agent");
+    let stage_root = base.join(format!("agent-stage-{}-{port}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&stage_root);
+    let dir = stage_root.join("rhyper-agent");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let r = (|| {
         for (n, b) in files { std::fs::write(dir.join(n), b).map_err(|e| e.to_string())?; }
@@ -201,7 +228,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("rhyper-iso-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let iso = d.join("t.iso");
-        build_iso(&[("install.ps1".into(), b"Write-Output hi".to_vec()), ("agent.pub".into(), vec![7; 32])], &iso, "RHYPER_AGENT").unwrap();
+        build_iso(&[("install.ps1".into(), b"Write-Output hi".to_vec()), ("agent.pub".into(), vec![7; 32])], &iso, "RHYPER_AGENT", false).unwrap();
         let b = std::fs::read(&iso).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert!(b.len().is_multiple_of(2048) && &b[0x8001..0x8006] == b"CD001", "ISO 9660 volume descriptor");

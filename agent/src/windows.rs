@@ -9,17 +9,24 @@ pub const KEY: &str = r"C:\ProgramData\rhyper\agent.pub";
 pub const SERVICE_NAME: &str = "rhyper-agent";
 pub const DISPLAY_NAME: &str = "rhyper Guest Agent";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const UTF8_IO: &str = "[Console]::SetOut((New-Object IO.StreamWriter([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)) -Property @{ AutoFlush = $true })); [Console]::SetError((New-Object IO.StreamWriter([Console]::OpenStandardError(), [Text.UTF8Encoding]::new($false)) -Property @{ AutoFlush = $true })); ";
+pub static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn system32(rel: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    format!(r"{root}\System32\{rel}")
+}
 
 /// `powershell.exe -NoProfile -NonInteractive -Command <sh>`, or `cmd.exe /C <sh>` when `shell` is "cmd".
 pub fn command(msg: &super::Msg) -> std::process::Command {
     let mut c = if msg.shell == "cmd" {
-        let mut c = std::process::Command::new("cmd.exe");
+        let mut c = std::process::Command::new(system32("cmd.exe"));
         // cmd parses its own command line (std's quoting would break it); /S with one outer pair keeps inner quotes
-        c.args(["/S", "/C"]).raw_arg(format!("\"{}\"", msg.sh));
+        c.args(["/S", "/C"]).raw_arg(format!("\"chcp 65001 >nul 2>nul & {}\"", msg.sh));
         c
     } else {
-        let mut c = std::process::Command::new("powershell.exe");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", &msg.sh]);
+        let mut c = std::process::Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"));
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &format!("{UTF8_IO}& {{\n{}\n}}", msg.sh)]);
         c
     };
     c.creation_flags(CREATE_NO_WINDOW);
@@ -30,12 +37,12 @@ pub fn command(msg: &super::Msg) -> std::process::Command {
 /// multi-line statements, so read it all and dot-source it as one script block (dot-sourced, `$script:` names the
 /// same scope as the script's own top level, as with -Command). The command line holds only this text.
 /// Its own output and errors go out as UTF-8 through new writers (no variable the script sees); [Console]::OutputEncoding (the console code page that
-/// native programs write and PowerShell decodes them in) stays as it is. Errors go to stderr as their message only (a
-/// terminating one through trap, exit 1): the default view would quote the script line, and the prelude holds passwords.
-/// A parse error's own message quotes its source line, so only its errors' messages go out.
+/// native programs write and PowerShell decodes them in) stays as it is. Terminating errors go through trap as their
+/// message only (ParseException: its error messages); CategoryView omits source lines for non-terminating errors
+/// without wrapping native stderr in 2>&1 (which turns benign stderr into terminating errors under Stop).
 pub fn stdin_command() -> std::process::Command {
-    let mut c = std::process::Command::new("powershell.exe");
-    c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::SetOut((New-Object IO.StreamWriter([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)) -Property @{ AutoFlush = $true })); [Console]::SetError((New-Object IO.StreamWriter([Console]::OpenStandardError(), [Text.UTF8Encoding]::new($false)) -Property @{ AutoFlush = $true })); trap { if ($_.Exception -is [Management.Automation.ParseException]) { $_.Exception.Errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) } } else { [Console]::Error.WriteLine($_.Exception.Message) }; exit 1 }; $s = [Console]::In.ReadToEnd(); . ([scriptblock]::Create($s)) 2>&1 | ForEach-Object { if ($_ -is [Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($_.Exception.Message) } else { $_ } }"]);
+    let mut c = std::process::Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"));
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); {UTF8_IO}$ErrorView = 'CategoryView'; trap {{ if ($_.Exception -is [Management.Automation.ParseException]) {{ $_.Exception.Errors | ForEach-Object {{ [Console]::Error.WriteLine($_.Message) }} }} else {{ [Console]::Error.WriteLine($_.Exception.Message) }}; exit 1 }}; . ([scriptblock]::Create([Console]::In.ReadToEnd()))")]);
     c.creation_flags(CREATE_NO_WINDOW);
     c
 }
@@ -81,7 +88,9 @@ pub fn make_raw(f: &std::fs::File) {
 pub struct Waiting(pub std::fs::File);
 impl Read for Waiting {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
         loop {
+            if STOP.load(std::sync::atomic::Ordering::Relaxed) { return Ok(0); }
             match self.0.read(buf)? {
                 0 => std::thread::sleep(std::time::Duration::from_millis(10)), // no busy loop if the timeouts did not apply
                 n => return Ok(n),
@@ -90,10 +99,14 @@ impl Read for Waiting {
     }
 }
 
-/// Appends to C:\ProgramData\rhyper\agent.log (writable by SYSTEM and admins only), else stderr.
+/// Appends to C:\ProgramData\rhyper\agent.log (writable by SYSTEM and admins only), rotating at 1 MiB, else stderr.
 pub fn log(msg: &str) {
+    let path = std::path::Path::new(r"C:\ProgramData\rhyper\agent.log");
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= 1 << 20) {
+        let _ = std::fs::rename(path, r"C:\ProgramData\rhyper\agent.log.1");
+    }
     let line = format!("rhyper-agent: {msg}\n");
-    match std::fs::OpenOptions::new().create(true).append(true).open(r"C:\ProgramData\rhyper\agent.log") {
+    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
         Ok(mut f) => { let _ = f.write_all(line.as_bytes()); }
         Err(_) => eprint!("{line}"),
     }
@@ -110,11 +123,18 @@ pub fn service() {
 }
 
 fn service_main(_args: Vec<std::ffi::OsString>) {
+    use std::sync::atomic::Ordering;
     use windows_service::service::*;
     use windows_service::service_control_handler::{register, ServiceControlHandlerResult};
+    STOP.store(false, Ordering::Relaxed);
     let (tx, rx) = std::sync::mpsc::channel();
+    let tx_stop = tx.clone();
     let handler = move |c| match c {
-        ServiceControl::Stop | ServiceControl::Shutdown => { let _ = tx.send(()); ServiceControlHandlerResult::NoError }
+        ServiceControl::Stop | ServiceControl::Shutdown => {
+            STOP.store(true, Ordering::Relaxed);
+            let _ = tx_stop.send(false);
+            ServiceControlHandlerResult::NoError
+        }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     };
@@ -133,13 +153,26 @@ fn service_main(_args: Vec<std::ffi::OsString>) {
         }
     };
     let _ = h.set_service_status(status(ServiceState::Running, 0));
-    std::thread::spawn(move || loop {
-        super::agent(PORT, &key);
-        std::thread::sleep(std::time::Duration::from_secs(1)); // the port closed: open it again
+    let worker = std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while !STOP.load(Ordering::Relaxed) {
+                super::agent(PORT, &key);
+                for _ in 0..10 {
+                    if STOP.load(Ordering::Relaxed) { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }));
+        if r.is_err() {
+            log("agent worker panicked");
+            let _ = tx.send(true);
+        }
     });
-    let _ = rx.recv();
-    let _ = h.set_service_status(status(ServiceState::Stopped, 0));
-    std::process::exit(0); // the agent thread may be blocked in a read
+    let panicked = rx.recv().unwrap_or(false);
+    STOP.store(true, Ordering::Relaxed);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !worker.is_finished() && std::time::Instant::now() < end { std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let _ = h.set_service_status(status(ServiceState::Stopped, if panicked { 1064 } else { 0 }));
 }
 
 #[cfg(test)]
@@ -152,8 +185,8 @@ mod tests {
 
     #[test]
     fn powershell_and_cmd_exec() {
-        let r = run(&msg("Write-Output out; [Console]::Error.WriteLine('err'); exit 3", ""), "S");
-        assert_eq!((r["out"].as_str().map(str::trim), r["err"].as_str().map(str::trim), r["code"].as_i64()), (Some("out"), Some("err"), Some(3)), "{r}");
+        let r = run(&msg("Write-Output 'out-é'; [Console]::Error.WriteLine('err-é'); exit 3", ""), "S");
+        assert_eq!((r["out"].as_str().map(str::trim), r["err"].as_str().map(str::trim), r["code"].as_i64()), (Some("out-é"), Some("err-é"), Some(3)), "{r}");
         let r = run(&msg(r#"echo "a b" & exit /b 4"#, "cmd"), "S");
         assert_eq!((r["out"].as_str().map(str::trim), r["code"].as_i64()), (Some("\"a b\""), Some(4)), "{r}");
         // a quoted program path with spaces stays quoted (cmd /S /C): where.exe from such a folder finds cmd.exe
@@ -168,14 +201,24 @@ mod tests {
 
     #[test]
     fn exec_stdin_keeps_the_script_off_the_command_line() {
-        let sh = "$Secret = 'Pw-not-in-argv'\n$v = $null\nfunction S { $script:v = 'set' }\nfunction F($a) {\n  \"got $a $v\"\n}\nS\nF multi\n\"utf8=\" + ([int][char]'é' -eq 233) + ' échoé'\n[Console]::Error.WriteLine('err-é')\nWrite-Error 'boom'\n\"w=\" + ($null -eq $w)\n(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").CommandLine\nexit 4";
+        let sh = "$Secret = 'Pw-not-in-argv'\n$v = $null\nfunction S { $script:v = 'set' }\nfunction F($a) {\n  \"got $a $v\"\n}\nS\nF multi\n\"utf8=\" + ([int][char]'é' -eq 233) + ' échoé'\n[Console]::Error.WriteLine('err-é')\nWrite-Error 'boom'\n\"w=\" + ($null -eq $w) + \" s=\" + ($null -eq $s)\n(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").CommandLine\nexit 4";
         let mut m = msg(sh, "");
         m.op = "exec_stdin".into();
         let r = run(&m, "S");
         let out = r["out"].as_str().unwrap();
-        assert!(r["code"] == 4 && out.starts_with("got multi set") && out.contains("utf8=True échoé") && out.contains("w=True") && r["err"].as_str().unwrap().contains("err-é") && r["err"].as_str().unwrap().contains("boom"), "{r}");
+        assert!(r["code"] == 4 && out.starts_with("got multi set") && out.contains("utf8=True échoé") && out.contains("w=True s=True") && r["err"].as_str().unwrap().contains("err-é") && r["err"].as_str().unwrap().contains("WriteErrorException"), "{r}");
         assert!(!r["err"].as_str().unwrap().contains("Pw-not-in-argv"), "an error must not quote the script (its secrets): {r}");
         assert!(!out.contains("Pw-not-in-argv") && out.contains("ReadToEnd"), "the command line holds only the fixed reader: {out}");
+
+        // benign native stderr under $ErrorActionPreference = 'Stop' must not terminate the script
+        let mut m2 = msg("$ErrorActionPreference = 'Stop'\ncmd.exe /c \"echo native-warn 1>&2\"\nWrite-Output 'after-stderr'", "");
+        m2.op = "exec_stdin".into();
+        let r2 = run(&m2, "S");
+        assert!(r2["out"].as_str().unwrap().contains("after-stderr") && r2["err"].as_str().unwrap().contains("native-warn"), "{r2}");
+
+        // Waiting::read returns Ok(0) on an empty buffer instead of spinning
+        let f = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(std::io::Read::read(&mut super::Waiting(f), &mut []).unwrap(), 0);
     }
 
     #[test]

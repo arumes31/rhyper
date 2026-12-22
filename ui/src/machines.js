@@ -93,7 +93,7 @@
     tag: (r) => (r.tags?.length ? r.tags : ["(no tag)"]),
     folder: (r) => [r.folder || "(no folder)"],
   };
-  const STATE_ORDER = ["Running", "Paused", "Stopped"];
+  const STATE_ORDER = ["Running", "Paused", "Stopped", "Replica"];
   function renderGroups(list, cols) {
     const groups = new Map();
     for (const r of list) for (const k of GROUPS[opt.group](r)) groups.set(k, [...(groups.get(k) || []), r]);
@@ -262,26 +262,30 @@
   async function cloneTo(r, linked, node) {
     const n = prompt(`Name of the ${linked ? "linked clone" : node ? `copy on node ${node}` : "full copy"} of ${r.name}:`, `${r.name}-clone`);
     if (!n) return;
+    const target = n.trim();
     say(`Cloning ${r.name}…`);
     try {
-      if (node) await rhyper("vm_create", { ...fullArgs(r), name: n.trim(), node });
-      else await rhyper("vm_clone", { ...vmArgs(r), new_name: n.trim(), linked });
-      selected = vmId(n.trim(), node || r.node);
-      say(`Cloned ${r.name} to ${n.trim()}`, "success");
+      const p = node ? rhyper("vm_create", { ...fullArgs(r), name: target, node }) : rhyper("vm_clone", { ...vmArgs(r), new_name: target, linked });
+      await task(`Clone ${r.name} to ${target}`, p);
+      selected = vmId(target, node || r.node);
+      say(`Cloned ${r.name} to ${target}`, "success");
     } catch (e) { fail(e); }
     await refresh();
   }
+  const normPath = (p) => String(p || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
   async function moveTo(r, node) {
     if (!confirm(`Move ${r.name} to node ${node}? It is defined there with the same files, then removed here.`)) return;
     try {
-      // vm_delete removes the VM's folder: refuse when a disk lives in it, as the node could not reach it anyway
-      const dir = (await rhyper("vm_open_folder", { name: r.name, open: false })).toLowerCase();
-      const files = [r.cfg.disk, ...(r.cfg.drives || []).map((d) => d.path)].filter(Boolean);
-      if (files.some((f) => f.toLowerCase().startsWith(dir + "\\"))) throw new Error(`${r.name} keeps a disk in its own folder; clone it to the node or use shared storage`);
+      // vm_delete removes the VM's folder: refuse when a disk/kernel/initrd lives in it, as the node could not reach it anyway
+      const dir = normPath(await rhyper("vm_open_folder", { name: r.name, open: false }));
+      const files = [r.cfg.disk, r.cfg.kernel, r.cfg.initrd, ...(r.cfg.drives || []).map((d) => d.path)].filter(Boolean);
+      if (files.some((f) => { const nf = normPath(f); return nf === dir || nf.startsWith(dir + "\\"); })) throw new Error(`${r.name} keeps a file in its own folder; clone it to the node or use shared storage`);
       if (r.checkpoints) throw new Error(`${r.name} has checkpoints in its folder, which a move would delete; delete them first or clone instead`);
       // a move keeps the VM's identity (a clone must not): its fixed MAC and its port forwards go along
-      await rhyper("vm_create", { ...fullArgs(r), ...(r.cfg.mac ? { mac: r.cfg.mac } : {}), ...(r.cfg.port_forwards?.length ? { port_forwards: r.cfg.port_forwards } : {}), name: r.name, node });
-      await rhyper("vm_delete", { name: r.name });
+      await task(`Move ${r.name} to node ${node}`, (async () => {
+        await rhyper("vm_create", { ...fullArgs(r), ...(r.cfg.mac ? { mac: r.cfg.mac } : {}), ...(r.cfg.port_forwards?.length ? { port_forwards: r.cfg.port_forwards } : {}), name: r.name, node });
+        await rhyper("vm_delete", { name: r.name });
+      })());
       selected = vmId(r.name, node);
       say(`Moved ${r.name} to node ${node}`, "success");
     } catch (e) { fail(e); }
@@ -443,7 +447,7 @@
         run: () => { if (view !== "machines") switchView("machines"); selected = m.id; render(); },
       });
     }
-    for (const s of switchCache) out.push({ section: "Switches", label: s.name, hint: `${s.kind} switch`, run: () => { switchView("switches"); selected = s.name; render(); } });
+    for (const s of switchCache) out.push({ section: "Switches", label: s.name, hint: `${s.kind} switch`, run: () => { switchView("switches"); node = null; selected = s.name; render(); } });
     for (const b of document.querySelectorAll("#ribbon-view .rb")) {
       const p = b.getAttribute("aria-pressed");
       out.push({ section: "Settings", label: btnLabel(b), hint: p === null ? "" : p === "true" ? "On" : "Off", run: () => b.click() });

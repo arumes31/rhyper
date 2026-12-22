@@ -86,7 +86,8 @@ def rasters():
     for name, img, kw in [("firmware-logo.bmp", big, {}), ("firmware-logo-50.bmp", small, {"bits": 8})]:
         buf = io.BytesIO(); img.save(buf, "BMP", **kw)
         path = ROOT / "scripts" / name
-        assert buf.getvalue()[:30] == path.read_bytes()[:30], f"{path}: header changed, firmware-logo.ps1 would no longer find the old bitmap"
+        if buf.getvalue()[:30] != path.read_bytes()[:30]:
+            raise SystemExit(f"{path}: header changed, firmware-logo.ps1 would no longer find the old bitmap")
         out[path] = buf.getvalue()
     for path, data in out.items():  # both checked before either is written: the firmware never gets a mixed pair
         path.write_bytes(data)
@@ -94,6 +95,8 @@ def rasters():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["trace"]:
+    if len(sys.argv) == 3 and sys.argv[1] == "trace":
         trace(sys.argv[2])
+    elif len(sys.argv) != 1:
+        raise SystemExit("usage: logo-assets.py [trace <drawing.png>]")
     rasters()

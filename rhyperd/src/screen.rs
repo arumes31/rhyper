@@ -121,8 +121,14 @@ fn run(store: &Store, tool: &str, a: &Value) -> Result<String, String> {
 /// X keysyms of "ctrl+alt+del": modifiers first, the key last. Only keysyms OpenVMM's scancode table knows.
 pub fn parse_combo(combo: &str) -> Result<Vec<u32>, String> {
     let parts: Vec<String> = combo.split('+').map(|p| p.trim().to_ascii_lowercase()).collect();
-    // "ctrl++" means ctrl and the + key
-    let parts: Vec<&str> = if combo.ends_with("++") { parts[..parts.len() - 2].iter().map(String::as_str).chain(["+"]).collect() } else { parts.iter().map(String::as_str).collect() };
+    // "+" standalone, or "ctrl++" meaning ctrl and the + key
+    let parts: Vec<&str> = if combo.trim() == "+" {
+        vec!["+"]
+    } else if combo.ends_with("++") {
+        parts[..parts.len() - 2].iter().map(String::as_str).chain(["+"]).collect()
+    } else {
+        parts.iter().map(String::as_str).collect()
+    };
     let mut syms = parts.iter().map(|p| {
         Ok(match *p {
             "ctrl" | "control" => 0xffe3, "alt" => 0xffe9, "shift" => 0xffe1, "win" | "super" | "meta" | "cmd" => 0xffe7,
@@ -162,6 +168,7 @@ impl Rfb {
     pub(crate) fn connect(port: u16) -> Result<Self, String> {
         let s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(5)).map_err(|e| format!("VNC 127.0.0.1:{port}: {e}"))?;
         s.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        s.set_write_timeout(Some(Duration::from_secs(30))).ok();
         s.set_nodelay(true).ok();
         let mut c = Rfb { s, w: 0, h: 0, fb: vec![] };
         c.read(12)?;
@@ -191,11 +198,13 @@ impl Rfb {
     }
     fn write(&mut self, b: &[u8]) -> Result<(), String> { self.s.write_all(b).map_err(|e| format!("VNC write: {e}")) }
 
-    /// Reads one full framebuffer into fb.
+    /// Reads one full framebuffer into fb (bounded to 30 s overall so bell/clipboard/resize spam cannot hang).
     pub(crate) fn shot(&mut self) -> Result<(), String> {
         let req = |c: &mut Self| { let (w, h) = ((c.w as u16).to_be_bytes(), (c.h as u16).to_be_bytes()); c.write(&[3, 0, 0, 0, 0, 0, w[0], w[1], h[0], h[1]]) };
+        let deadline = Instant::now() + Duration::from_secs(30);
         req(self)?;
         loop {
+            if Instant::now() >= deadline { return Err("VNC screenshot timed out".into()); }
             match self.read(1)?[0] {
                 0 => {
                     let hd = self.read(3)?;
@@ -205,7 +214,7 @@ impl Rfb {
                         let g = |i: usize| u16::from_be_bytes([r[i], r[i + 1]]) as usize;
                         let (x, y, w, h, enc) = (g(0), g(2), g(4), g(6), i32::from_be_bytes([r[8], r[9], r[10], r[11]]));
                         match enc {
-                            -223 => { check_size(w, h)?; (self.w, self.h) = (w, h); self.fb = vec![0; w * h * 4]; resized = true; }
+                            -223 => { check_size(w, h)?; (self.w, self.h) = (w, h); self.fb = vec![0; w * h * 4]; resized = true; pixels = false; }
                             0 => {
                                 // checked before reading: the size bounds the read
                                 if x + w > self.w || y + h > self.h { return Err("VNC rectangle outside the screen".into()); }
@@ -216,7 +225,8 @@ impl Rfb {
                             e => return Err(format!("VNC encoding {e} not requested")),
                         }
                     }
-                    if resized { req(self)?; } else if pixels { return Ok(()); }
+                    if pixels { return Ok(()); }
+                    if resized { req(self)?; }
                 }
                 1 => { let h = self.read(5)?; self.read(u16::from_be_bytes([h[3], h[4]]) as usize * 6)?; }
                 2 => {}
@@ -291,7 +301,29 @@ pub fn ssh_exec(store: &Store, a: &Value, timeout: Duration) -> Result<String, S
     let mut child = c.args(["-l", user, "--", "127.0.0.1", cmd])
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .spawn().map_err(|e| format!("ssh: {e}"))?;
-    let pipe = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || { let mut b = Vec::new(); if let Some(mut r) = r { let _ = r.read_to_end(&mut b); } String::from_utf8_lossy(&b).into_owned() });
+    const MAX_SSH_OUT: usize = 32 << 20;
+    let pipe = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut cut = false;
+        if let Some(mut r) = r {
+            let mut chunk = [0u8; 65536];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(k) => {
+                        let room = MAX_SSH_OUT.saturating_sub(out.len());
+                        out.extend_from_slice(&chunk[..k.min(room)]);
+                        if k > room { cut = true; }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let mut s = String::from_utf8_lossy(&out).into_owned();
+        if cut { s.push_str("\n[output truncated at 32 MiB]"); }
+        s
+    });
     let (out, err) = (pipe(child.stdout.take().map(|r| Box::new(r) as _)), pipe(child.stderr.take().map(|r| Box::new(r) as _)));
     let start = Instant::now();
     let code = loop {
@@ -315,6 +347,7 @@ mod tests {
         assert_eq!(parse_combo("alt+f4").unwrap(), [0xffe9, 0xffc1]);
         assert_eq!(parse_combo("f12").unwrap(), [0xffc9]);
         assert_eq!(parse_combo("ctrl++").unwrap(), [0xffe3, '+' as u32]);
+        assert_eq!(parse_combo("+").unwrap(), ['+' as u32]);
         assert_eq!(parse_combo("shift+tab").unwrap(), [0xffe1, 0xff09]);
         assert_eq!(parse_combo("win+shift+s").unwrap(), [0xffe7, 0xffe1, 'S' as u32]);
         assert_eq!(parse_combo("shift+1").unwrap(), [0xffe1, '!' as u32]);

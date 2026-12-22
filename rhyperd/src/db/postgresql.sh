@@ -24,7 +24,7 @@ e_access() {
   runuser -u postgres -- psql -X -p "$CP" -tAc 'SELECT 1' >/dev/null 2>&1 || die "no peer access for postgres even after adding a pg_hba line"
   echo "rhyper admin access: granted (added 'local all postgres peer' to $h)"
 }
-case "$ACTION" in install|detect|access) ;; *) [ -n "$CV" ] && e_access ;; esac
+case "$ACTION" in install|detect|access|service|logs|backups|upgrade|uninstall) ;; *) [ -n "$CV" ] && e_access ;; esac
 e_install() {
   need_apt
   if [ -z "$CV" ]; then
@@ -43,7 +43,7 @@ e_configure() {
   [ -n "$MEM" ] && pg_conftool -s "$CV" "$CN" set shared_buffers "$((MEM / 4))MB"
   hba=$(runuser -u postgres -- psql -X -tAc 'SHOW hba_file' -p "$CP" 2>/dev/null || echo "/etc/postgresql/$CV/$CN/pg_hba.conf")
   # password (SCRAM) logins over the network; local socket logins stay peer
-  grep -q '# rhyper' "$hba" || printf 'host all all 0.0.0.0/0 scram-sha-256 # rhyper\nhost all all ::/0 scram-sha-256 # rhyper\n' >> "$hba"
+  grep -q '# rhyper$' "$hba" || printf 'host all all 0.0.0.0/0 scram-sha-256 # rhyper\nhost all all ::/0 scram-sha-256 # rhyper\n' >> "$hba"
   systemctl enable -q postgresql 2>/dev/null; systemctl enable -q "$UNIT" 2>/dev/null
   systemctl restart "$UNIT" || return 1
   [ -n "$PORT" ] && CP=$PORT
@@ -93,7 +93,7 @@ REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "$U";
 REVOKE ALL ON SCHEMA public FROM "$U";
 SQL
 }
-e_backup() { f=$(backup_path .dump); runuser -u postgres -- pg_dump -p "$CP" -Fc "$DB" > "$f" && echo "$f"; }
+e_backup() { f=$(backup_path .dump); runuser -u postgres -- pg_dump -p "$CP" -Fc "$DB" > "$f.part" && mv -f "$f.part" "$f" && echo "$f" || { rm -f "$f.part"; return 1; }; }
 e_restore() {
   psql_ -tAc "SELECT 1 FROM pg_database WHERE datname = '$DB'" | grep -q 1 || psql_ -c "CREATE DATABASE \"$DB\""
   runuser -u postgres -- pg_restore -p "$CP" --clean --if-exists --no-owner -d "$DB" < "$BK/$FILE" && echo "restored $FILE into $DB"
@@ -118,9 +118,10 @@ e_import() {
     custom|tar) runuser -u postgres -- pg_restore -p "$CP" --no-owner ${U:+--role="$U"} -d "$DB" < "$BK/$FILE" || return 1 ;;
     sql|sql.gz|sql.zip)
       # psql meta-commands that run programs or touch files (\! \o \w \copy \i ...) are refused; pg_dump's own
-      # (\connect, \restrict, \. after COPY data) pass. COPY data escapes a backslash as \\, so it does not match.
-      t=$(mktemp); chmod 644 "$t"; cat_src > "$t"
-      if grep -Eq '(^|[^\\])\\(!|o|out|w|write|g|gx|copy|i|ir|include|include_relative|setenv|e|edit|ef|ev|lo_export|lo_import)([[:space:]]|$)' "$t"; then rm -f "$t"; die "the file holds psql meta-commands (\\!, \\o, \\copy, \\i ...) that run programs or touch files in the guest"; fi
+      # (\connect, \restrict, \. after COPY data) pass. Even-numbered backslashes (\\!) are escaped literals.
+      t=$(mktemp); chmod 600 "$t"; chown postgres "$t"
+      cat_src > "$t" || { rm -f "$t"; return 1; }
+      if grep -Eq '(^|[^\\])(\\\\)*\\(!|(o|out|w|write|g|gx|copy|i|ir|include|include_relative|setenv|e|edit|ef|ev|lo_export|lo_import)([^[:alnum:]_]|$))' "$t" || awk '{ c = tolower($0); s = p " " c; if (s ~ /(^|[^[:alnum:]_])(from|to)[[:space:]]+program([^[:alnum:]_]|$)/) f = 1; p = c } END { exit !f }' "$t"; then rm -f "$t"; die "the file holds psql meta-commands (\\!, \\o, \\copy, \\i ...) or COPY PROGRAM that run programs or touch files in the guest"; fi
       runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -p "$CP" -d "$DB" < "$t" >/dev/null; rc=$?; rm -f "$t"; [ $rc -eq 0 ] || return 1 ;;
     *) die "PostgreSQL imports .sql (also .gz/.zip) and pg_dump custom or tar archives, not $FMT" ;;
   esac

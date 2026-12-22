@@ -15,9 +15,7 @@ pub const CHUNK: usize = 1 << 20;
 const MAGIC: &[u8; 8] = b"RHYCHK1\n";
 const ZERO: [u8; 32] = [0; 32];
 
-fn hex(h: &[u8]) -> String { h.iter().map(|b| format!("{b:02x}")).collect() }
-
-fn chunk_path(store: &Path, h: &[u8]) -> PathBuf { let x = hex(h); store.join(&x[..2]).join(x) }
+fn chunk_path(store: &Path, h: &[u8]) -> PathBuf { let x = crate::secret::hex(h); store.join(&x[..2]).join(x) }
 
 /// What a save wrote: bytes of new chunks, and the disk's length.
 pub struct Saved { pub new_bytes: u64, pub disk_bytes: u64 }
@@ -36,11 +34,13 @@ pub fn save_with(disk: &Path, store: &Path, manifest: &Path, known: &HashSet<[u8
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
     let mut bufs: Vec<Vec<u8>> = (0..64).map(|_| vec![0u8; CHUNK]).collect();
     let mut new_bytes = 0;
+    let mut total_read = 0u64;
     loop {
         let mut n_read = Vec::new();
         for b in bufs.iter_mut() {
             let n = read_full(&mut f, b)?;
             if n == 0 { break; }
+            total_read += n as u64;
             n_read.push(n);
             if n < CHUNK { break; }
         }
@@ -62,6 +62,7 @@ pub fn save_with(disk: &Path, store: &Path, manifest: &Path, known: &HashSet<[u8
         for r in results { let (h, added) = r?; out.extend_from_slice(&h); new_bytes += added; }
         if *n_read.last().unwrap() < CHUNK { break; }
     }
+    if total_read != len { return Err("disk size changed while reading".into()); }
     let tmp = manifest.with_extension("tmp");
     fs::File::create(&tmp).and_then(|mut m| m.write_all(&out).and_then(|_| m.sync_all()))
         .and_then(|_| fs::rename(&tmp, manifest)).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
@@ -100,53 +101,52 @@ pub fn hashes(manifest: &Path) -> Result<HashSet<[u8; 32]>, String> {
     Ok(read_manifest(manifest)?.1.into_iter().filter(|h| *h != ZERO).collect())
 }
 
-/// Checks that `b` is a manifest (replication receives them).
+/// Checks that `b` is a manifest (replication receives them) purely in memory.
 pub fn check_manifest(b: &[u8]) -> Result<(), String> {
-    let tmp = std::env::temp_dir().join(format!("rhyper-manifest-{}-{:?}", std::process::id(), std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', ""));
-    fs::write(&tmp, b).map_err(|e| e.to_string())?;
-    let r = read_manifest(&tmp).map(|_| ());
-    let _ = fs::remove_file(&tmp);
-    r
+    parse_manifest(b, "manifest").map(|_| ())
 }
 
 /// A stored chunk's bytes.
-pub fn read_chunk(store: &Path, h: &[u8; 32]) -> Result<Vec<u8>, String> { fs::read(chunk_path(store, h)).map_err(|e| format!("chunk {}: {e}", hex(h))) }
+pub fn read_chunk(store: &Path, h: &[u8; 32]) -> Result<Vec<u8>, String> { fs::read(chunk_path(store, h)).map_err(|e| format!("chunk {}: {e}", crate::secret::hex(h))) }
 
-/// Stores a received chunk after checking it has the hash it was sent as.
+/// Stores a received chunk after checking its size (1..=CHUNK) and SHA-256 hash.
 pub fn put_chunk(store: &Path, h: &[u8; 32], data: &[u8]) -> Result<(), String> {
-    if ring::digest::digest(&ring::digest::SHA256, data).as_ref() != h { return Err(format!("chunk {} does not match its hash", hex(h))); }
+    if data.is_empty() || data.len() > CHUNK { return Err(format!("chunk size {} out of range (1..={CHUNK})", data.len())); }
+    if ring::digest::digest(&ring::digest::SHA256, data).as_ref() != h { return Err(format!("chunk {} does not match its hash", crate::secret::hex(h))); }
     store_chunk(store, data, &HashSet::new()).map(|_| ())
 }
 
 /// Whether the store holds a chunk.
 pub fn has(store: &Path, h: &[u8; 32]) -> bool { chunk_path(store, h).exists() }
 
-pub fn to_hex(h: &[u8; 32]) -> String { hex(h) }
-pub fn from_hex(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 { return None; }
-    let v: Option<Vec<u8>> = (0..32).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect();
-    v?.try_into().ok()
+pub fn to_hex(h: &[u8; 32]) -> String { crate::secret::hex(h) }
+pub fn from_hex(s: &str) -> Option<[u8; 32]> { crate::secret::unhex(s)?.try_into().ok() }
+
+fn parse_manifest(b: &[u8], label: &str) -> Result<(u64, Vec<[u8; 32]>), String> {
+    if b.len() < 16 || &b[..8] != MAGIC || !(b.len() - 16).is_multiple_of(32) { return Err(format!("{label}: not a checkpoint manifest")); }
+    let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    let hashes: Vec<[u8; 32]> = b[16..].chunks(32).map(|c| c.try_into().unwrap()).collect();
+    if hashes.len() as u64 != len.div_ceil(CHUNK as u64) { return Err(format!("{label}: manifest does not match its disk length")); }
+    Ok((len, hashes))
 }
 
 /// The disk length and chunk hashes of a manifest.
 fn read_manifest(manifest: &Path) -> Result<(u64, Vec<[u8; 32]>), String> {
     let b = fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    if b.len() < 16 || &b[..8] != MAGIC || (b.len() - 16) % 32 != 0 { return Err(format!("{}: not a checkpoint manifest", manifest.display())); }
-    let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
-    let hashes: Vec<[u8; 32]> = b[16..].chunks(32).map(|c| c.try_into().unwrap()).collect();
-    if hashes.len() as u64 != len.div_ceil(CHUNK as u64) { return Err(format!("{}: manifest does not match its disk length", manifest.display())); }
-    Ok((len, hashes))
+    parse_manifest(&b, &manifest.display().to_string())
 }
 
-/// Writes the disk a manifest describes to `out` (a new file), checking every chunk's hash.
+/// Writes the disk a manifest describes to `out` (a new file), checking every chunk's length and hash.
 pub fn restore(manifest: &Path, store: &Path, out: &Path) -> Result<(), String> {
     let (len, hashes) = read_manifest(manifest)?;
     let mut f = fs::File::create(out).map_err(|e| e.to_string())?;
     f.set_len(len).map_err(|e| e.to_string())?; // zero chunks are the file's zeros
     for (i, h) in hashes.iter().enumerate() {
         if *h == ZERO { continue; }
-        let data = fs::read(chunk_path(store, h)).map_err(|e| format!("chunk {} of the checkpoint: {e}", hex(h)))?;
-        if ring::digest::digest(&ring::digest::SHA256, &data).as_ref() != h { return Err(format!("chunk {} is damaged", hex(h))); }
+        let expected = (len - i as u64 * CHUNK as u64).min(CHUNK as u64) as usize;
+        let data = fs::read(chunk_path(store, h)).map_err(|e| format!("chunk {} of the checkpoint: {e}", crate::secret::hex(h)))?;
+        if data.len() != expected { return Err(format!("chunk {} has wrong size ({} != {expected})", crate::secret::hex(h), data.len())); }
+        if ring::digest::digest(&ring::digest::SHA256, &data).as_ref() != h { return Err(format!("chunk {} is damaged", crate::secret::hex(h))); }
         f.seek(SeekFrom::Start(i as u64 * CHUNK as u64)).and_then(|_| f.write_all(&data)).map_err(|e| e.to_string())?;
     }
     f.sync_all().map_err(|e| e.to_string())
@@ -155,14 +155,14 @@ pub fn restore(manifest: &Path, store: &Path, out: &Path) -> Result<(), String> 
 /// Deletes the chunks no manifest in `manifests` uses, and stale temp files. Returns the bytes freed.
 pub fn sweep(store: &Path, manifests: &[PathBuf]) -> Result<u64, String> {
     let mut keep = HashSet::new();
-    for m in manifests { keep.extend(read_manifest(m)?.1.into_iter().filter(|h| *h != ZERO).map(|h| hex(&h))); }
+    for m in manifests { keep.extend(read_manifest(m)?.1.into_iter().filter(|h| *h != ZERO).map(|h| crate::secret::hex(&h))); }
     let mut freed = 0;
     for d in fs::read_dir(store).into_iter().flatten().flatten() {
         for e in fs::read_dir(d.path()).into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             if !keep.contains(&n) {
-                freed += e.metadata().map(|m| m.len()).unwrap_or(0);
-                let _ = fs::remove_file(e.path());
+                let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(e.path()).is_ok() { freed += sz; }
             }
         }
         let _ = fs::remove_dir(d.path()); // only when empty
@@ -197,18 +197,23 @@ mod tests {
         assert_eq!(freed, CHUNK as u64, "only the chunk a alone used goes");
         restore(&d.join("b.chunks"), &store, &d.join("out")).unwrap();
         assert_eq!(fs::read(d.join("out")).unwrap(), v);
-        // a damaged chunk is refused
+        // a damaged chunk or wrong-sized chunk is refused
         let h = read_manifest(&d.join("b.chunks")).unwrap().1[0];
         fs::write(chunk_path(&store, &h), b"bad").unwrap();
-        assert!(restore(&d.join("b.chunks"), &store, &d.join("out2")).unwrap_err().contains("damaged"));
+        assert!(restore(&d.join("b.chunks"), &store, &d.join("out2")).unwrap_err().contains("wrong size"));
         assert!(read_manifest(&disk).is_err(), "a disk is no manifest");
-        // replication: known chunks are not stored; a received chunk must match its hash
+        // replication: known chunks are not stored; a received chunk must match its hash and size
         let st2 = d.join("st2");
         let known = hashes(&d.join("b.chunks")).unwrap();
         assert_eq!(save_with(&disk, &st2, &d.join("c.chunks"), &known).unwrap().new_bytes, 0);
         let h = *known.iter().next().unwrap();
         assert!(put_chunk(&st2, &h, b"other bytes").is_err());
+        assert!(put_chunk(&st2, &ZERO, &[]).is_err(), "empty chunk rejected");
+        assert!(put_chunk(&st2, &ZERO, &vec![0u8; CHUNK + 1]).is_err(), "oversized chunk rejected");
         assert_eq!(from_hex(&to_hex(&h)), Some(h));
+        let mb = format!("a{}b", "é".repeat(31));
+        assert_eq!(mb.len(), 64);
+        assert_eq!(from_hex(&mb), None, "multibyte UTF-8 must not panic");
         assert!(check_manifest(&fs::read(d.join("c.chunks")).unwrap()).is_ok() && check_manifest(b"junk").is_err());
         let _ = fs::remove_dir_all(&d);
     }

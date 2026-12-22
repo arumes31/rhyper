@@ -63,7 +63,11 @@
   };
   $("ribbon-view").append(
     group("Theme", [prefBtn("theme:light", "sun", "Light", () => UI.setTheme("light")), prefBtn("theme:dark", "moon", "Dark", () => UI.setTheme("dark"))]),
-    group("Accent", Object.entries(ACCENTS).map(([n, c]) => prefBtn(`accent:${n}`, `<span class="sw" style="background:${c}"></span>`, n, () => UI.setAccent(n)))),
+    group("Accent", Object.entries(ACCENTS).map(([n, c]) => {
+      const b = prefBtn(`accent:${n}`, '<span class="sw"></span>', n, () => UI.setAccent(n));
+      b.querySelector(".sw").style.background = c;
+      return b;
+    })),
     group("Density", Object.keys(DENSITY).map((n) => prefBtn(`density:${n}`, { Compact: "dense", Normal: "normal", Comfortable: "comfy" }[n], n, () => UI.setDensity(n)))),
     group("Shell", [
       prefBtn("rail", "rail", "Nav rail", () => setPref("rail", !prefs.rail)),
@@ -137,7 +141,7 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeFavMenu(); closeNc(); } });
 
   // ---------- icon rail (built from the section buttons, so views added later appear) ----------
-  const SECTION_ICON = { machines: "vm", networks: "net", switches: "switch", docker: "container", host: "host", storage: "disk", databases: "disk", dashboard: "host" };
+  const SECTION_ICON = { machines: "vm", networks: "net", switches: "switch", docker: "container", host: "host", storage: "disk", databases: "disk", dashboard: "host", wall: "console" };
   const rail = el("nav", { className: "rail", id: "rail" });
   rail.setAttribute("aria-label", "Sections");
   for (const s of document.querySelectorAll(".section[data-view]")) {
@@ -238,6 +242,7 @@
       () => { t.remove(); UI.notify("info", `${label}: undone`); resolve(false); });
     const entry = tasks[0];
     const t = toast("warn", `${label} in ${ms / 1000} s`, { label: "Undo", fn: () => cancelTask(entry) }, ms);
+    t.dataset.keep = "1";
   });
 
   // ---------- notifications: center + toasts ----------
@@ -269,7 +274,11 @@
     if (action) ac.append(el("button", { type: "button", textContent: action.label, onclick: () => { t.remove(); action.fn(); } }));
     ac.append(el("button", { type: "button", className: "dismiss", textContent: "Dismiss", onclick: () => t.remove() }));
     toasts.append(t);
-    while (toasts.children.length > 4) toasts.firstChild.remove();
+    while (toasts.children.length > 4) {
+      const old = [...toasts.children].find((x) => !x.dataset.keep);
+      if (!old) break;
+      old.remove();
+    }
     setTimeout(() => t.remove(), ms ?? (level === "error" ? 10000 : action ? 8000 : 5000));
     return t;
   }
@@ -295,23 +304,28 @@
   const DAY = 86400;
   let cpOld = [];   // names of VMs with checkpoints older than 30 days
   let memPct = null;
-  async function checkHealth() {
-    try {
-      const h = JSON.parse(await rhyper("host_health"));
+  function applyHealth(h, err) {
+    if (err || !h) {
+      stDaemon.textContent = "daemon offline";
+      stDaemon.classList.add("off");
+      memPct = null;
+    } else {
       stDaemon.textContent = "daemon connected";
       stDaemon.classList.remove("off");
       const m = h.memory;
       memPct = m?.commit_limit_mb ? Math.round((m.committed_mb / m.commit_limit_mb) * 100) : null;
-    } catch {
-      stDaemon.textContent = "daemon offline";
-      stDaemon.classList.add("off");
-      memPct = null;
     }
     drawBanner();
   }
+  UI.onHealth = applyHealth;
+  async function checkHealth() {
+    if (UI.sampleHealth) return UI.sampleHealth();
+    try { applyHealth(JSON.parse(await rhyper("host_health")), null); } catch (e) { applyHealth(null, e); }
+  }
   async function checkCheckpoints() {
+    if (document.hidden) return;
     try {
-      const vms = JSON.parse(await rhyper("vm_list")).filter((x) => x.vm.disk);
+      const vms = JSON.parse(await rhyper("vm_list")).filter((x) => x.vm.disk && x.checkpoints > 0);
       const old = Date.now() / 1000 - 30 * DAY;
       const res = await Promise.all(vms.map((x) => rhyper("vm_checkpoint", { name: x.vm.name, op: "list" })
         .then((l) => JSON.parse(l).filter((c) => c.created && c.created < old).length ? x.vm.name : null, () => null)));
@@ -334,7 +348,6 @@
   }
   UI.checkHealth = () => Promise.all([checkHealth(), checkCheckpoints()]);
   setTimeout(UI.checkHealth, 1500);
-  setInterval(checkHealth, 60000);
   setInterval(checkCheckpoints, 10 * 60000);
 
   // ---------- guided tour (first run, 5 steps, skippable) ----------

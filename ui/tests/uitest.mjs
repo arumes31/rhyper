@@ -1,20 +1,9 @@
-// Drives the running rhyper UI over CDP (WebView2 --remote-debugging-port=9333).
-setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 8 * 60 * 1000);
 import { execFileSync } from "node:child_process";
+import { connectCdp, sleep } from "./cdp.mjs";
+setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 8 * 60 * 1000);
 
 const T = "rhyper-test";
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-async function js(expr) {
-  const d = await new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, awaitPromise: true, returnByValue: true } })); });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, cdp, js } = await connectCdp();
 function wslList() {
   const out = execFileSync("wsl.exe", ["-l", "-v"]).toString("utf16le").replace(/\0/g, "");
   return Object.fromEntries(out.split(/\r?\n/).slice(1).map((l) => l.trim()).filter(Boolean).map((l) => {
@@ -33,7 +22,6 @@ const confirmReturns = (v) => js(`window.__confirms = []; window.confirm = (m) =
 const reload = () => js(`refresh()`);
 const termText = () => js(`(() => { const b = dock?.term?.buffer.active; if (!b) return ''; let s = ''; for (let i = 0; i < b.length; i++) s += b.getLine(i).translateToString(true) + '\\n'; return s; })()`);
 const typeInTerm = (text) => js(`dock.term.input(${JSON.stringify(text)}, true)`);
-const cdp = (method, params = {}) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
 // Real keystrokes through the browser input pipeline (not synthetic DOM events).
 async function termKey(key, opts = {}) {
   await js(`dock.term.focus()`);
@@ -44,22 +32,26 @@ async function termKey(key, opts = {}) {
 }
 
 
+const wslCount = Object.keys(wslList()).length;
+const origDefault = Object.entries(wslList()).find(([, v]) => v.def)?.[0] || "Ubuntu";
+const savedClip = await js(`invoke('clipboard_read').catch(() => '')`);
+try {
 await js(`location.reload()`); await sleep(3000); // start from a fresh page
 
 // Listing
 await reload();
 let r = await rows();
-check("grid lists all WSL distros", ["Ubuntu", "docker-desktop", T].every((n) => r.includes(n)), r);
-check("status bar counts machines", /3 machines, \d running/.test(await js(`document.getElementById('status').textContent`)));
-check("default column marks Ubuntu", await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === 'Ubuntu').cells[5].textContent === 'Yes'`));
+check("grid lists all WSL distros", [origDefault, "docker-desktop", T].every((n) => r.includes(n)), r);
+check("status bar counts machines", new RegExp(`${wslCount} machines, \\d+ running`).test(await js(`document.getElementById('status').textContent`)));
+check(`default column marks ${origDefault}`, await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === ${JSON.stringify(origDefault)}).cells[5].textContent === 'Yes'`));
 check("every WSL distro shown as protected", await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === 'docker-desktop').cells[6].textContent === 'Yes'`));
 
 // Tree filter
 await js(`[...document.querySelectorAll('#tree div')].find(d => d.textContent.startsWith('rhyper machines')).click()`);
 check("tree: rhyper machines shows empty state", (await rows()).length === 0 && await js(`!!document.querySelector('#rows .empty')`));
 await js(`[...document.querySelectorAll('#tree div')].find(d => d.textContent.startsWith('WSL distributions')).click()`);
-check("tree: WSL distributions shows 3", (await rows()).length === 3);
-check("tree: count label (3)", await js(`[...document.querySelectorAll('#tree div')].some(d => d.textContent === 'WSL distributions(3)')`));
+check(`tree: WSL distributions shows ${wslCount}`, (await rows()).length === wslCount);
+check(`tree: count label (${wslCount})`, await js(`[...document.querySelectorAll('#tree div')].some(d => d.textContent === 'WSL distributions(${wslCount})')`));
 await js(`[...document.querySelectorAll('#tree div')].find(d => d.textContent.startsWith('All machines')).click()`);
 
 // Search
@@ -129,16 +121,15 @@ await js(`document.querySelector('#rows tr').dispatchEvent(new MouseEvent('conte
 await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
 check("context menu closes on Escape", await js(`document.getElementById('ctxmenu').hidden`));
 
-// Set default, then restore Ubuntu through the UI
+// Set default, then restore original default through the UI
 await reload(); await selectRow(T);
 await click(`.rb[data-act="default"]`);
 check("Set default: rhyper-test is default", await until(() => wslList()[T]?.def));
-await reload(); await selectRow("Ubuntu");
+await reload(); await selectRow(origDefault);
 await click(`.rb[data-act="default"]`);
-check("Set default: Ubuntu restored", await until(() => wslList().Ubuntu?.def));
+check(`Set default: ${origDefault} restored`, await until(() => wslList()[origDefault]?.def));
 
 // Terminal: double-click opens an inline terminal in the app (no new window)
-const savedClip = await js(`invoke('clipboard_read').catch(() => '')`);
 const winsBefore = execFileSync("powershell.exe", ["-NoProfile", "-c", "(Get-Process | ? MainWindowTitle -like '*rhyper-test*').Count"]).toString().trim();
 await reload();
 await js(`[...document.querySelectorAll('#rows tr')].find(r => r.cells[0].textContent === '${T}').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
@@ -213,6 +204,10 @@ check("Shut down WSL cancelled: Ubuntu still running", wslList().Ubuntu?.state =
 await js(`showError('x')`);
 await click(`#refresh`);
 check("Refresh clears error banner", await js(`document.getElementById('error').hidden`));
+} finally {
+  try { execFileSync("wsl.exe", ["--set-default", origDefault]); } catch {}
+  await js(`invoke('clipboard_write', { text: ${JSON.stringify(savedClip)} })`).catch(() => {});
+}
 
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASSED");
 ws.close();

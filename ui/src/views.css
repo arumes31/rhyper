@@ -100,8 +100,7 @@
 .minimap .nd rect { stroke: none; }
 .minimap .nd.vm rect { fill: var(--muted); }
 .minimap .lk { stroke-width: 3; }
-.minimap .vp { fill: none; stroke: var(--accent); stroke-width: 6; vector-effect: non-scaling-stroke; }
-.minimap .vp { stroke-width: 2; }
+.minimap .vp { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
 
 /* console dock tabs */
 .dock-tabs { display: flex; gap: 2px; min-width: 0; overflow-x: auto; }

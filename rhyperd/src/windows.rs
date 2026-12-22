@@ -166,10 +166,12 @@ fn opts(a: &Value, vm: &str) -> Result<Opts, String> {
     };
     let cn = s("computer_name").unwrap_or_else(|| vm.chars().take(15).collect());
     if cn.is_empty() || cn.len() > 15 || !cn.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("computer_name: 1-15 letters, digits or '-'".into()); }
+    let admin_user = req("admin_user")?;
+    if admin_user.eq_ignore_ascii_case("administrator") { return Err("admin_user cannot be 'Administrator' (OOBE creates a new LocalAccount; pick another name)".into()); }
     Ok(Opts {
         edition: s("edition").unwrap_or_default(), locale: s("locale").unwrap_or("en-US".into()),
         timezone: s("timezone").unwrap_or("UTC".into()), computer_name: cn,
-        admin_user: req("admin_user")?, admin_password: req("admin_password")?, users, domain,
+        admin_user, admin_password: req("admin_password")?, users, domain,
         domain_users: strs("domain_users"), apps: resolve_apps(&strs("apps"))?, features: resolve_features(&strs("features"))?, windows_updates: a.get("windows_updates").and_then(Value::as_bool).unwrap_or(true),
     })
 }
@@ -182,15 +184,15 @@ fn generic_key(edition: &str) -> Option<&'static str> {
 }
 
 pub fn unattend_xml(o: &Opts) -> String {
-    let comp = |pass: &str, name: &str, body: &str| format!(
-        "    <component name=\"{name}\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\n{body}    </component>\n").replace("PASS", pass);
+    let comp = |name: &str, body: &str| format!(
+        "    <component name=\"{name}\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\n{body}    </component>\n");
     let pw = |p: &str| format!("<Password><Value>{}</Value><PlainText>true</PlainText></Password>", x(p));
     let l = x(&o.locale);
     let intl = format!("      <InputLocale>{l}</InputLocale><SystemLocale>{l}</SystemLocale><UILanguage>{l}</UILanguage><UserLocale>{l}</UserLocale>\n");
     let com1 = |phase: &str, n: u32| format!("<RunSynchronousCommand wcm:action=\"add\"><Order>{n}</Order><Path>cmd /c echo RHYPER-SETUP: phase={phase}&gt;COM1 &amp; exit /b 0</Path></RunSynchronousCommand>");
     let key = generic_key(&o.edition).map(|k| format!("<ProductKey><Key>{k}</Key><WillShowUI>OnError</WillShowUI></ProductKey>")).unwrap_or_default();
-    let pe = comp("windowsPE", "Microsoft-Windows-International-Core-WinPE", &format!("      <SetupUILanguage><UILanguage>{l}</UILanguage></SetupUILanguage>\n{intl}"))
-        + &comp("windowsPE", "Microsoft-Windows-Setup", &format!(concat!(
+    let pe = comp("Microsoft-Windows-International-Core-WinPE", &format!("      <SetupUILanguage><UILanguage>{l}</UILanguage></SetupUILanguage>\n{intl}"))
+        + &comp("Microsoft-Windows-Setup", &format!(concat!(
             "      <RunSynchronous>{}</RunSynchronous>\n",
             "      <DiskConfiguration><Disk wcm:action=\"add\"><DiskID>0</DiskID><WillWipeDisk>true</WillWipeDisk><CreatePartitions>\n",
             "        <CreatePartition wcm:action=\"add\"><Order>1</Order><Type>EFI</Type><Size>260</Size></CreatePartition>\n",
@@ -204,20 +206,20 @@ pub fn unattend_xml(o: &Opts) -> String {
             "      <ImageInstall><OSImage><InstallFrom><MetaData wcm:action=\"add\"><Key>/IMAGE/NAME</Key><Value>{}</Value></MetaData></InstallFrom>\n",
             "        <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo></OSImage></ImageInstall>\n",
             "      <UserData><AcceptEula>true</AcceptEula>{}</UserData>\n"), com1("windowsPE", 1), x(&o.edition), key));
-    let join = o.domain.as_ref().map(|(d, u, p, ou)| comp("specialize", "Microsoft-Windows-UnattendedJoin", &format!(
+    let join = o.domain.as_ref().map(|(d, u, p, ou)| comp("Microsoft-Windows-UnattendedJoin", &format!(
         "      <Identification><Credentials><Domain>{}</Domain><Username>{}</Username><Password>{}</Password></Credentials><JoinDomain>{}</JoinDomain>{}</Identification>\n",
         x(d), x(u), x(p), x(d), if ou.is_empty() { String::new() } else { format!("<MachineObjectOU>{}</MachineObjectOU>", x(ou)) }))).unwrap_or_default();
     // copy the setup script from whichever drive holds the answer media
     let copy = "cmd /c for %d in (D E F G H I J K L M N O P) do if exist %d:\\rhyper-setup.ps1 (mkdir C:\\rhyper 2&gt;nul &amp; copy /y %d:\\rhyper-setup.ps1 C:\\rhyper\\setup.ps1)";
-    let spec = comp("specialize", "Microsoft-Windows-Shell-Setup", &format!("      <ComputerName>{}</ComputerName><TimeZone>{}</TimeZone>\n", x(&o.computer_name), x(&o.timezone)))
+    let spec = comp("Microsoft-Windows-Shell-Setup", &format!("      <ComputerName>{}</ComputerName><TimeZone>{}</TimeZone>\n", x(&o.computer_name), x(&o.timezone)))
         + &join
-        + &comp("specialize", "Microsoft-Windows-Deployment", &format!("      <RunSynchronous>{}<RunSynchronousCommand wcm:action=\"add\"><Order>2</Order><Path>{copy}</Path></RunSynchronousCommand></RunSynchronous>\n", com1("specialize", 1)));
+        + &comp("Microsoft-Windows-Deployment", &format!("      <RunSynchronous>{}<RunSynchronousCommand wcm:action=\"add\"><Order>2</Order><Path>{copy}</Path></RunSynchronousCommand></RunSynchronous>\n", com1("specialize", 1)));
     let account = |n: &str, p: &str, admin: bool, full: &str| format!(
         "        <LocalAccount wcm:action=\"add\"><Name>{}</Name><DisplayName>{}</DisplayName><Group>{}</Group>{}</LocalAccount>\n",
         x(n), x(if full.is_empty() { n } else { full }), if admin { "Administrators" } else { "Users" }, pw(p));
     let accounts: String = std::iter::once(account(&o.admin_user, &o.admin_password, true, "")).chain(o.users.iter().map(|(n, p, a, f)| account(n, p, *a, f))).collect();
-    let oobe = comp("oobeSystem", "Microsoft-Windows-International-Core", &intl)
-        + &comp("oobeSystem", "Microsoft-Windows-Shell-Setup", &format!(concat!(
+    let oobe = comp("Microsoft-Windows-International-Core", &intl)
+        + &comp("Microsoft-Windows-Shell-Setup", &format!(concat!(
             "      <TimeZone>{}</TimeZone>\n",
             "      <OOBE><HideEULAPage>true</HideEULAPage><HideOEMRegistrationScreen>true</HideOEMRegistrationScreen><HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><HideLocalAccountScreen>true</HideLocalAccountScreen><ProtectYourPC>3</ProtectYourPC></OOBE>\n",
             "      <UserAccounts><LocalAccounts>\n{}      </LocalAccounts></UserAccounts>\n",
@@ -268,18 +270,20 @@ function Install-FromManifest($id) {
     $h = @{ 'User-Agent' = 'rhyper-setup' }
     # assign first: Windows PowerShell 5 emits a JSON array as one object down a pipeline
     $list = Invoke-RestMethod "https://api.github.com/repos/microsoft/winget-pkgs/contents/$path" -Headers $h
-    $vers = $list | Where-Object type -eq 'dir' | ForEach-Object name
-    $ver = $vers | Sort-Object { try { [version]($_ -replace '[^0-9.]', '') } catch { [version]'0.0' } } | Select-Object -Last 1
+    $vers = $list | Where-Object { $_.type -eq 'dir' -and $_.name -notmatch '-(alpha|beta|rc|preview)' } | ForEach-Object name
+    if (-not $vers) { $vers = $list | Where-Object type -eq 'dir' | ForEach-Object name }
+    $ver = $vers | Sort-Object { ($_.Split('.')[0..3] | ForEach-Object { $n = 0; [int]::TryParse(($_ -replace '[^0-9]', ''), [ref]$n) | Out-Null; '{0:D10}' -f $n }) -join '.' } | Select-Object -Last 1
     $y = (Invoke-WebRequest "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/$path/$ver/$id.installer.yaml" -UseBasicParsing -Headers $h).Content
     $blocks = $y -split '(?m)^- '
     # an architecture the guest runs (x64, then x86) before machine scope: arm64 never wins over a per-user x64 installer
     $b = foreach ($arch in 'x64', 'x86|neutral') { foreach ($user in $false, $true) { $blocks | Where-Object { $_ -match 'InstallerUrl' -and $_ -match "Architecture:\s*($arch)" -and ($user -or $_ -notmatch 'Scope:\s*user') } | Select-Object -First 1 } }
     $b = @($b) + @($blocks | Where-Object { $_ -match 'InstallerUrl' }) | Select-Object -First 1
-    $get = { param($k) foreach ($t in @($b, $y)) { if ($t -match "(?m)^\s*${k}:\s*'?([^'\r\n]+)'?") { return $Matches[1].Trim() } } }
+    # strip both single and double YAML quotes; fall back only to the top-level header ($blocks[0]), never an unrelated arch block
+    $get = { param($k) foreach ($t in @($b, $blocks[0])) { if ($t -match "(?m)^\s*${k}:\s*(['`"]?)([^'`"\r\n]+)\1\s*$") { return $Matches[2].Trim() } } }
     $url = & $get 'InstallerUrl'; $type = & $get 'InstallerType'; $silent = & $get 'Silent'; $sha = & $get 'InstallerSha256'
     # the block's own switches (Python: InstallAllUsers=1 PrependPath=1, WinSCP: /ALLUSERS); without them Python's burn
     # installs per-user (JustForMe), which as SYSTEM fails with 0x80070003 (path not found) and exits 3
-    $custom = if ($b -match "(?m)^\s*Custom:\s*'?([^'\r\n]+)'?") { $Matches[1].Trim() }
+    $custom = if ($b -match "(?m)^\s*Custom:\s*(['`"]?)([^'`"\r\n]+)\1\s*$") { $Matches[2].Trim() }
     if (-not $url) { throw "no installer for $id in winget-pkgs" }
     if ($sha -notmatch '^[0-9A-Fa-f]{64}$') { throw "no InstallerSha256 for $id in winget-pkgs" }
     $ext = if ($type -in 'msi', 'wix' -or $url -match '\.msi$') { 'msi' } elseif ($type -in 'msix', 'appx') { 'msixbundle' } else { 'exe' }
@@ -296,12 +300,13 @@ function Install-FromManifest($id) {
     }
     # an MSIX (PowerShell 7) is no executable: provision it for all users (Add-AppxPackage fails as SYSTEM)
     if ($ext -eq 'msixbundle') { Add-AppxProvisionedPackage -Online -PackagePath $f -SkipLicense | Out-Null; return }
-    if ($ext -eq 'msi') { $p = Start-Process msiexec.exe -ArgumentList "/i `"$f`" /qn /norestart $custom" -Wait -PassThru }
+    if ($ext -eq 'msi') { $p = Start-Process msiexec.exe -ArgumentList "/i `"$f`" /qn /norestart $custom" -PassThru }
     else {
         if (-not $silent) { $silent = @{ inno = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'; nullsoft = '/S'; burn = '/quiet /norestart' }[$type] }
         if (-not $silent) { $silent = '/quiet /norestart' }
-        $p = Start-Process $f -ArgumentList "$silent $custom" -Wait -PassThru
+        $p = Start-Process $f -ArgumentList "$silent $custom" -PassThru
     }
+    if (-not $p.WaitForExit(1800000)) { try { $p.Kill() } catch {}; throw "$id installer timed out after 30 min" }
     if ($p.ExitCode -notin 0, 3010, 1641) { throw "$id installer exited $($p.ExitCode)" }
 }
 function Media-File($n) { Get-PSDrive -PSProvider FileSystem | ForEach-Object { Join-Path $_.Root $n } | Where-Object { Test-Path $_ } | Select-Object -First 1 }
@@ -336,7 +341,7 @@ try {
                 $rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'rhyper-setup' }
                 $u = ($rel.assets | Where-Object name -like 'OpenSSH-Win64-*.msi' | Select-Object -First 1).browser_download_url
                 $f = "$env:TEMP\OpenSSH-Win64.msi"; Invoke-WebRequest $u -OutFile $f -UseBasicParsing
-                $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'OpenSSH MSI is not validly signed by Microsoft' }
+                $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') { Remove-Item $f -Force -ErrorAction SilentlyContinue; throw 'OpenSSH MSI is not validly signed by Microsoft' }
                 $p = Start-Process msiexec.exe "/i `"$f`" /qn /norestart" -Wait -PassThru
                 if ($p.ExitCode -notin 0, 3010) { throw "OpenSSH MSI exited $($p.ExitCode)" }
             }
@@ -369,12 +374,13 @@ try {
         }
     }
     $Scripts = @{
+        # upstream official installer script (unpinned HTTPS URL)
         'claude-cli' = { & ([scriptblock]::Create((Invoke-RestMethod 'https://claude.ai/install.ps1'))); if (-not (Test-Path "$env:USERPROFILE\.local\bin\claude.exe")) { throw 'claude.exe not found after install' } }
         'forticlient-vpn' = {
             $f = "$env:TEMP\FortiClientVPNInstaller.exe"
             # links.fortinet.com/forticlient/win/vpnagent redirects here; Invoke-WebRequest fails on that redirect
             Invoke-WebRequest 'https://filestore.fortinet.com/forticlient/downloads/FortiClientVPNInstaller.exe' -OutFile $f -UseBasicParsing
-            $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Fortinet') { throw 'installer is not validly signed by Fortinet' }
+            $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|,\s*)O=Fortinet(,|$|\s+Inc)') { Remove-Item $f -Force -ErrorAction SilentlyContinue; throw 'installer is not validly signed by Fortinet' }
             # an online downloader: it fetches FortiClientVPN.exe and starts it without /quiet, so that waits on its welcome
             # dialog for ever (seen on Server 2022 and Windows 11). Once the download is there, stop it and run the payload quietly.
             $p = Start-Process $f -ArgumentList '/quiet /norestart' -PassThru
@@ -382,7 +388,7 @@ try {
             for ($i = 0; $i -lt 180 -and -not $p.HasExited -and -not (Get-Process FortiClientVPN -ErrorAction SilentlyContinue); $i++) { Start-Sleep 10 }
             Get-Process FortiClientVPNInstaller, FortiClientVPN -ErrorAction SilentlyContinue | Stop-Process -Force
             if (-not (Test-Path $full)) { throw 'FortiClient VPN download did not finish in 30 min' }
-            $sig = Get-AuthenticodeSignature $full; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Fortinet') { throw 'FortiClientVPN.exe is not validly signed by Fortinet' }
+            $sig = Get-AuthenticodeSignature $full; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|,\s*)O=Fortinet(,|$|\s+Inc)') { Remove-Item $full -Force -ErrorAction SilentlyContinue; throw 'FortiClientVPN.exe is not validly signed by Fortinet' }
             $p = Start-Process $full -ArgumentList '/quiet /norestart' -PassThru
             if (-not $p.WaitForExit(1800000)) { Stop-Process -Id $p.Id -Force; throw 'FortiClientVPN.exe /quiet did not finish in 30 min' }
             if ($p.ExitCode -notin 0, 3010) { throw "FortiClientVPN.exe exited $($p.ExitCode)" }
@@ -402,10 +408,12 @@ try {
             if (Get-Service docker -ErrorAction SilentlyContinue) { Wait-Docker; return }
             $zip = "docker-$DockerVersion.zip"; $f = "$env:TEMP\$zip"
             Invoke-WebRequest "https://download.docker.com/win/static/stable/x86_64/$zip" -OutFile $f -UseBasicParsing
-            # the static binaries are not Authenticode-signed: the hash is pinned in rhyperd (checked against Docker's .sha256)
-            $h = (Get-FileHash $f -Algorithm SHA256).Hash
-            if ($h -ne $DockerSha256) { Remove-Item $f; throw "$zip SHA-256 $h does not match the pinned $DockerSha256" }
-            Expand-Archive $f -DestinationPath $env:ProgramFiles -Force
+            try {
+                # the static binaries are not Authenticode-signed: the hash is pinned in rhyperd (checked against Docker's .sha256)
+                $h = (Get-FileHash $f -Algorithm SHA256).Hash
+                if ($h -ne $DockerSha256) { throw "$zip SHA-256 $h does not match the pinned $DockerSha256" }
+                Expand-Archive $f -DestinationPath $env:ProgramFiles -Force
+            } finally { Remove-Item $f -Force -ErrorAction SilentlyContinue }
             $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$env:ProgramFiles\Docker*") { [Environment]::SetEnvironmentVariable('Path', "$mp;$env:ProgramFiles\Docker", 'Machine') }
             # process isolation by default: Hyper-V isolation needs nested virtualization, which these VMs lack
             $cfg = "$env:ProgramData\docker\config"; New-Item -ItemType Directory -Force $cfg | Out-Null
@@ -413,7 +421,7 @@ try {
             & "$env:ProgramFiles\Docker\dockerd.exe" --register-service; if ($LASTEXITCODE) { throw "dockerd --register-service exited $LASTEXITCODE" }
             Wait-Docker
         }
-        # the installer asks y/N questions on a console (seen hanging the first-boot setup) unless CODEX_NON_INTERACTIVE is set
+        # upstream official installer script (unpinned HTTPS URL); non-interactive avoids y/N hangs
         'codex-cli' = { $env:CODEX_NON_INTERACTIVE = '1'; & ([scriptblock]::Create((Invoke-RestMethod 'https://chatgpt.com/codex/install.ps1')))
             if (-not (Test-Path "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe")) { throw 'codex.exe not found after install' } }
     }
@@ -462,9 +470,9 @@ try {
         $k = Media-File 'rhyper-tailscale.key'
         $ts = 'C:\Program Files\Tailscale\tailscale.exe'
         if ($k -and (Test-Path $ts)) {
-            $ka = '--authkey=' + (Get-Content $k -Raw).Trim()
-            & $ts up $ka --unattended | Out-Null
-            Say "tailscale up exited $LASTEXITCODE"
+            & $ts up "--authkey=file:$k" --unattended | Out-Null
+            if ($LASTEXITCODE -ne 0) { Say "item-failed: tailscale up exited $LASTEXITCODE" }
+            else { Say 'tailscale up ok' }
         }
         Mark 'apps'
     }
@@ -503,7 +511,7 @@ try {
 
 fn ps(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
     let mut c = std::process::Command::new(crate::system32("WindowsPowerShell\\v1.0\\powershell.exe"));
-    c.args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000);
+    c.args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(crate::CREATE_NO_WINDOW);
     for (k, v) in env { c.env(k, v); }
     let o = c.output().map_err(|e| format!("powershell: {e}"))?;
     if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().to_string()); }
@@ -512,7 +520,7 @@ fn ps(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
 
 /// Image names in the ISO's install.wim/esd (from the WIM header's XML resource).
 pub fn editions(iso: &Path) -> Result<Vec<String>, String> {
-    let drive = ps("$i = Mount-DiskImage -ImagePath $env:RHYPER_ISO -Access ReadOnly -StorageType ISO -PassThru -ErrorAction Stop; $l = ($i | Get-Volume).DriveLetter; if (-not $l) { throw 'the ISO has no drive letter after mounting' }; $l", &[("RHYPER_ISO", iso)]).map_err(|e| format!("cannot mount {}: {e}", iso.display()))?;
+    let drive = ps("$i = Mount-DiskImage -ImagePath $env:RHYPER_ISO -Access ReadOnly -StorageType ISO -PassThru -ErrorAction Stop; try { $l = ($i | Get-Volume).DriveLetter; if (-not $l) { throw 'the ISO has no drive letter after mounting' }; $l } catch { Dismount-DiskImage -ImagePath $env:RHYPER_ISO -ErrorAction SilentlyContinue | Out-Null; throw }", &[("RHYPER_ISO", iso)]).map_err(|e| format!("cannot mount {}: {e}", iso.display()))?;
     let r = (|| {
         let root = PathBuf::from(format!("{}:\\sources", drive.lines().last().unwrap_or("").trim()));
         let p = ["install.wim", "install.esd"].iter().map(|f| root.join(f)).find(|p| p.is_file()).ok_or("no sources\\install.wim or install.esd on the ISO")?;
@@ -568,31 +576,14 @@ fn tap_keys(port: u16) {
     std::thread::spawn(move || {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(25);
         while std::time::Instant::now() < end {
-            let r = (|| -> std::io::Result<()> {
-                let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
-                s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-                let mut v = [0u8; 12];
-                s.read_exact(&mut v)?;
-                s.write_all(b"RFB 003.008\n")?;
-                let mut n = [0u8; 1];
-                s.read_exact(&mut n)?;
-                let mut types = vec![0u8; n[0] as usize];
-                s.read_exact(&mut types)?;
-                s.write_all(&[1])?; // no authentication
-                let mut ok = [0u8; 4];
-                s.read_exact(&mut ok)?;
-                s.write_all(&[1])?; // shared
-                let mut init = [0u8; 24];
-                s.read_exact(&mut init)?;
-                let mut name = vec![0u8; u32::from_be_bytes(init[20..24].try_into().unwrap()) as usize];
-                s.read_exact(&mut name)?;
+            if let Ok(mut c) = crate::screen::Rfb::connect(port) {
                 while std::time::Instant::now() < end {
-                    for down in [1u8, 0] { s.write_all(&[4, down, 0, 0, 0, 0, 0xff, 0x0d])?; }
+                    if c.tap(0xff0d).is_err() { break; }
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }
-                Ok(())
-            })();
-            if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(1)); }
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         }
     });
 }
@@ -646,13 +637,14 @@ function Trusted($p) { (Get-Acl $p).GetOwner([Security.Principal.SecurityIdentif
 /// key-added when it was not there yet; then puts the account in the docker group. `user` and `pubkey` are validated
 /// (account-name characters, ed25519 base64).
 fn authorize_script(user: &str, pubkey: &str) -> String {
-    format!("su -s /bin/sh -c 'umask 077; d=\"$HOME/.ssh\"; f=\"$d/authorized_keys\"; mkdir -p \"$d\" && touch \"$f\" && chmod 700 \"$d\" && chmod 600 \"$f\" && \
+    // look up home from /etc/passwd so BusyBox su (Alpine) does not keep HOME=/root; fall back to $HOME for unprivileged tests
+    format!("su -s /bin/sh -c 'umask 077; h=$(awk -F: '\\''$1==\"{user}\"{{print $6}}'\\'' /etc/passwd 2>/dev/null); d=\"${{h:-$HOME}}/.ssh\"; f=\"$d/authorized_keys\"; mkdir -p \"$d\" && touch \"$f\" && chmod 700 \"$d\" && chmod 600 \"$f\" && \
         {{ grep -qxF \"{pubkey}\" \"$f\" || {{ echo \"{pubkey}\" >> \"$f\" && echo key-added; }}; }}' {user} && usermod -aG docker {user}")
 }
 
 /// Shell that removes exactly `pubkey` from the account's authorized_keys, as the account.
 fn unauthorize_script(user: &str, pubkey: &str) -> String {
-    format!("su -s /bin/sh -c 'umask 077; f=\"$HOME/.ssh/authorized_keys\"; grep -vxF \"{pubkey}\" \"$f\" > \"$f.rhyper\"; mv \"$f.rhyper\" \"$f\"' {user}")
+    format!("su -s /bin/sh -c 'umask 077; h=$(awk -F: '\\''$1==\"{user}\"{{print $6}}'\\'' /etc/passwd 2>/dev/null); f=\"${{h:-$HOME}}/.ssh/authorized_keys\"; grep -vxF \"{pubkey}\" \"$f\" > \"$f.rhyper\"; mv \"$f.rhyper\" \"$f\"' {user}")
 }
 
 fn docker_link(store: &Store, a: &Value) -> Result<String, String> {
@@ -709,6 +701,7 @@ Get-Content "$k.pub""##), "", t)?;
     // leaves the previous link as it was. The connection check runs as SYSTEM with a copy of the key only SYSTEM and
     // administrators can read: OpenSSH refuses the key itself to SYSTEM once windows_user may read it.
     let (code, out, err) = store.agent_call(win, "exec", &format!(r##"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $u = {sid}
 {LOCK}
 $d = "$env:ProgramData\rhyper-docker"; $k = "$d\key\id_ed25519"
@@ -734,10 +727,12 @@ $exe = "$env:ProgramFiles\Docker\docker.exe"
 if (-not (Test-Path $exe)) {{
     $zip = "$env:TEMP\docker-{DOCKER_VERSION}.zip"
     Invoke-WebRequest "https://download.docker.com/win/static/stable/x86_64/docker-{DOCKER_VERSION}.zip" -OutFile $zip -UseBasicParsing
-    $h = (Get-FileHash $zip -Algorithm SHA256).Hash; if ($h -ne '{DOCKER_SHA256}') {{ Remove-Item $zip; throw "docker zip SHA-256 $h does not match the pinned {DOCKER_SHA256}" }}
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $z = [IO.Compression.ZipFile]::OpenRead($zip); New-Item -ItemType Directory -Force (Split-Path $exe) | Out-Null
-    try {{ [IO.Compression.ZipFileExtensions]::ExtractToFile(($z.Entries | Where-Object FullName -eq 'docker/docker.exe'), $exe, $true) }} finally {{ $z.Dispose() }}
+    try {{
+        $h = (Get-FileHash $zip -Algorithm SHA256).Hash; if ($h -ne '{DOCKER_SHA256}') {{ throw "docker zip SHA-256 $h does not match the pinned {DOCKER_SHA256}" }}
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = [IO.Compression.ZipFile]::OpenRead($zip); New-Item -ItemType Directory -Force (Split-Path $exe) | Out-Null
+        try {{ [IO.Compression.ZipFileExtensions]::ExtractToFile(($z.Entries | Where-Object FullName -eq 'docker/docker.exe'), $exe, $true) }} finally {{ $z.Dispose() }}
+    }} finally {{ Remove-Item $zip -Force -ErrorAction SilentlyContinue }}
     $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($mp -notlike "*$(Split-Path $exe)*") {{ [Environment]::SetEnvironmentVariable('Path', "$mp;$(Split-Path $exe)", 'Machine') }}
 }}
 }} catch {{ Set-Acl "$d\key" $oldkey; Set-Acl $k $oldacl; Remove-Item "$d\known_hosts.new", $cn, "$kh.bak", "$c.rhyper-bak" -ErrorAction SilentlyContinue; throw }}
@@ -790,7 +785,7 @@ fn build_media(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<PathBuf, Strin
     // a fresh DACL: this user only, nothing inherited or explicit from elsewhere
     crate::agent_media::private(dir)?;
     let iso = dir.join("answers.iso");
-    crate::agent_media::build_iso(files, &iso, "RHYPER").map(|_| iso)
+    crate::agent_media::build_iso(files, &iso, "RHYPER", true).map(|_| iso)
 }
 
 fn install(store: &Store, a: &Value) -> Result<String, String> {
@@ -805,15 +800,37 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     let iso = PathBuf::from(a.get("iso").and_then(Value::as_str).ok_or("missing argument: iso")?);
     if !iso.is_file() { return Err(format!("file not found: {}", iso.display())); }
     let mut o = opts(a, &name)?;
+    let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
+    let cpus = crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2);
+    let memory_mb = crate::mcp::u32_arg(a, "memory_mb")?.unwrap_or(8192);
+    if !(1..=64).contains(&cpus) { return Err("cpus must be 1-64".into()); }
+    if !(128..=1_048_576).contains(&memory_mb) { return Err("memory_mb must be 128-1048576".into()); }
+    let disk_gb = num("disk_size_gb", 64);
+    if !(1..=65536).contains(&disk_gb) { return Err("disk_size_gb must be 1-65536".into()); }
+    // validate port, switch, settings and agent binary before mounting the ISO or writing a 64 GB fixed VHD
+    let mut vnc = match a.get("vnc_port").and_then(Value::as_u64) {
+        Some(p) => u16::try_from(p).ok().filter(|&p| p >= 1024).ok_or("vnc_port must be 1024-65535")?,
+        None => crate::agent::free_port()?,
+    };
+    let mut pre_settings = Settings {
+        firmware: "uefi".into(), secure_boot: true, secure_boot_template: "windows".into(),
+        tpm: a.get("tpm").and_then(Value::as_bool).unwrap_or(true), network: true, vnc_port: Some(vnc),
+        drives: vec![Drive { path: iso.display().to_string(), dvd: true, read_only: true, ..Default::default() }],
+        port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
+        notes: "unattended Windows install (vm_install_windows)".into(),
+        ..Default::default()
+    };
+    pre_settings = switch_arg(a, pre_settings)?;
+    if !pre_settings.switch.is_empty() { crate::switch::get(&pre_settings.switch)?; }
+    pre_settings.validate(false)?;
+    let agent_bin = crate::agent::agent_binary_windows();
+    if !agent_bin.is_file() { return Err(format!("guest agent not found at {}", agent_bin.display())); }
     let names = editions(&iso)?;
     o.edition = pick_edition(&names, &o.edition)?;
-    let num = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d);
-    // a free port by default (as vm_install_linux): a fixed default made a second install at the same time fail
-    let mut vnc = match a.get("vnc_port").and_then(Value::as_u64) { Some(p) => u16::try_from(p).map_err(|_| "vnc_port must be 1024-65535")?, None => crate::agent::free_port()? };
     let dir = store.new_dir(&name)?;
     let r = (|| {
         let disk = dir.join("disk.vhd").display().to_string();
-        crate::disk::create(&disk, num("disk_size_gb", 64), "vhd", None, "fixed")?;
+        crate::disk::create(&disk, disk_gb, "vhd", None, "fixed")?;
         let (xml, script) = (unattend_xml(&o), setup_ps1(&o, "setup"));
         let key = a.get("tailscale_authkey").and_then(Value::as_str).filter(|k| !k.is_empty());
         let mut files = vec![("autounattend.xml".to_string(), xml.into_bytes()), ("rhyper-setup.ps1".to_string(), script.into_bytes())];
@@ -821,23 +838,14 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
         // the Windows guest agent (exe, this VM's public key, installer)
         files.extend(crate::agent_media::files(store, &name, "windows")?.into_iter().map(|(n, b)| (format!("rhyper-agent\\{n}"), b)));
         let media = build_media(&media_dir(store, &name), &files)?;
-        let dvd = |p: &Path| Drive { path: p.display().to_string(), dvd: true, read_only: true, ..Default::default() };
-        let settings = Settings {
-            firmware: "uefi".into(), secure_boot: true, secure_boot_template: "windows".into(), tpm: a.get("tpm").and_then(Value::as_bool).unwrap_or(true), network: true, vnc_port: Some(vnc),
-            drives: vec![dvd(&iso), dvd(&media)],
-            port_forwards: a.get("ssh_port_forward").and_then(Value::as_u64).map(|p| vec![format!("tcp::{p}-:22")]).unwrap_or_default(),
-            notes: "unattended Windows install (vm_install_windows)".into(),
-            ..Default::default()
-        };
-        let settings = switch_arg(a, settings)?;
-        if !settings.switch.is_empty() { crate::switch::get(&settings.switch)?; }
-        store.create(VmConfig { name: name.clone(), agent: true, cpus: crate::mcp::u32_arg(a, "cpus")?.unwrap_or(2), memory_mb: crate::mcp::u32_arg(a, "memory_mb")?.unwrap_or(8192), disk: Some(disk), settings, ..Default::default() })
+        pre_settings.drives.push(Drive { path: media.display().to_string(), dvd: true, read_only: true, ..Default::default() });
+        store.create(VmConfig { name: name.clone(), agent: true, cpus, memory_mb, disk: Some(disk), settings: pre_settings, ..Default::default() })
     })();
-    if let Err(e) = r { let _ = std::fs::remove_dir_all(&dir); return Err(e); }
+    if let Err(e) = r { store.abandon_dir(&dir); let _ = std::fs::remove_dir_all(&dir); return Err(e); }
     let mut msg = format!("created {name} ({}), answer media in {}", o.edition, media_dir(store, &name).display());
     if a.get("start").and_then(Value::as_bool).unwrap_or(true) {
         let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
-        let pid = store.start_picked_vnc(&name, force, a.get("vnc_port").is_none()).inspect_err(|_| { let _ = std::fs::remove_dir_all(&dir); })?;
+        let pid = store.start_picked_vnc(&name, force, a.get("vnc_port").is_none()).inspect_err(|_| { store.abandon_dir(&dir); let _ = std::fs::remove_dir_all(&dir); })?;
         vnc = store.load(&name)?.settings.vnc_port.unwrap_or(vnc);
         tap_keys(vnc);
         msg += &format!("; started (openvmm pid {pid}), VNC on 127.0.0.1:{vnc}; follow it with vm_install_status");
@@ -845,6 +853,8 @@ fn install(store: &Store, a: &Value) -> Result<String, String> {
     if o.domain.is_some() { msg += "; the domain join needs a domain controller the guest can reach over the NAT network"; }
     Ok(msg)
 }
+
+static APP_INSTALLS: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
 
 fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
     let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
@@ -858,13 +868,28 @@ fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
     let mut o = opts(&json!({ "admin_user": user, "admin_password": "-", "apps": a.get("apps"), "features": a.get("features") }), "x")?;
     o.windows_updates = false;
     if o.apps.is_empty() && o.features.is_empty() { return Err("give apps or features".into()); }
+    {
+        let mut g = crate::vm::lock(&APP_INSTALLS);
+        if !g.get_or_insert_with(std::collections::HashSet::new).insert(name.to_string()) {
+            return Err(format!("app install is already running on {name}"));
+        }
+    }
     let script = setup_ps1(&o, "apps");
     let log = store.vm_dir(name).join("install-apps.log");
-    let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    let out = match std::fs::File::create(&log) {
+        Ok(f) => f,
+        Err(e) => { crate::vm::lock(&APP_INSTALLS).get_or_insert_with(std::collections::HashSet::new).remove(name); return Err(e.to_string()); }
+    };
     // a script on ssh's stdin stalls past a few KB on Server 2022's inbox OpenSSH: copy it over with scp, then run the file
     let local = store.vm_dir(name).join("install-apps.ps1");
-    std::fs::write(&local, &script).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::write(&local, &script) {
+        crate::vm::lock(&APP_INSTALLS).get_or_insert_with(std::collections::HashSet::new).remove(name);
+        return Err(e.to_string());
+    }
     let kh = crate::ssh::known_hosts(&store.vm_dir(name));
+    let mut mk = crate::ssh::command("ssh", port, &kh, Some(&pw));
+    mk.stdin(std::process::Stdio::null()).args(["--", &format!("{user}@127.0.0.1"), "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force C:\\rhyper | Out-Null\""])
+        .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out.try_clone().map_err(|e| e.to_string())?);
     let mut scp = crate::ssh::command("scp", port, &kh, Some(&pw));
     scp.stdin(std::process::Stdio::null()).arg("--").arg(&local).arg(format!("{user}@127.0.0.1:C:/rhyper/install-apps.ps1"))
         .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out.try_clone().map_err(|e| e.to_string())?);
@@ -872,9 +897,22 @@ fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
     ssh.stdin(std::process::Stdio::null()).args(["--", &format!("{user}@127.0.0.1"),
         "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\rhyper\\install-apps.ps1"])
         .stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
+    let (vm_name, log_bg) = (name.to_string(), log.clone());
     std::thread::spawn(move || {
-        if scp.status().map(|s| s.success()).unwrap_or(false) { let _ = ssh.status(); }
+        let append_err = |msg: &str| {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_bg) {
+                let _ = writeln!(f, "RHYPER-SETUP-FAILED: {msg}");
+            }
+        };
+        if !mk.status().is_ok_and(|s| s.success()) {
+            append_err("failed to create C:\\rhyper over SSH");
+        } else if !scp.status().is_ok_and(|s| s.success()) {
+            append_err("failed to copy install-apps.ps1 over SCP");
+        } else if !ssh.status().is_ok_and(|s| s.success()) {
+            append_err("install-apps.ps1 exited non-zero over SSH");
+        }
         let _ = std::fs::remove_file(local);
+        crate::vm::lock(&APP_INSTALLS).get_or_insert_with(std::collections::HashSet::new).remove(&vm_name);
     });
     Ok(format!("installing on {name} over SSH (port {port}); progress in vm_install_status and {}", log.display()))
 }
@@ -883,30 +921,50 @@ fn install_apps(store: &Store, a: &Value) -> Result<String, String> {
 pub fn parse_status(log: &str, lines: usize) -> Value {
     let ours: Vec<&str> = log.lines().filter(|l| l.contains("RHYPER-SETUP")).map(str::trim).collect();
     let phase = ours.iter().rev().find_map(|l| l.split("phase=").nth(1)).map(|p| p.split_whitespace().next().unwrap_or("").to_string());
-    let failed = ours.iter().rev().find_map(|l| l.strip_prefix("RHYPER-SETUP-FAILED:").map(str::trim));
-    let done = ours.contains(&"RHYPER-SETUP-DONE");
+    let failed = ours.iter().rev().find_map(|l| l.split_once("RHYPER-SETUP-FAILED:").map(|(_, r)| r.trim()));
+    let done = ours.iter().any(|l| l.contains("RHYPER-SETUP-DONE"));
     let item_failures: Vec<&str> = ours.iter().filter_map(|l| l.split("item-failed: ").nth(1)).collect();
     json!({ "phase": phase.unwrap_or_else(|| "installing Windows (no setup output yet)".into()), "done": done, "failed": failed, "item_failures": item_failures,
             "progress": ours[ours.len().saturating_sub(lines)..] })
 }
 
+/// Reads at most the last `max` bytes of a file (serial logs can grow large during long installs).
+pub(crate) fn read_tail_bytes(path: &Path, max: u64) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let from = len.saturating_sub(max);
+    let mut b = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_err() || (&mut f).take(len - from).read_to_end(&mut b).is_err() { return String::new(); }
+    String::from_utf8_lossy(&b).into_owned()
+}
+
 fn status(store: &Store, a: &Value) -> Result<String, String> {
     let name = a.get("name").and_then(Value::as_str).ok_or("missing argument: name")?;
     if crate::linux::is_install(store, name) { return crate::linux::status(store, name); }
-    let mut vm = store.load(name)?;
-    let mut log = std::fs::read(store.serial_log(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    // vm_install_apps output (COM1 may be busy or absent)
-    if let Ok(b) = std::fs::read(store.vm_dir(name).join("install-apps.log")) { log += &String::from_utf8_lossy(&b); }
-    let mut v = parse_status(&log, a.get("lines").and_then(Value::as_u64).unwrap_or(20) as usize);
+    store.load(name)?;
+    let lines = a.get("lines").and_then(Value::as_u64).unwrap_or(20) as usize;
+    let apps_log = store.vm_dir(name).join("install-apps.log");
+    // parse install-apps.log alone when present so initial OS setup's RHYPER-SETUP-DONE doesn't mask an active app install
+    let log = if apps_log.is_file() {
+        read_tail_bytes(&apps_log, 4 << 20)
+    } else {
+        read_tail_bytes(&store.serial_log(name), 4 << 20)
+    };
+    let mut v = parse_status(&log, lines);
     let running = crate::vm::running(name);
     v["running"] = json!(running);
     let dir = media_dir(store, name);
     if v["done"] == true && dir.exists() {
-        // the media holds passwords: drop it once setup finished; OpenVMM holds it open while the VM runs
-        let before = vm.settings.drives.len();
-        vm.settings.drives.retain(|d| !Path::new(&d.path).starts_with(&dir));
-        if vm.settings.drives.len() != before { store.save(&vm)?; }
-        v["media"] = json!(if !running && std::fs::remove_dir_all(&dir).is_ok() { "deleted" } else { "detached; deleted once the VM is off (call vm_install_status again)" });
+        let op = crate::vm::op_lock(name);
+        let _og = crate::vm::lock(&op);
+        if let Ok(mut vm) = store.load(name) {
+            // the media holds passwords: drop it once setup finished; OpenVMM holds it open while the VM runs
+            let before = vm.settings.drives.len();
+            vm.settings.drives.retain(|d| !Path::new(&d.path).starts_with(&dir));
+            if vm.settings.drives.len() != before { store.save(&vm)?; }
+            v["media"] = json!(if !crate::vm::running(name) && std::fs::remove_dir_all(&dir).is_ok() { "deleted" } else { "detached; deleted once the VM is off (call vm_install_status again)" });
+        }
     }
     Ok(serde_json::to_string_pretty(&v).unwrap())
 }
@@ -926,6 +984,12 @@ mod tests {
         assert!(x.contains("<DisplayName>Bob &lt;B&gt;</DisplayName><Group>Users</Group>"));
         assert!(x.contains("<Value>Windows 11 Pro</Value>") && x.contains("VK7JG-NPHTM") && x.contains("<Type>EFI</Type>"));
         assert!(!x.contains("UnattendedJoin"));
+        // "PASS" inside passwords or computer name must never be rewritten
+        let mut p = o();
+        p.admin_password = "MYPASS123!".into();
+        p.computer_name = "BYPASS01".into();
+        let px = unattend_xml(&p);
+        assert!(px.contains("<Value>MYPASS123!</Value>") && px.contains("<ComputerName>BYPASS01</ComputerName>"));
         let mut d = o();
         d.domain = Some(("corp.example".into(), "joiner".into(), "j&p".into(), "OU=PCs,DC=corp".into()));
         let x = unattend_xml(&d);
@@ -982,7 +1046,7 @@ mod tests {
             std::fs::create_dir_all(home.join(".ssh")).unwrap();
             std::fs::write(home.join(".ssh/authorized_keys"), "ssh-ed25519 OLD\n").unwrap();
             // the same commands, without su (tests run unprivileged)
-            let body = |s: &str| s.split_once("-c '").unwrap().1.rsplit_once("' rhyper").unwrap().0.to_string();
+            let body = |s: &str| s.split_once("-c '").unwrap().1.rsplit_once("' rhyper").unwrap().0.replace("'\\''", "'");
             let run = |s: &str| String::from_utf8(std::process::Command::new("sh").arg("-c").arg(s).env("HOME", &home).output().unwrap().stdout).unwrap();
             assert_eq!(run(&body(&a)).trim(), "key-added");
             assert_eq!(run(&body(&a)).trim(), "", "added once");
@@ -1038,7 +1102,7 @@ function Invoke-WebRequest { param($Uri, $OutFile, [switch]$UseBasicParsing, $He
 function Get-FileHash { [pscustomobject]@{ Hash = $global:H } }
 $global:Cn = 'CN=Google LLC, O=Google LLC'
 function Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = $global:Cn } } }
-function Start-Process { param($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru) $global:Sw = $ArgumentList; [pscustomobject]@{ ExitCode = 0 } }
+function Start-Process { param($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru) $global:Sw = $ArgumentList; New-Object psobject -Property @{ ExitCode = 0 } | Add-Member -PassThru -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $true } }
 $sha = 'A' * 64; $global:H = $sha
 $global:Y = "InstallerType: burn`nInstallers:`n- Architecture: x64`n  Scope: user`n  InstallerUrl: https://p/user.exe`n  InstallerSha256: $sha`n  InstallerSwitches:`n    Custom: InstallAllUsers=0`n- Architecture: x64`n  Scope: machine`n  InstallerUrl: https://p/machine.exe`n  InstallerSha256: $sha`n  InstallerSwitches:`n    Custom: InstallAllUsers=1 PrependPath=1`n"
 Install-FromManifest 'Python.Python.3.13'
@@ -1068,6 +1132,8 @@ if ($Url -ne 'https://w/m.exe' -or $Sw -ne '/VERYSILENT /SUPPRESSMSGBOXES /NORES
         let v = parse_status(&format!("{log}RHYPER-SETUP-FAILED: winget is not available\n"), 10);
         assert_eq!(v["failed"], "winget is not available");
         assert_eq!(parse_status("RHYPER-SETUP-DONE\r\n", 5)["done"], true);
+        assert_eq!(parse_status("console prefix RHYPER-SETUP-DONE\r\n", 5)["done"], true);
+        assert_eq!(parse_status("prefix RHYPER-SETUP-FAILED: boom\n", 5)["failed"], "boom");
     }
     #[test]
     fn editions_pick() {

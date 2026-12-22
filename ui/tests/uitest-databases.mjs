@@ -2,20 +2,9 @@
 // Import dialog. Run the app against a store with a running VM that has database servers (DB_VM, default "dbdev",
 // with PostgreSQL installed, e.g. by the mcp_e2e databases test kept running); without one only the empty view and
 // the dialogs are checked. Never point it at the installed service's store.
+import { connectCdp, sleep } from "./cdp.mjs";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 6 * 60 * 1000);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-const cdp = (method, params = {}) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
-async function js(expr) {
-  const d = await cdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, cdp, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await js(cond)) return true; await sleep(400); } return false; };
@@ -86,7 +75,7 @@ if (vmUp) {
   await js(`(() => { const f = document.querySelector('dialog.dbdlg form'); f.elements.user.value = 'x'; f.elements.password.value = 'bad pw'; f.querySelector('button[type=submit]').click(); })()`);
   check("weak password refused in the dialog", await js(`!document.querySelector('dialog.dbdlg .error').hidden`));
   await js(`[...document.querySelectorAll('dialog.dbdlg button')].find(b => b.textContent === 'Cancel').click()`);
-} else console.log(`      no running VM ${VM}: server checks skipped`);
+} else console.log(`SKIP  server checks: no running VM ${VM}`);
 
 // Import dialog: target picker, file-or-URL source, replace
 await js(`[...document.querySelectorAll('.dbview .bar button')].find(b => b.textContent.startsWith('Import')).click()`);
@@ -99,6 +88,10 @@ check("dialog closed", await until(`!document.querySelector('dialog.dbdlg')`));
 // the VM context menu offers it
 await js(`document.querySelector('.section[data-view=machines]').click()`);
 await sleep(1500);
-check("Add database… in the VM menu", await js(`(() => { const r = rows.find(r => r.kind === 'rhyper'); if (!r) return true; rhyperUI && VIEWS.machines.menu(r, 10, 10); const ok = [...document.querySelectorAll('#vmmenu li')].some(li => li.textContent.startsWith('Add database')); document.dispatchEvent(new MouseEvent('mousedown')); return ok; })()`));
+const hasVm = await js(`rows.some(r => r.kind === 'rhyper')`);
+if (hasVm) {
+  check("Add database… in the VM menu", await js(`(() => { const r = rows.find(r => r.kind === 'rhyper'); rhyperUI && VIEWS.machines.menu(r, 10, 10); const ok = [...document.querySelectorAll('#vmmenu li')].some(li => li.textContent.startsWith('Add database')); document.dispatchEvent(new MouseEvent('mousedown')); return ok; })()`));
+} else console.log("SKIP  Add database… in the VM menu: no rhyper VM");
+ws.close();
 console.log(failed ? `FAILED ${failed}` : "PASSED");
 process.exit(failed ? 1 : 0);

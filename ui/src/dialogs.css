@@ -1,6 +1,6 @@
-/* New VM wizard and Settings dialog (Light Graphite). Scoped variables and overrides of style.css's generic dialog rules. */
+/* New VM wizard and Settings dialog. Inherits theme variables from shell.css so Light and Dark themes match. */
 dialog.rx-dlg {
-  --hd: #2F3B4A; --rbg: #fff; --fg: #1B2430; --pan: #F7F9FB; --ln: #E1E6ED; --mut: #6B7685; --sel: #E6F0FA; --chg: #A35A00;
+  --rbg: var(--bg, #fff); --chg: var(--warn, #A35A00);
   width: min(1080px, 94vw); height: min(720px, 90vh); padding: 0; border: 1px solid var(--ln); background: var(--rbg); color: var(--fg);
   box-shadow: 0 18px 50px rgba(0,0,0,.35); font: 13px/1.4 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
 }
@@ -63,5 +63,5 @@ dialog.rx-dlg[open] { display: flex; }
 .rx-dlg button:hover:not(:disabled) { background: var(--sel); }
 .rx-dlg button:disabled { opacity: .5; cursor: default; }
 .rx-dlg button.primary { background: var(--hd); border-color: var(--hd); color: #fff; }
-.rx-dlg button.primary:hover:not(:disabled) { background: #3d4c5f; }
+.rx-dlg button.primary:hover:not(:disabled) { filter: brightness(1.12); }
 .rx-dlg .rx-list button { padding: 4px 12px; }

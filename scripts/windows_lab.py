@@ -43,14 +43,26 @@ def log(m): print(time.strftime("%H:%M:%S"), m, flush=True)
 class Mcp:
     """One rhyperd MCP server process (tools run in it, so one per thread)."""
     def __init__(self):
-        self.p = subprocess.Popen([os.environ.get("RHYPERD", "rhyperd"), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen([os.environ.get("RHYPERD", "rhyperd"), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self.n = 0
         self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "windows_lab", "version": "1"}})
+
+    def __enter__(self): return self
+    def __exit__(self, *_): self.close()
+    def close(self):
+        try: self.p.terminate(); self.p.wait(timeout=5)
+        except Exception:
+            try: self.p.kill()
+            except Exception: pass
 
     def rpc(self, method, params):
         self.n += 1
         self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n"); self.p.stdin.flush()
-        return json.loads(self.p.stdout.readline())["result"]
+        line = self.p.stdout.readline()
+        if not line: raise RuntimeError(f"rhyperd mcp exited while calling {method}")
+        msg = json.loads(line)
+        if "error" in msg: raise RuntimeError(f"MCP error in {method}: {msg['error']}")
+        return msg["result"]
 
     def tool(self, tool, **args):
         r = self.rpc("tools/call", {"name": tool, "arguments": args})
@@ -72,15 +84,23 @@ class Mcp:
         pw = PW.replace("'", "''")
         t = f"rhyper-admin-{int(time.time() * 1000)}"  # unique: an earlier task may still hold its files
         f = f"C:\\rhyper\\{t}.ps1"
-        self.ps(vm, f"""[IO.File]::WriteAllText('{f}', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b}')))
+        try:
+            self.ps(vm, f"""New-Item -ItemType Directory -Force C:\\rhyper | Out-Null
+$acl = New-Object Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {{ $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))) }}
+Set-Acl C:\\rhyper $acl
+[IO.File]::WriteAllText('{f}', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b}')))
 $a = New-ScheduledTaskAction -Execute powershell.exe -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"& '{f}' *> '{f}.out'`""
 Register-ScheduledTask -TaskName {t} -Action $a -User '{ADMIN}' -Password '{pw}' -RunLevel Highest -Force | Out-Null
 Start-ScheduledTask {t}""")
-        # poll from here: a long wait inside one vm_exec would hold the agent, which runs one command at a time.
-        # Done once the task has written its output file and is no longer running (it can take a while to start).
-        try:
+            # poll from here: a long wait inside one vm_exec would hold the agent, which runs one command at a time.
+            # Done once the task has written its output file and is no longer running (it can take a while to start).
             end = time.time() + timeout; time.sleep(5)
-            while time.time() < end and self.ps(vm, f"if ((Test-Path '{f}.out') -and (Get-ScheduledTask {t}).State -ne 'Running') {{ 'done' }} else {{ 'wait' }}") != "done": time.sleep(10)
+            while True:
+                if self.ps(vm, f"if ((Test-Path '{f}.out') -and (Get-ScheduledTask {t}).State -ne 'Running') {{ 'done' }} else {{ 'wait' }}") == "done": break
+                if time.time() >= end: raise TimeoutError(f"{vm} (as {ADMIN}): task {t} timed out after {timeout}s")
+                time.sleep(10)
         finally:  # never leave the task (it holds the password) or the script behind
             out = self.ps(vm, f"""Stop-ScheduledTask {t} -ErrorAction SilentlyContinue; Unregister-ScheduledTask {t} -Confirm:$false -ErrorAction SilentlyContinue
 Get-Content '{f}.out' -Raw -ErrorAction SilentlyContinue; Remove-Item '{f}', '{f}.out' -ErrorAction SilentlyContinue; exit 0""")
@@ -97,7 +117,8 @@ Get-Content '{f}.out' -Raw -ErrorAction SilentlyContinue; Remove-Item '{f}', '{f
 def parallel(names, fn):
     errs = []
     def run(n):
-        try: fn(Mcp(), n)
+        try:
+            with Mcp() as m: fn(m, n)
         except Exception as e: errs.append(f"{n}: {e}"); log(f"FAILED {n}: {e}")
     ts = [threading.Thread(target=run, args=(n,)) for n in names]
     for t in ts: t.start()
@@ -113,12 +134,15 @@ def vms(table=VMS, memory_mb=8192):
         if n not in have:
             log(m.tool("vm_install_windows", name=n, iso=iso, admin_user="rhadmin", admin_password=PW, computer_name=n.upper(), cpus=2, memory_mb=memory_mb,
                        windows_updates=False, tpm=iso != ISO19, vnc_port=vnc, force=True))
-        while True:
+        for _ in range(180):
             st = json.loads(m.tool("vm_install_status", name=n, lines=1))
             if st["failed"]: raise RuntimeError(f"install failed: {st['failed']}")
             if st["done"] and not st["running"]: break
+            if not st["running"] and not st["done"]: raise RuntimeError(f"{n}: install VM stopped before finishing")
             if have.get(n, {}).get("vm", {}).get("switch") == SWITCH: break  # installed earlier
             time.sleep(60)
+        else:
+            raise TimeoutError(f"{n}: install did not finish within 3 hours")
         v = json.loads(m.tool("vm_list"))
         v = next(x for x in v if x["vm"]["name"] == n)
         if v["vm"]["switch"] != SWITCH:
@@ -156,7 +180,8 @@ def join():
     names = MEMBERS + [e.split(":")[0] for e in EXTRA if e]
     def one(m, n):
         if n not in VMS:  # an existing VM (win11-test): onto the lab switch with its static address
-            v = next(x for x in json.loads(m.tool("vm_list")) if x["vm"]["name"] == n)
+            v = next((x for x in json.loads(m.tool("vm_list")) if x["vm"]["name"] == n), None)
+            if v is None: raise RuntimeError(f"extra member VM not found: {n}")
             if v["vm"]["switch"] != SWITCH:
                 if v["running"]:
                     # a logged-on desktop can veto the ACPI shutdown: force it from inside
@@ -217,14 +242,18 @@ foreach ($s in 'files','iis-config','iis-certs','www') {
 Update-DfsrConfigurationFromAD -ComputerName LAB-FS1,LAB-FS2
 'ok'""", 900)
     proof = f"dfs-proof-{int(time.time())}.txt"
-    m.ps("lab-fs1", f"Set-Content C:\\Shares\\files\\{proof} 'written on LAB-FS1 {time.ctime()}'")
-    for i in range(40):
-        try:
-            log("DFS-R proof: on LAB-FS2: " + m.ps("lab-fs2", f"Get-Content C:\\Shares\\files\\{proof}")); break
-        except RuntimeError:
-            if i == 0: m.ps("lab-fs2", "Update-DfsrConfigurationFromAD")
-            time.sleep(30)
-    else: raise RuntimeError("DFS-R: the file did not reach LAB-FS2 in 20 min")
+    try:
+        m.ps("lab-fs1", f"Set-Content C:\\Shares\\files\\{proof} 'written on LAB-FS1 {time.ctime()}'")
+        for i in range(40):
+            try:
+                log("DFS-R proof: on LAB-FS2: " + m.ps("lab-fs2", f"Get-Content C:\\Shares\\files\\{proof}")); break
+            except RuntimeError:
+                if i == 0: m.ps("lab-fs2", "Update-DfsrConfigurationFromAD")
+                time.sleep(30)
+        else: raise RuntimeError("DFS-R: the file did not reach LAB-FS2 in 20 min")
+    finally:
+        try: m.ps("lab-fs1", f"Remove-Item C:\\Shares\\files\\{proof} -ErrorAction SilentlyContinue")
+        except Exception: pass
     log("DFS namespace: " + m.ps("lab-web1", r"Get-ChildItem \\lab.rhyper.test\lab | ForEach-Object Name | Out-String"))
 
 
@@ -337,7 +366,8 @@ $ProgressPreference = 'SilentlyContinue'
 if (-not (Test-Path "$env:ProgramFiles\IIS\Application Request Routing")) {
   foreach ($u in 'https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/rewrite_amd64_en-US.msi','https://download.microsoft.com/download/E/9/8/E9849D6A-020E-47E4-9FD0-A023E99B54EB/requestRouter_amd64.msi') {
     $f = "$env:TEMP\$(Split-Path $u -Leaf)"; Invoke-WebRequest $u -OutFile $f -UseBasicParsing
-    $p = Start-Process msiexec.exe "/i `"$f`" /qn /norestart" -Wait -PassThru; if ($p.ExitCode -notin 0,3010) { throw "$f exited $($p.ExitCode)" } } }
+    $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') { Remove-Item $f -Force -ErrorAction SilentlyContinue; throw "$f is not validly signed by Microsoft ($($sig.Status))" }
+    $p = Start-Process msiexec.exe "/i `"$f`" /qn /norestart" -Wait -PassThru; Remove-Item $f -Force -ErrorAction SilentlyContinue; if ($p.ExitCode -notin 0,3010) { throw "$f exited $($p.ExitCode)" } } }
 Import-Module WebAdministration
 $farm = "webFarms/webFarm[@name='lab']"
 if (-not (Get-WebConfiguration -PSPath IIS:\ -Filter $farm)) {
@@ -415,7 +445,7 @@ $r""")
         return m.ps(n, r"""$ProgressPreference = 'SilentlyContinue'
 if (-not (Get-Service ServerManagementGateway, WindowsAdminCenter -ErrorAction SilentlyContinue)) {
   $f = "$env:TEMP\WAC.exe"; Invoke-WebRequest https://aka.ms/WACDownload -OutFile $f -UseBasicParsing
-  if ((Get-AuthenticodeSignature $f).SignerCertificate.Subject -notmatch 'Microsoft') { throw 'WAC installer not signed by Microsoft' }
+  $sig = Get-AuthenticodeSignature $f; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') { Remove-Item $f -Force -ErrorAction SilentlyContinue; throw "WAC installer not validly signed by Microsoft ($($sig.Status))" }
   $p = Start-Process $f '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru; if ($p.ExitCode) { throw "WAC installer exited $($p.ExitCode)" } }
 $s = Get-Service ServerManagementGateway, WindowsAdminCenter -ErrorAction SilentlyContinue | Select-Object -First 1
 $r = curl.exe -k -s -m 30 -o NUL -w '%{http_code}' https://localhost  # self-signed gateway certificate
@@ -439,11 +469,16 @@ def check():
     # the lab root CA, so the host checks the farm's certificate chain
     pem = m.ps("lab-ca", "$c = Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object Subject -like 'CN=rhyper Lab Root CA*' | Select-Object -First 1; "
                "'-----BEGIN CERTIFICATE-----'; [Convert]::ToBase64String($c.RawData, 'InsertLineBreaks'); '-----END CERTIFICATE-----'").replace("\r", "")
-    ca = os.path.join(os.environ.get("TEMP", "."), "rhyper-lab-root.pem"); open(ca, "w").write(pem + "\n")
-    hits = [subprocess.run(["curl.exe", "-s", "-m", "10", f"http://127.0.0.1:{PORT}/node.aspx"], capture_output=True, text=True).stdout.strip() for _ in range(20)]
-    log(f"host http://127.0.0.1:{PORT}/node.aspx x20: " + ", ".join(f"{n} {hits.count(n)}" for n in sorted(set(hits))))
-    r = subprocess.run(["curl.exe", "-s", "-m", "10", "--ssl-no-revoke", "--cacert", ca, "--resolve", f"{FARM}:{PORT + 363}:127.0.0.1", f"https://{FARM}:{PORT + 363}/node.aspx", "-w", " %{http_code}"], capture_output=True, text=True)
-    log(f"host https://{FARM}:{PORT + 363}/node.aspx (chain checked against the lab root CA): {r.stdout.strip()} {r.stderr.strip()}")
+    ca = os.path.join(os.environ.get("TEMP", "."), f"rhyper-lab-root-{os.getpid()}.pem")
+    try:
+        with open(ca, "w", encoding="utf-8") as fh: fh.write(pem + "\n")
+        hits = [subprocess.run(["curl.exe", "-s", "-m", "10", f"http://127.0.0.1:{PORT}/node.aspx"], capture_output=True, text=True).stdout.strip() for _ in range(20)]
+        log(f"host http://127.0.0.1:{PORT}/node.aspx x20: " + ", ".join(f"{n} {hits.count(n)}" for n in sorted(set(hits))))
+        r = subprocess.run(["curl.exe", "-s", "-m", "10", "--ssl-no-revoke", "--cacert", ca, "--resolve", f"{FARM}:{PORT + 363}:127.0.0.1", f"https://{FARM}:{PORT + 363}/node.aspx", "-w", " %{http_code}"], capture_output=True, text=True)
+        log(f"host https://{FARM}:{PORT + 363}/node.aspx (chain checked against the lab root CA): {r.stdout.strip()} {r.stderr.strip()}")
+    finally:
+        try: os.remove(ca)
+        except OSError: pass
 
 
 # RDS farm (opt-in stage "rds"): broker + RD Web + licensing, gateway, two session hosts

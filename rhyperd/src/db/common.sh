@@ -16,7 +16,7 @@ query_text() { printf %s "$Q64" | base64 -d; }
 # query runs SQL only: client commands that run programs or touch files (as root in the guest) are refused
 no_client_cmds() { if query_text | grep -Eiq -- "$1"; then die "query: $2 client commands are not allowed (they run programs or touch files in the guest); send SQL only"; fi; }
 # name|size|mtime of the backup files
-list_backups() { mkdir -p "$BK"; find "$BK" -maxdepth 1 -type f -printf '%f|%s|%Ts\n' | sort; }
+list_backups() { mkdir -p "$BK"; find "$BK" -maxdepth 1 -type f ! -name '*.part' -printf '%f|%s|%Ts\n' | sort; }
 backup_path() { mkdir -p "$BK"; chmod 700 "$BK"; [ -n "$FILE" ] || FILE="${DB:-all}-$(date +%Y%m%d-%H%M%S)$1"; echo "$BK/$FILE"; }
 need_file() { [ -n "$FILE" ] && [ -f "$BK/$FILE" ] || die "no backup $FILE in $BK"; }
 cap() { head -n "$((ROWS + 1))" "$1" | cut -c1-4000; [ "$(wc -l < "$1")" -gt "$((ROWS + 1))" ] && echo "... (cut at $ROWS rows)"; return 0; }
@@ -33,6 +33,7 @@ detect() {
     v=$($f --version 2>/dev/null | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)
     u=mariadb; systemctl cat mariadb >/dev/null 2>&1 || u=mysql
     p=$(ss -Hltnp 2>/dev/null | grep -E '"(mariadbd|mysqld)"' | awk '{print $4}' | sed 's/.*://' | head -1)
+    [ -n "$p" ] || p=$(sed -n 's/^port *= *//p' /etc/mysql/mariadb.conf.d/99-rhyper.cnf /etc/mysql/conf.d/99-rhyper.cnf /etc/mysql/mariadb.conf.d/50-server.cnf 2>/dev/null | tail -1)
     echo "mariadb|$v|${p:-3306}|$(systemctl is-active $u 2>/dev/null)|/var/lib/mysql|$u|$(du -sb /var/lib/mysql 2>/dev/null | cut -f1)"
     break
   done
@@ -49,7 +50,7 @@ detect() {
     echo "mssql|$v|${p:-1433}|$(systemctl is-active mssql-server 2>/dev/null)|/var/opt/mssql/data|mssql-server|$(du -sb /var/opt/mssql/data 2>/dev/null | cut -f1)"
   fi
 }
-svc() { case "$OP" in status) systemctl is-active "$UNIT" || true;; start|stop|restart) systemctl "$OP" "$UNIT" && systemctl is-active "$UNIT" || true;; *) die "op: start, stop, restart or status";; esac; }
+svc() { case "$OP" in status) systemctl is-active "$UNIT" || true;; start|stop|restart) systemctl "$OP" "$UNIT" || return $?; systemctl is-active "$UNIT" || true;; *) die "op: start, stop, restart or status";; esac; }
 main() {
   case "$ACTION" in
     detect) detect ;;

@@ -31,16 +31,17 @@ their disks and use the host files the tools accept. The model below says who ca
   and inside the store, `vm_dir`, `disk_dir` or a folder in the `remote_roots` host setting (set locally with
   `host_settings`). `ssh_port` must be one of the VM's own port forwards.
   The same goes for every file a disk image refers to (the parents of a differencing disk, a qcow2 data file, VMDK extents).
-- A VM's plain image files are always read as raw, never format-probed (`.vhd` and `.vhdx` containers still are:
-  their guest writes inside the container, not its header): a guest that writes another format's header
-  (one that names a host file as its parent) onto its disk gets nothing read or written outside that disk.
+- Only a VM disk with a valid fixed VHD footer (`conectix` and `DiskType == 2`) is passed to `qemu-img` as `vpc`;
+  every other VM disk is always read as `raw`, never format-probed regardless of extension, so a guest that writes
+  another format's header (one that names a host file as its parent) onto its disk gets nothing read or written
+  outside that disk.
 - Exposing `--listen` beyond a trusted network is not recommended; put it behind a VPN or firewall rule.
 
 ## Secrets at rest
 
-- The daemon's secrets (TLS key, remote token, `nodes.json` with other nodes' tokens, VM agent keys) are sealed with
-  DPAPI for the daemon's own account (LocalSystem for the service). Older machine-scope or plaintext files are
-  re-sealed on first read; plaintext migration is logged.
+- The daemon's secrets (TLS key, remote token, `nodes.json` with other nodes' tokens, VM agent keys, per-VM
+  database keys `db-*.key`) are sealed with DPAPI for the daemon's own account (LocalSystem for the service). Older
+  machine-scope or plaintext files are re-sealed on first read; plaintext migration is logged.
 - Install media and cloud-init seeds (they hold a password hash or an answer file) are ACL'd to the daemon's
   account. SSH host keys of guests are pinned per VM (`ssh_known_hosts` in the VM folder, accept-new).
 

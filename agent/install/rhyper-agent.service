@@ -1,6 +1,7 @@
 [Unit]
 Description=rhyper Guest Agent
 After=dev-ttyS1.device
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/rhyper-agent /dev/ttyS1 /etc/rhyper/agent.pub

@@ -7,7 +7,7 @@ function Inst { Get-Service 'MSSQLSERVER', 'MSSQL$*' -ErrorAction SilentlyContin
 $svc = Inst
 $server = if ($svc -and $svc.Name -ne 'MSSQLSERVER') { '.\' + $svc.Name.Substring(6) } else { '.' }
 $BK = 'C:\rhyper\db-backups'
-function Sql([string]$q, [string]$db = 'master') {
+function Sql([string]$q, [string]$db = 'master', [switch]$Cap) {
   $c = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Database=$db;Integrated Security=SSPI;Connect Timeout=15;TrustServerCertificate=True"
   $c.Open()
   try {
@@ -15,9 +15,9 @@ function Sql([string]$q, [string]$db = 'master') {
     $r = $cmd.ExecuteReader(); $out = New-Object System.Collections.Generic.List[string]; $n = 0
     do {
       if ($r.FieldCount) { $out.Add((0..($r.FieldCount - 1) | ForEach-Object { $r.GetName($_) }) -join "`t") }
-      while ($r.Read()) { if ($n++ -lt $ROWS) { $out.Add((0..($r.FieldCount - 1) | ForEach-Object { "$($r.GetValue($_))" }) -join "`t") } }
+      while ($r.Read()) { if (-not $Cap -or $n++ -lt $ROWS) { $out.Add((0..($r.FieldCount - 1) | ForEach-Object { "$($r.GetValue($_))" }) -join "`t") } }
     } while ($r.NextResult())
-    $r.Close(); if ($n -gt $ROWS) { $out.Add("... (cut at $ROWS rows)") }; $out
+    $r.Close(); if ($Cap -and $n -gt $ROWS) { $out.Add("... (cut at $ROWS rows)") }; $out
   } finally { $c.Close() }
 }
 function Rows([string]$q) { Sql $q | Select-Object -Skip 1 | ForEach-Object { $_ -replace "`t", '|' } }
@@ -50,9 +50,10 @@ function Install {
   # The 2022 Developer bootstrapper (fwlink 2215158) is retired: it reports "no longer supported" and waits on a dialog.
   $url = @{ Express = 'https://go.microsoft.com/fwlink/p/?linkid=2216019' }[$EDITION]
   if (-not $url) { $url = 'https://go.microsoft.com/fwlink/?linkid=2344711' }
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   $d = 'C:\rhyper\sqlsetup'; New-Item -ItemType Directory -Force $d | Out-Null
   $boot = "$d\ssei.exe"; Invoke-WebRequest $url -OutFile $boot -UseBasicParsing
-  function Signed($f) { $s = Get-AuthenticodeSignature $f; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { Remove-Item $f -Force; Die "$f is not signed by Microsoft ($($s.Status))" } }
+  function Signed($f) { $s = Get-AuthenticodeSignature $f; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') { Remove-Item $f -Force; Die "$f is not signed by Microsoft ($($s.Status))" } }
   Signed $boot
   $media = if ($EDITION -eq 'Express') { 'Core' } else { 'CAB' }
   # the bootstrapper is a GUI app: an error shows a dialog nobody sees in the agent's session, so bound the wait
@@ -80,11 +81,20 @@ function Configure {
   Set-ItemProperty $root LoginMode 2  # SQL logins too (mixed mode)
   Set-ItemProperty "$root\SuperSocketNetLib\Tcp" Enabled 1
   if ($PORT) { Set-ItemProperty "$root\SuperSocketNetLib\Tcp\IPAll" TcpPort "$PORT"; Set-ItemProperty "$root\SuperSocketNetLib\Tcp\IPAll" TcpDynamicPorts '' }
-  Set-ItemProperty "$root\SuperSocketNetLib\Tcp" ListenOnAllIPs ([int]($LISTEN -ne 'localhost'))
+  if ($LISTEN -in 'all', 'localhost') {
+    Set-ItemProperty "$root\SuperSocketNetLib\Tcp" ListenOnAllIPs ([int]($LISTEN -ne 'localhost'))
+    if ($LISTEN -eq 'localhost') {
+      $lp = if ($PORT) { "$PORT" } else { (Get-ItemProperty "$root\SuperSocketNetLib\Tcp\IPAll").TcpPort }
+      Get-ChildItem "$root\SuperSocketNetLib\Tcp" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^IP\d+$' -and (Get-ItemProperty $_.PSPath).IpAddress -eq '127.0.0.1' } | ForEach-Object {
+        Set-ItemProperty $_.PSPath Enabled 1; Set-ItemProperty $_.PSPath Active 1
+        if ($lp) { Set-ItemProperty $_.PSPath TcpPort "$lp"; Set-ItemProperty $_.PSPath TcpDynamicPorts '' }
+      }
+    }
+  }
   if ($MEM) { Sql "EXEC sp_configure 'show advanced options', 1; RECONFIGURE; EXEC sp_configure 'max server memory (MB)', $MEM; RECONFIGURE;" | Out-Null }
   Set-Service $svc.Name -StartupType Automatic; Restart-Service $svc.Name -Force; Start-Sleep 3
   $script:PORT = (Get-ItemProperty "$root\SuperSocketNetLib\Tcp\IPAll").TcpPort
-  if ($LISTEN -ne 'localhost' -and $PORT) {
+  if ($LISTEN -eq 'all' -and $PORT) {
     if (-not (Get-NetFirewallRule -Name "rhyper-mssql-$PORT" -ErrorAction SilentlyContinue)) { New-NetFirewallRule -Name "rhyper-mssql-$PORT" -DisplayName "SQL Server $PORT (rhyper)" -Direction Inbound -Protocol TCP -LocalPort $PORT -Action Allow | Out-Null; "Windows Firewall: opened $PORT/tcp" }
   }
   "SQL Server listening on port $PORT"
@@ -116,12 +126,26 @@ function Detect {
     $w = Get-CimInstance Win32_Service -Filter "Name='$($_.Name)'"
     $exe = ($w.PathName -replace '^"([^"]+)".*', '$1' -replace '^(\S+).*', '$1')
     $v = try { (Get-Item $exe).VersionInfo.ProductVersion } catch { '' }
-    $port = (Get-NetTCPConnection -State Listen -OwningProcess $w.ProcessId -ErrorAction SilentlyContinue | Select-Object -First 1).LocalPort
+    $port = ''
+    if ($e -eq 'mssql') {
+      $ik = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL' -ErrorAction SilentlyContinue).($_.Name -replace '^MSSQL\$', '' -replace '^MSSQLSERVER$', 'MSSQLSERVER')
+      if ($ik) {
+        $tp = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$ik\MSSQLServer\SuperSocketNetLib\Tcp"
+        $port = (Get-ItemProperty "$tp\IPAll" -ErrorAction SilentlyContinue).TcpPort
+        if (-not $port) {
+          $ip = Get-ChildItem $tp -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^IP\d+$' -and (Get-ItemProperty $_.PSPath).IpAddress -eq '127.0.0.1' } | Select-Object -First 1
+          if ($ip) { $port = (Get-ItemProperty $ip.PSPath -ErrorAction SilentlyContinue).TcpPort }
+        }
+      }
+      if (-not $port) { $port = (Get-NetTCPConnection -State Listen -OwningProcess $w.ProcessId -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -ne 1434 } | Select-Object -First 1).LocalPort }
+    } else {
+      $port = (Get-NetTCPConnection -State Listen -OwningProcess $w.ProcessId -ErrorAction SilentlyContinue | Select-Object -First 1).LocalPort
+    }
     $st = if ($_.Status -eq 'Running') { 'active' } else { 'inactive' }
     "$e|$v|$port|$st||$($_.Name)|"
   }
 }
-if ($ACTION -notin 'detect', 'install') { if (-not $svc) { Die 'SQL Server is not installed' }; if ($ACTION -ne 'access') { Access } }
+if ($ACTION -notin 'detect', 'install') { if (-not $svc) { Die 'SQL Server is not installed' }; if ($ACTION -notin 'access', 'service', 'backups', 'upgrade', 'uninstall') { Access } }
 if ($ACTION -in 'backup', 'backups', 'import', 'restore') { New-Item -ItemType Directory -Force $BK | Out-Null }
 switch ($ACTION) {
   'detect' { Detect }
@@ -140,18 +164,18 @@ switch ($ACTION) {
     Sql ("USE [$DB]; IF USER_ID('$U') IS NULL CREATE USER [$U] FOR LOGIN [$U]; " + (($roles | ForEach-Object { "ALTER ROLE [$_] ADD MEMBER [$U];" }) -join ' ')) | Out-Null; "granted $PRIV on $DB to $U" }
   'revoke' { Sql "USE [$DB]; DROP USER IF EXISTS [$U];" | Out-Null; "revoked $U on $DB" }
   'backup' { if (-not $FILE) { $FILE = "$DB-$(Get-Date -Format yyyyMMdd-HHmmss).bak" }; Sql "BACKUP DATABASE [$DB] TO DISK = N'$BK\$FILE' WITH INIT" | Out-Null; "$BK\$FILE" }
-  'backups' { Get-ChildItem $BK -File | ForEach-Object { "$($_.Name)|$($_.Length)|$([DateTimeOffset]::new($_.LastWriteTimeUtc).ToUnixTimeSeconds())" } }
+  'backups' { Get-ChildItem $BK -File | Where-Object { $_.Extension -ne '.part' } | ForEach-Object { "$($_.Name)|$($_.Length)|$([DateTimeOffset]::new($_.LastWriteTimeUtc).ToUnixTimeSeconds())" } }
   'restore' { if (-not (Test-Path "$BK\$FILE")) { Die "no backup $FILE in $BK" }; Sql "RESTORE DATABASE [$DB] FROM DISK = N'$BK\$FILE' WITH REPLACE" | Out-Null; "restored $FILE into $DB" }
-  'query' { $q = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Q64)); if ($WRITE -ne '1') { $q = "SET XACT_ABORT ON; BEGIN TRANSACTION; $q`nIF @@TRANCOUNT > 0 ROLLBACK;" }; Sql $q $(if ($DB) { $DB } else { 'master' }) }
+  'query' { $q = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Q64)); if ($WRITE -ne '1') { $q = "SET XACT_ABORT ON; BEGIN TRANSACTION; $q`nIF @@TRANCOUNT > 0 ROLLBACK;" }; Sql $q $(if ($DB) { $DB } else { 'master' }) -Cap }
   'import' {
     if (-not (Test-Path "$BK\$FILE")) { Die "no file $FILE in $BK" }
     if ($FMT -ne 'bak') { Die "SQL Server on Windows imports a .bak, not $FMT" }
     $exists = (Sql "SELECT COUNT(*) FROM sys.databases WHERE name = '$DB'" | Select-Object -Skip 1) -eq '1'
     if ($exists -and $REPLACE -ne '1') { Die "database $DB exists: give replace: true (and confirm: true) to overwrite it" }
-    $dd = Sql "SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(400))" | Select-Object -Skip 1
-    $ld = Sql "SELECT CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(400))" | Select-Object -Skip 1
+    $dd = ((Sql "SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(400))" | Select-Object -Skip 1) -replace '\\?$', '\') -replace "'", "''"
+    $ld = ((Sql "SELECT CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(400))" | Select-Object -Skip 1) -replace '\\?$', '\') -replace "'", "''"
     $i = 0; $mv = (Sql "RESTORE FILELISTONLY FROM DISK = N'$BK\$FILE'" | Select-Object -Skip 1 | ForEach-Object {
-      $f = $_ -split "`t"; $i++; $log = $f[2] -eq 'L'; $x = if ($log) { '.ldf' } elseif ($i -gt 1) { "_$i.ndf" } else { '.mdf' }
+      $f = $_ -split "`t"; $i++; $log = $f[2] -eq 'L'; $x = if ($log) { if ($i -gt 1) { "_$i.ldf" } else { '.ldf' } } elseif ($i -gt 1) { "_$i.ndf" } else { '.mdf' }
       ", MOVE N'$($f[0] -replace "'", "''")' TO N'$(if ($log) { $ld } else { $dd })$DB$x'" }) -join ''
     $r = if ($REPLACE -eq '1') { ', REPLACE' } else { '' }
     Sql "RESTORE DATABASE [$DB] FROM DISK = N'$BK\$FILE' WITH RECOVERY$r$mv" | Out-Null; "imported $FILE (bak) into $DB"

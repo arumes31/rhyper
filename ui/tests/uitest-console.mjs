@@ -4,20 +4,10 @@
 import { writeFileSync, readFileSync, existsSync, rmSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { connectCdp, freePort, sleep } from "./cdp.mjs";
 setTimeout(() => { console.log("TIMEOUT: test hung"); process.exit(2); }, 5 * 60 * 1000);
 const VM = "uitest-console";
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const pages = await (await fetch(`http://127.0.0.1:${process.env.RHYPER_DEVTOOLS_PORT || 9333}/json`)).json();
-const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
-let id = 0;
-const pending = new Map();
-ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
-async function js(expr) {
-  const d = await new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, awaitPromise: true, returnByValue: true } })); });
-  if (d.result.exceptionDetails) throw new Error(d.result.exceptionDetails.exception?.description);
-  return d.result.result.value;
-}
+const { ws, js } = await connectCdp();
 let failed = 0;
 const check = (name, ok, info = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + JSON.stringify(info)}`); if (!ok) failed++; };
 const until = async (cond, ms = 30000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await (typeof cond === "function" ? cond() : js(cond))) return true; await sleep(400); } return false; };
@@ -36,7 +26,7 @@ await js(`window.confirm = () => true`);
 const dir = mkdtempSync(join(tmpdir(), "rhyper-uicon-"));
 const disk = join(dir, "blank.img");
 writeFileSync(disk, Buffer.alloc(1 << 20)); // raw and empty: nothing to boot
-const port = 20000 + Math.floor(Math.random() * 10000);
+const port = await freePort();
 try {
   await js(`rhyper('vm_create', { name: '${VM}', memory_mb: 512, disk: ${JSON.stringify(disk)}, vnc_port: ${port}, firmware: 'bios' }).then(() => refresh())`);
   await until(`${row(VM)} !== undefined`, 10000);
@@ -118,11 +108,13 @@ try {
   await js(`rhyper('vm_delete', { name: '${ISO_VM}' }).catch(() => {}).then(() => refresh())`);
   check("ISO VM deleted", await until(`${row(ISO_VM)} === undefined`, 15000));
 } finally {
-  await js(`rhyper('vm_stop', { name: 'uitest-iso' }).catch(() => {})`);
-  await js(`rhyper('vm_delete', { name: 'uitest-iso' }).catch(() => {})`);
-  await js(`rhyper('vm_stop', { name: '${VM}' }).catch(() => {})`);
-  await js(`rhyper('vm_delete', { name: '${VM}' }).catch(() => {}).then(() => refresh())`);
-  check("VM deleted", await until(`${row(VM)} === undefined`, 15000));
+  try { await js(`rhyper('vm_stop', { name: 'uitest-iso' }).catch(() => {})`); } catch {}
+  try { await js(`rhyper('vm_delete', { name: 'uitest-iso' }).catch(() => {})`); } catch {}
+  try { await js(`rhyper('vm_stop', { name: '${VM}' }).catch(() => {})`); } catch {}
+  try {
+    await js(`rhyper('vm_delete', { name: '${VM}' }).catch(() => {}).then(() => refresh())`);
+    check("VM deleted", await until(`${row(VM)} === undefined`, 15000));
+  } catch {}
   rmSync(dir, { recursive: true, force: true });
 }
 

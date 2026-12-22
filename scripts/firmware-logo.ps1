@@ -39,9 +39,26 @@ foreach ($g in $logos.Keys) {
 }
 
 # the title: an HII string block (0x14, UCS-2, NUL-terminated); same length, so the string table keeps its layout
+function Test-EnclosingFfsChecksum([byte[]]$buf, [int]$pos, [int]$len) {
+  $start = ($pos - 24) -band (-bnot 7)
+  $limit = [Math]::Max(0, $pos - 0x400000)
+  for ($h = $start; $h -ge $limit; $h -= 8) {
+    $type = $buf[$h + 18]
+    if ($type -lt 1 -or $type -gt 0x0E) { continue }
+    $size = [BitConverter]::ToInt32($buf, $h + 20) -band 0xFFFFFF
+    if ($size -lt 28 -or $h + $size -lt $pos + $len -or $h + $size -gt $buf.Length) { continue }
+    [int]$sum = 0
+    for ($i = 0; $i -lt 23; $i++) { if ($i -ne 17) { $sum = ($sum + $buf[$h + $i]) -band 0xFF } }
+    if ($sum -eq 0) { return [bool]($buf[$h + 19] -band 0x40) }
+  }
+  return $false
+}
 $old = [byte[]](@(0x14) + [Text.Encoding]::Unicode.GetBytes("Project MU`0"))
 $at = & $find $old 0
-if ($at -ge 0) { [Array]::Copy([Text.Encoding]::Unicode.GetBytes('rhyper    '), 0, $fd, $at + 1, 20) }
+if ($at -ge 0) {
+  if (Test-EnclosingFfsChecksum $fd $at $old.Length) { Write-Warning "$Source`: ""Project MU"" is in a checksummed FFS file, left as it is" }
+  else { [Array]::Copy([Text.Encoding]::Unicode.GetBytes('rhyper    '), 0, $fd, $at + 1, 20) }
+}
 else { Write-Warning "$Source`: no ""Project MU"" title, left as it is" }
 
 New-Item -ItemType Directory -Force (Split-Path $Destination) | Out-Null   # absolute: there is always a parent

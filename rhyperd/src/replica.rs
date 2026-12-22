@@ -20,9 +20,11 @@ fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 fn read_json(p: &Path) -> Option<Value> { fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()) }
 fn rdir(store: &Store, name: &str) -> PathBuf { store.vm_dir(name).join("replica") }
 
-/// The node this VM is a replica of, when it is one.
+/// The node this VM is a replica of, when it is one (fails closed if replica.json exists but is unreadable/corrupt).
 pub fn replica_of(store: &Store, name: &str) -> Option<String> {
-    read_json(&store.vm_dir(name).join(REPLICA)).map(|v| v["source"].as_str().unwrap_or("").to_string())
+    let p = store.vm_dir(name).join(REPLICA);
+    if !p.exists() { return None; }
+    Some(read_json(&p).and_then(|v| v["source"].as_str().map(str::to_string)).unwrap_or_default())
 }
 
 /// For vm_list: replication settings and state (source), or the replica's source.
@@ -45,7 +47,7 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
                     crate::node::get(&node)?;
                     let interval = a.get("interval_min").and_then(Value::as_u64).unwrap_or(15);
                     if !(1..=1440).contains(&interval) { return Err("interval_min: 1 to 1440".into()); }
-                    fs::write(&conf, json!({ "node": node, "interval_min": interval }).to_string()).map_err(|e| e.to_string())?;
+                    crate::write_atomic(&conf, json!({ "node": node, "interval_min": interval }).to_string().as_bytes()).map_err(|e| e.to_string())?;
                     Ok(format!("{name} replicates to {node} every {interval} min; the first sync runs within a minute (or run op now)"))
                 }
                 "disable" => {
@@ -72,14 +74,14 @@ pub fn call(store: &Store, tool: &str, a: &Value) -> Option<Result<String, Strin
                     let auto = vm.settings.auto_start;
                     vm.settings.auto_start = false;
                     store.save(&vm)?;
-                    fs::write(store.vm_dir(&name).join(REPLICA), json!({ "source": node }).to_string()).map_err(|e| e.to_string())?;
+                    crate::write_atomic(&store.vm_dir(&name).join(REPLICA), json!({ "source": node }).to_string().as_bytes()).map_err(|e| e.to_string())?;
                     let r = match crate::node::forward(&node, "replica_receive", &json!({ "op": "activate", "name": name, "start": true })) {
                         Ok(r) => r,
                         Err(e) => {
                             // taken back only when the node says the VM is still a replica there (not started)
                             let still = crate::node::forward(&node, "vm_replicate", &json!({ "name": name, "op": "status" })).ok()
                                 .and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some_and(|v| v["replica_of"].is_string());
-                            if !still { return Err(format!("failover of {name} to {node}: {e}; it may run there: this copy stays a replica (check {node}, then vm_failover unplanned there if needed)")); }
+                            if !still { return Err(format!("failover of {name} to {node}: {e}; it may run there: this copy stays a replica (check {node}; run vm_start or vm_failover unplanned there if needed)")); }
                             let _ = fs::remove_file(store.vm_dir(&name).join(REPLICA));
                             vm.settings.auto_start = auto;
                             let _ = store.save(&vm);
@@ -111,7 +113,7 @@ pub fn sync(store: &Store, name: &str) -> Result<String, String> {
         Ok((b, note)) => { conf["last_ok"] = now().into(); conf["last_bytes"] = (*b).into(); conf["last_error"] = if note.is_empty() { Value::Null } else { note.clone().into() }; }
         Err(e) => conf["last_error"] = e.clone().into(),
     }
-    let _ = fs::write(&conf_path, conf.to_string());
+    let _ = crate::write_atomic(&conf_path, conf.to_string().as_bytes());
     if let Ok((_, note)) = &r { if !note.is_empty() { crate::host::event(true, &format!("VM {name}: replication{note}")); } }
     r.map(|(b, note)| format!("{name} synced: {} MB sent{note}", b.div_ceil(1 << 20)))
 }
@@ -150,7 +152,8 @@ fn sync_once(store: &Store, name: &str, node: &str) -> Result<(u64, String), Str
     }
     let mut cfg = serde_json::to_value(&vm).map_err(|e| e.to_string())?;
     if let Some(o) = cfg.as_object_mut() { o.remove("pid"); o.remove("run"); }
-    let key = fs::read(store.vm_dir(name).join("agent.key")).ok().map(|k| B64.encode(k));
+    // send the unsealed 32-byte Ed25519 seed over the TLS 1.3 link: raw DPAPI ciphertext cannot unseal on another host
+    let key = crate::secret::read(&store.vm_dir(name).join("agent.key")).ok().map(|k| B64.encode(&*k));
     let source = std::env::var("COMPUTERNAME").unwrap_or_default();
     crate::node::forward(node, "replica_receive", &json!({ "op": "commit", "name": name, "manifest": B64.encode(fs::read(&next).map_err(|e| e.to_string())?), "config": cfg, "agent_key": key, "from": source }))?;
     fs::rename(&next, &last).map_err(|e| e.to_string())?;
@@ -210,23 +213,42 @@ fn receive(store: &Store, a: &Value) -> Result<String, String> {
             // files of this node the replica would use follow the rules for remote clients: in the store or a remote root
             let roots = crate::mcp::remote_roots(store);
             for p in [&vm.kernel, &vm.initrd].into_iter().flatten() { crate::mcp::remote_path_ok(p, &roots).map_err(|e| format!("replica of {name}: {e}"))?; }
+            if !vm.settings.crash_dump_path.is_empty() {
+                crate::mcp::remote_path_ok(&vm.settings.crash_dump_path, &roots).map_err(|e| format!("replica of {name}: crash_dump_path: {e}"))?;
+            }
             vm.pid = None;
             vm.run = None;
             vm.settings.auto_start = false;
-            // ISOs and data disks of the source that this node lacks are left out
-            vm.settings.drives.retain(|d| Path::new(&d.path).exists() && crate::mcp::remote_path_ok(&d.path, &roots).is_ok());
+            // ISOs and data disks of the source that this node lacks or that escape allowed roots are left out
+            vm.settings.drives.retain(|d| !d.path.contains(',') && Path::new(&d.path).exists() && crate::mcp::remote_path_ok(&d.path, &roots).is_ok());
+            for d in &vm.settings.drives {
+                let mut bad = None;
+                let _ = crate::disk::external_files(&d.path, &mut |f| {
+                    bad = crate::mcp::remote_path_ok(f, &roots).err().or_else(|| (!Path::new(f).is_file()).then(|| format!("{f} is not a file")));
+                    bad.is_none()
+                });
+                if let Some(e) = bad { return Err(format!("replica of {name}: drive {} refers to another file: {e}", d.path)); }
+            }
+            if !(1..=64).contains(&vm.cpus) { return Err(format!("replica of {name}: cpus must be 1-64")); }
+            crate::vm::memory_ok(vm.memory_mb, vm.settings.max_memory_mb).map_err(|e| format!("replica of {name}: {e}"))?;
+            vm.settings.validate_with(vm.kernel.is_some(), false).map_err(|e| format!("replica of {name}: {e}"))?;
             let staged = fs::write(stage.join("vm.json"), serde_json::to_string(&vm).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())
                 .and_then(|_| match a.get("agent_key").and_then(Value::as_str) {
-                    Some(k) => fs::write(stage.join("agent.key"), B64.decode(k).map_err(std::io::Error::other)?),
+                    Some(k) => {
+                        let raw = zeroize::Zeroizing::new(B64.decode(k).map_err(|e| e.to_string())?);
+                        if raw.len() != 32 { return Err("agent_key must be 32 bytes".into()); }
+                        crate::secret::write(&stage.join("agent.key"), &raw)
+                    }
                     None => Ok(()),
                 });
-            if let Err(e) = staged { let _ = fs::remove_dir_all(&stage); return Err(e.to_string()); }
+            if let Err(e) = staged { let _ = fs::remove_dir_all(&stage); return Err(e); }
             let (gen, old) = (rep.join("gen"), rep.join("gen.old"));
             let _ = fs::remove_dir_all(&old);
             if gen.exists() { fs::rename(&gen, &old).map_err(|e| e.to_string())?; }
             fs::rename(&stage, &gen).map_err(|e| e.to_string())?;
             let _ = fs::remove_dir_all(&old);
-            fs::write(dir.join(REPLICA), json!({ "source": a.get("from").and_then(Value::as_str).unwrap_or(""), "synced": now() }).to_string()).map_err(|e| e.to_string())?;
+            crate::write_atomic(&dir.join(REPLICA), json!({ "source": a.get("from").and_then(Value::as_str).unwrap_or(""), "synced": now() }).to_string().as_bytes()).map_err(|e| e.to_string())?;
             // the VM as vm_list shows it; failover applies the generation again
             store.save(&vm)?;
             crate::chunks::sweep(&chunks, &[gen.join("latest.chunks")])?;
@@ -248,9 +270,10 @@ fn activate(store: &Store, name: &str, start: bool) -> Result<String, String> {
     let vm: VmConfig = serde_json::from_str(&fs::read_to_string(gen.join("vm.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if vm.name != name { return Err("replica generation is for another VM".into()); }
     store.save(&vm)?;
-    match fs::read(gen.join("agent.key")) {
-        Ok(k) => fs::write(dir.join("agent.key"), k).map_err(|e| e.to_string())?,
-        Err(_) => { let _ = fs::remove_file(dir.join("agent.key")); }
+    match crate::secret::read(&gen.join("agent.key")) {
+        Ok(k) => crate::secret::write(&dir.join("agent.key"), &k)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => { let _ = fs::remove_file(dir.join("agent.key")); }
+        Err(e) => return Err(format!("replica agent key: {e}")),
     }
     store.rebuild_agent_initrd(&vm)?;
     let disk = vm.disk.clone().ok_or("replica has no disk")?;
@@ -263,17 +286,79 @@ fn activate(store: &Store, name: &str, start: bool) -> Result<String, String> {
     store.start(name, false).map(|pid| format!("{name} started from its replica (openvmm pid {pid})"))
 }
 
-/// Runs due syncs: each replicated VM every interval_min, under its operation lock.
+/// Runs due syncs: each replicated VM every interval_min, under its operation lock, in bounded parallel workers
+/// so one slow initial sync never starves other VMs.
 pub fn scheduler(store: std::sync::Arc<Store>) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        for (vm, _) in store.list() {
-            let Some(c) = read_json(&store.vm_dir(&vm.name).join(CONF)) else { continue };
-            let due = c["last_try"].as_u64().unwrap_or(0) + c["interval_min"].as_u64().unwrap_or(15) * 60 <= now();
-            if !due { continue; }
-            let l = crate::vm::op_lock(&vm.name);
-            let _g = crate::vm::lock(&l);
-            if let Err(e) = sync(&store, &vm.name) { crate::host::event(true, &format!("VM {}: replication: {e}", vm.name)); }
+    std::thread::spawn(move || {
+        let active = std::sync::Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            for (vm, _) in store.list() {
+                let Some(c) = read_json(&store.vm_dir(&vm.name).join(CONF)) else { continue };
+                let due = c["last_try"].as_u64().unwrap_or(0) + c["interval_min"].as_u64().unwrap_or(15) * 60 <= now();
+                if !due { continue; }
+                {
+                    let mut g = crate::vm::lock(&active);
+                    if g.len() >= 4 || !g.insert(vm.name.clone()) { continue; }
+                }
+                let (st, act, vname) = (store.clone(), active.clone(), vm.name);
+                std::thread::spawn(move || {
+                    let l = crate::vm::op_lock(&vname);
+                    let _g = crate::vm::lock(&l);
+                    // re-check after acquiring op_lock: user may have disabled or run `op: now` meanwhile
+                    let still_due = read_json(&st.vm_dir(&vname).join(CONF))
+                        .is_some_and(|c| c["last_try"].as_u64().unwrap_or(0) + c["interval_min"].as_u64().unwrap_or(15) * 60 <= now());
+                    if still_due {
+                        if let Err(e) = sync(&st, &vname) { crate::host::event(true, &format!("VM {vname}: replication: {e}")); }
+                    }
+                    crate::vm::lock(&act).remove(&vname);
+                });
+            }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_validates_config_seals_key_and_fails_closed() {
+        let d = std::env::temp_dir().join(format!("rhyper-rep-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let store = Store { root: d.clone(), openvmm: d.join("openvmm.exe") };
+        let disk_src = d.join("src.raw");
+        let data = vec![7u8; 4096];
+        fs::write(&disk_src, &data).unwrap();
+        let mpath = d.join("m.chunks");
+        let cdir = d.join("c");
+        crate::chunks::save(&disk_src, &cdir, &mpath).unwrap();
+        let hs = crate::chunks::hashes(&mpath).unwrap();
+        for h in &hs {
+            let b = crate::chunks::read_chunk(&cdir, h).unwrap();
+            receive(&store, &json!({ "op": "put", "name": "r1", "chunks": [[crate::chunks::to_hex(h), B64.encode(b)]] })).unwrap();
+        }
+        let manifest = B64.encode(fs::read(&mpath).unwrap());
+        let cfg = json!({ "name": "r1", "cpus": 1, "memory_mb": 512, "disk": "C:\\src\\disk.raw" });
+        // crash_dump_path outside allowed roots is rejected
+        let mut bad_cfg = cfg.clone();
+        bad_cfg["crash_dump_path"] = json!(r"C:\Windows\Temp\dump.vmrs");
+        assert!(receive(&store, &json!({ "op": "commit", "name": "r1", "manifest": manifest, "config": bad_cfg })).is_err());
+        // valid commit seals agent_key with DPAPI for this account
+        let seed = [42u8; 32];
+        receive(&store, &json!({ "op": "commit", "name": "r1", "manifest": manifest, "config": cfg, "agent_key": B64.encode(seed), "from": "src-host" })).unwrap();
+        let sealed = fs::read(store.vm_dir("r1").join("replica/gen/agent.key")).unwrap();
+        assert!(sealed.starts_with(crate::secret::MAGIC_USER));
+        assert_eq!(*crate::secret::read(&store.vm_dir("r1").join("replica/gen/agent.key")).unwrap(), seed);
+        // activate from gen succeeds and leaves sealed agent.key in VM dir
+        activate(&store, "r1", false).unwrap();
+        assert_eq!(*crate::secret::read(&store.vm_dir("r1").join("agent.key")).unwrap(), seed);
+        assert_eq!(fs::read(store.vm_dir("r1").join("disk.raw")).unwrap(), data);
+        assert!(replica_of(&store, "r1").is_none());
+        // corrupt replica.json fails closed
+        fs::write(store.vm_dir("r1").join(REPLICA), b"{bad").unwrap();
+        assert!(replica_of(&store, "r1").is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
 }
