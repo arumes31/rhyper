@@ -1046,7 +1046,7 @@ mod tests {
             std::fs::create_dir_all(home.join(".ssh")).unwrap();
             std::fs::write(home.join(".ssh/authorized_keys"), "ssh-ed25519 OLD\n").unwrap();
             // the same commands, without su (tests run unprivileged)
-            let body = |s: &str| s.split_once("-c '").unwrap().1.rsplit_once("' rhyper").unwrap().0.to_string();
+            let body = |s: &str| s.split_once("-c '").unwrap().1.rsplit_once("' rhyper").unwrap().0.replace("'\\''", "'");
             let run = |s: &str| String::from_utf8(std::process::Command::new("sh").arg("-c").arg(s).env("HOME", &home).output().unwrap().stdout).unwrap();
             assert_eq!(run(&body(&a)).trim(), "key-added");
             assert_eq!(run(&body(&a)).trim(), "", "added once");

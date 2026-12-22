@@ -1768,7 +1768,7 @@ mod tests {
         assert!(Settings { firmware: "bios".into(), boot_order: vec!["".into()], ..Default::default() }.validate(false).is_err());
         assert!(Settings { firmware: "bios".into(), smbios_manufacturer: "Acme".into(), ..Default::default() }.validate(false).is_err());
         let vm = VmConfig { name: "cpvm".into(), cpus: 1, memory_mb: 512, disk: Some(disk.display().to_string()), ..Default::default() };
-        store.create(vm).unwrap();
+        store.save(&vm).unwrap();
         // checkpoint create enforces 4096-byte notes limit
         assert!(store.checkpoint("cpvm", "create", Some("c1"), None, Some(&"x".repeat(4097))).is_err());
         store.checkpoint("cpvm", "create", Some("c1"), None, Some("initial")).unwrap();
